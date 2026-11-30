@@ -107,7 +107,9 @@ func Test1885_CapPositionAliasToMediaIsError(t *testing.T) {
 	c := buildCap(`cap:extract;in="media:document;ext=pdf";out="media:enc=utf8;ext=txt;plain-text"`, "extract", []string{"media:document;ext=pdf"}, "media:enc=utf8;ext=txt;plain-text")
 	reg := fabric.NewForTest()
 	reg.AddCapsToCache([]*cap.Cap{c})
-	reg.InsertCachedAliasForTest(media.StoredAlias{Name: "jsondoc", Target: "media:enc=utf8;fmt=json;record", Version: 1})
+	if err := reg.InsertCachedAliasForTest(media.StoredAlias{Name: "jsondoc", Target: "media:enc=utf8;fmt=json;record", Version: 1}); err != nil {
+		panic(err)
+	}
 	_, perr := ParseMachine("[doc -> jsondoc -> out]", reg)
 	require.NotNil(t, perr)
 	require.NotNil(t, perr.Syntax)
@@ -135,8 +137,12 @@ func Test1196_AliasedSerializationUsesAliasAndRoundTrips(t *testing.T) {
 
 	// Two aliases on the extract cap; "ex" is shorter than "extract-pdf". The
 	// target is the cap's canonical URN string so the reverse lookup matches.
-	reg.InsertCachedAliasForTest(media.StoredAlias{Name: "extract-pdf", Target: extract.UrnString(), Version: 1})
-	reg.InsertCachedAliasForTest(media.StoredAlias{Name: "ex", Target: extract.UrnString(), Version: 1})
+	if err := reg.InsertCachedAliasForTest(media.StoredAlias{Name: "extract-pdf", Target: extract.UrnString(), Version: 1}); err != nil {
+		panic(err)
+	}
+	if err := reg.InsertCachedAliasForTest(media.StoredAlias{Name: "ex", Target: extract.UrnString(), Version: 1}); err != nil {
+		panic(err)
+	}
 	// No alias for the embed cap → it must stay a raw URN.
 
 	// Build a pdf -> txt -> vec machine spanning both caps.
@@ -178,7 +184,9 @@ func extractWithAliasRegistry() (*fabric.FabricRegistry, string) {
 	canonical := c.UrnString()
 	reg := fabric.NewForTest()
 	reg.AddCapsToCache([]*cap.Cap{c})
-	reg.InsertCachedAliasForTest(media.StoredAlias{Name: "pdf2text", Target: canonical, Version: 1})
+	if err := reg.InsertCachedAliasForTest(media.StoredAlias{Name: "pdf2text", Target: canonical, Version: 1}); err != nil {
+		panic(err)
+	}
 	return reg, canonical
 }
 

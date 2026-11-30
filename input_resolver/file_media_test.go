@@ -99,7 +99,9 @@ func fixtureRegistry(t *testing.T, anchor string, cached ...string) *fabric.Fabr
 	registry := fabric.NewForTestWithConfigAndVersion(fabric.DefaultConfig().WithAnchor(anchor), fileMediaManifestVersion)
 	for key, d := range fixtureDefinitions(t) {
 		if slices.Contains(cached, key) {
-			registry.AddSpec(d.def)
+			if err := registry.AddSpec(d.def); err != nil {
+				panic(err)
+			}
 		} else {
 			registry.PinMediaDefForTest(key, d.def.Version)
 		}
@@ -427,8 +429,12 @@ func Test7184_ValidationRulesProveOrDisproveARefinement(t *testing.T) {
 		"title": "Plain Text", "extensions": ["txt"]}`)
 
 	registry := fabric.NewForTest()
-	registry.AddSpec(base)
-	registry.AddSpec(script("media:enc=utf8;ext=txt;plain-text;shebang", "^#!"))
+	if err := registry.AddSpec(base); err != nil {
+		panic(err)
+	}
+	if err := registry.AddSpec(script("media:enc=utf8;ext=txt;plain-text;shebang", "^#!")); err != nil {
+		panic(err)
+	}
 	dir := t.TempDir()
 	mediaOf := func(name, content string) []string {
 		found, err := detectWithoutAdapters(writeFile(t, dir, name, content), registry)
@@ -439,7 +445,9 @@ func Test7184_ValidationRulesProveOrDisproveARefinement(t *testing.T) {
 	assert.Equal(t, []string{"media:enc=utf8;ext=txt;plain-text"}, mediaOf("prose.txt", "hello\n"))
 
 	broken := fabric.NewForTest()
-	broken.AddSpec(script("media:broken;enc=utf8;ext=txt;plain-text", "(("))
+	if err := broken.AddSpec(script("media:broken;enc=utf8;ext=txt;plain-text", "((")); err != nil {
+		panic(err)
+	}
 	_, err := detectWithoutAdapters(writeFile(t, dir, "x.txt", "x"), broken)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "media:broken;enc=utf8;ext=txt;plain-text")

@@ -905,17 +905,21 @@ func Test7283_the_fabrics_file_types_are_the_definitions_that_list_extensions(t 
 		{"media:enc=utf8;ext=log", nil},
 		{"media:enc=utf8;fmt=json;market-quote;record", nil},
 	} {
-		registry.AddSpec(media.StoredMediaDef{
+		if err := registry.AddSpec(media.StoredMediaDef{
 			Urn: def.urn, MediaType: "text/plain", Title: def.urn, Version: 1, Extensions: def.extensions,
-		})
+		}); err != nil {
+			panic(err)
+		}
 	}
-	registry.AddSpec(media.StoredMediaDef{
+	if err := registry.AddSpec(media.StoredMediaDef{
 		Urn:       "media:live;market-quotes",
 		MediaType: "application/x-live-feed-reference",
 		Title:     "Market Quotes Feed",
 		Version:   1,
 		Metadata:  map[string]interface{}{"content": "media:enc=utf8;fmt=json;market-quote;record"},
-	})
+	}); err != nil {
+		panic(err)
+	}
 	registry.AddCapsToCache([]*cap.Cap{
 		makeTestCapForGraph("media:enc=utf8", "media:enc=utf8;word-list", "split-words", "Split Words"),
 		makeTestCapForGraph("media:enc=utf8", "media:enc=utf8;ext=log", "log-text", "Log Text"),
@@ -977,9 +981,11 @@ func Test7286_a_synced_graph_plans_from_a_file_type_the_cache_does_not_hold(t *t
 
 	registry := fabric.NewForTestWithConfig(fabric.DefaultConfig().WithAnchor(stub.URL))
 	registry.PinMediaDefForTest(draftUrn, 1)
-	registry.AddSpec(media.StoredMediaDef{
+	if err := registry.AddSpec(media.StoredMediaDef{
 		Urn: outputUrn, MediaType: "text/plain", Title: "Test Output", Version: 1, Extensions: []string{"txt"},
-	})
+	}); err != nil {
+		panic(err)
+	}
 	render := makeTestCapForGraph(draftUrn, outputUrn, "render-draft", "Render Draft")
 	registry.AddCapsToCache([]*cap.Cap{render})
 

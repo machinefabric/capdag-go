@@ -160,11 +160,19 @@ func notationRegistry() *fabric.FabricRegistry {
 	registry := fabric.NewForTest()
 	registry.AddCapsToCache([]*cap.Cap{compareCap(), fetchCap(), publishCap(), meanCap(), scoreCap(), tailCap()})
 	minimum, maximum := 1.0, 365.0
-	registry.AddSpec(mediaDef(windowMedia, &media.MediaValidation{Min: &minimum, Max: &maximum}, map[string]any{"type": "integer"}))
-	registry.AddSpec(mediaDef(labelMedia, &media.MediaValidation{AllowedValues: []string{"mean", "median", "max"}}, map[string]any{"type": "string"}))
-	registry.AddSpec(mediaDef(tagMedia, nil, map[string]any{"type": "string"}))
+	if err := registry.AddSpec(mediaDef(windowMedia, &media.MediaValidation{Min: &minimum, Max: &maximum}, map[string]any{"type": "integer"})); err != nil {
+		panic(err)
+	}
+	if err := registry.AddSpec(mediaDef(labelMedia, &media.MediaValidation{AllowedValues: []string{"mean", "median", "max"}}, map[string]any{"type": "string"})); err != nil {
+		panic(err)
+	}
+	if err := registry.AddSpec(mediaDef(tagMedia, nil, map[string]any{"type": "string"})); err != nil {
+		panic(err)
+	}
 	twelve := 12
-	registry.AddSpec(mediaDef(referenceMedia, &media.MediaValidation{MaxLength: &twelve}, nil))
+	if err := registry.AddSpec(mediaDef(referenceMedia, &media.MediaValidation{MaxLength: &twelve}, nil)); err != nil {
+		panic(err)
+	}
 	return registry
 }
 
@@ -174,7 +182,9 @@ func notationRegistry() *fabric.FabricRegistry {
 func titledRegistry() *fabric.FabricRegistry {
 	registry := notationRegistry()
 	for _, urn := range []string{seriesMedia, benchmarkMedia, comparisonMedia, residualsMedia, noteMedia, "media:mean;numeric", "media:numeric;score"} {
-		registry.AddSpec(mediaDef(urn, nil, nil))
+		if err := registry.AddSpec(mediaDef(urn, nil, nil)); err != nil {
+			panic(err)
+		}
 	}
 	return registry
 }
@@ -405,10 +415,12 @@ func Test12738_a_constant_is_bound_and_validated(t *testing.T) {
 	// A schema's required properties are held: a benchmark written as an
 	// object says its points.
 	withBenchmarkSchema := notationRegistry()
-	withBenchmarkSchema.AddSpec(mediaDef(benchmarkMedia, nil, map[string]any{
+	if err := withBenchmarkSchema.AddSpec(mediaDef(benchmarkMedia, nil, map[string]any{
 		"type": "object", "required": []any{"points"},
 		"properties": map[string]any{"points": map[string]any{"type": "array"}},
-	}))
+	})); err != nil {
+		panic(err)
+	}
 	_, perr := ParseMachine(notationHeaders+`[(path, benchmark={"points": [1, 2]}) -> compare -> r]`, withBenchmarkSchema)
 	require.Nil(t, perr, "a benchmark that says its points: %v", perr)
 	_, perr = ParseMachine(notationHeaders+`[(path, benchmark={"scale": 2}) -> compare -> r]`, withBenchmarkSchema)
@@ -421,7 +433,9 @@ func Test12738_a_constant_is_bound_and_validated(t *testing.T) {
 	// feeding one of them beside a constant for the other, have the same nodes
 	// and are different machines.
 	withBenchmarkDef := notationRegistry()
-	withBenchmarkDef.AddSpec(mediaDef(benchmarkMedia, nil, nil))
+	if err := withBenchmarkDef.AddSpec(mediaDef(benchmarkMedia, nil, nil)); err != nil {
+		panic(err)
+	}
 	inRegistry := func(wirings string) *Machine {
 		parsed, err := ParseMachine(notationHeaders+wirings, withBenchmarkDef)
 		require.Nil(t, err, "%s: %v", wirings, err)
@@ -630,7 +644,9 @@ func Test12741_canonical_notation_round_trips(t *testing.T) {
 	// order in the canonical text, whichever was written first: the one fed
 	// by a node, then the one fed by a constant.
 	withBenchmarkDef := notationRegistry()
-	withBenchmarkDef.AddSpec(mediaDef(benchmarkMedia, nil, nil))
+	if err := withBenchmarkDef.AddSpec(mediaDef(benchmarkMedia, nil, nil)); err != nil {
+		panic(err)
+	}
 	byNode := "[(series=p, benchmark=q) -> compare -> (note=a)]"
 	byConstant := "[(series=p, benchmark=[1, 2]) -> compare -> (note=b)]"
 	var texts []string

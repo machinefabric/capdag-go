@@ -1443,9 +1443,15 @@ func Test1176_render_payload_json_includes_strand_with_anchors(t *testing.T) {
 	if untitled == nil || untitled.Kind != ErrAbstractionUncachedMediaDef {
 		t.Fatalf("a node with no cached media definition must be refused, got %v", untitled)
 	}
-	registry.AddSpec(media.StoredMediaDef{Urn: "media:document;ext=pdf", MediaType: "application/pdf", Title: "PDF"})
-	registry.AddSpec(media.StoredMediaDef{Urn: "media:txt;enc=utf8", MediaType: "text/plain", Title: "Plain Text"})
-	registry.AddSpec(media.StoredMediaDef{Urn: "media:vec;record", MediaType: "application/json", Title: "Vector"})
+	if err := registry.AddSpec(media.StoredMediaDef{Urn: "media:document;ext=pdf", MediaType: "application/pdf", Title: "PDF"}); err != nil {
+		panic(err)
+	}
+	if err := registry.AddSpec(media.StoredMediaDef{Urn: "media:txt;enc=utf8", MediaType: "text/plain", Title: "Plain Text"}); err != nil {
+		panic(err)
+	}
+	if err := registry.AddSpec(media.StoredMediaDef{Urn: "media:vec;record", MediaType: "application/json", Title: "Vector"}); err != nil {
+		panic(err)
+	}
 	payload, perr := m.ToRenderPayloadJSON(registry)
 	if perr != nil {
 		t.Fatalf("every title is cached: %v", perr)
@@ -1458,7 +1464,9 @@ func Test1176_render_payload_json_includes_strand_with_anchors(t *testing.T) {
 	// A cap with no cached definition has no title either.
 	noCaps := fabric.NewForTest()
 	for _, urn := range []string{"media:document;ext=pdf", "media:txt;enc=utf8", "media:vec;record"} {
-		noCaps.AddSpec(media.StoredMediaDef{Urn: urn, MediaType: "application/json", Title: urn})
+		if err := noCaps.AddSpec(media.StoredMediaDef{Urn: urn, MediaType: "application/json", Title: urn}); err != nil {
+			panic(err)
+		}
 	}
 	if _, uncached := m.ToRenderPayloadJSON(noCaps); uncached == nil || uncached.Kind != ErrAbstractionUncachedCap {
 		t.Fatalf("a step with no cached cap definition must be refused, got %v", uncached)

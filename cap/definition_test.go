@@ -508,8 +508,10 @@ func Test6248_CapWithMediaDefs(t *testing.T) {
 
 	// Get test registry and seed the specs the cap references.
 	registry := testRegistry(t)
-	registry.AddSpec((media.NewMediaDef(standard.MediaString, "text/plain", media.ProfileStr)).ToStored())
-	registry.AddSpec((media.NewMediaDefWithSchema(
+	if err := registry.AddSpec((media.NewMediaDef(standard.MediaString, "text/plain", media.ProfileStr)).ToStored()); err != nil {
+		panic(err)
+	}
+	if err := registry.AddSpec((media.NewMediaDefWithSchema(
 		"media:result",
 		"application/json",
 		"https://example.com/schema/result",
@@ -519,7 +521,9 @@ func Test6248_CapWithMediaDefs(t *testing.T) {
 				"data": map[string]any{"type": "string"},
 			},
 		},
-	)).ToStored())
+	)).ToStored()); err != nil {
+		panic(err)
+	}
 
 	// Add an argument using the media URN with new architecture
 	cliFlag := "--query"
