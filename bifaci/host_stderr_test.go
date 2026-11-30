@@ -22,7 +22,7 @@ const dyingCartridgeEnv = "CAPDAG_TEST_DYING_CARTRIDGE"
 
 const dyingCap = `cap:in="media:void";test-die;out="media:void"`
 
-const dyingManifest = `{"name":"dier","version":"1.0.0","channel":"release","description":"Dies","cap_groups":[{"name":"default","caps":[{"urn":"cap:in=\"media:void\";test-die;out=\"media:void\"","title":"Die","aliases":["die"]}]}]}`
+const dyingManifest = `{"name":"dier","version":"1.0.0","channel":"release","description":"Dies","cap_groups":[{"name":"default","caps":[{"urn":"cap:effect=none","title":"Identity","aliases":["identity"],"args":[{"media_urn":"media:","name":"input","required":true,"sources":[{"stdin":"media:"}]}],"outputs":[{"media_urn":"media:","name":"output","output_description":"The input data, unchanged"}]},{"urn":"cap:in=\"media:void\";test-die;out=\"media:void\"","title":"Die","aliases":["die"]}]}]}`
 
 func TestMain(m *testing.M) {
 	if os.Getenv(dyingCartridgeEnv) != "" {
@@ -76,7 +76,8 @@ func registerScript(t *testing.T, host *CartridgeHost, name, body, capUrn string
 	host.RegisterCartridge(entry, name, "1.0", CartridgeChannelRelease, nil, capGroupsFromURNs(t, capUrn))
 }
 
-// firstErr sends host one REQ for capUrn and returns the ERR it answers.
+// firstErr sends host one REQ for capUrn, stamped with the XID a relay switch
+// gives it, and returns the ERR it answers.
 func firstErr(t *testing.T, host *CartridgeHost, capUrn string) *Frame {
 	t.Helper()
 	relayRead, engineWrite := net.Pipe()
@@ -88,8 +89,13 @@ func firstErr(t *testing.T, host *CartridgeHost, capUrn string) *Frame {
 		defer close(answered)
 		writer := NewFrameWriter(engineWrite)
 		id := NewMessageIdRandom()
-		writer.WriteFrame(NewReq(id, capUrn, []byte{}, "application/cbor"))
-		writer.WriteFrame(NewEnd(id, nil))
+		xid := NewMessageIdFromUint(1)
+		req := NewReq(id, capUrn, []byte{}, "application/cbor")
+		req.RoutingId = &xid
+		end := NewEnd(id, nil)
+		end.RoutingId = &xid
+		writer.WriteFrame(req)
+		writer.WriteFrame(end)
 		reader := NewFrameReader(engineRead)
 		for {
 			frame, err := reader.ReadFrame()
@@ -104,8 +110,13 @@ func firstErr(t *testing.T, host *CartridgeHost, capUrn string) *Frame {
 		engineWrite.Close()
 		engineRead.Close()
 	}()
-	_ = host.Run(relayRead, relayWrite, nil)
-	return <-answered
+	runErr := host.Run(relayRead, relayWrite, nil)
+	// A host that stops before it answers ends the engine's read too.
+	relayRead.Close()
+	relayWrite.Close()
+	frame := <-answered
+	require.NotNil(t, frame, "the host answers the request (it stopped with: %v)", runErr)
+	return frame
 }
 
 // TEST8083: what a cartridge writes on stderr is logged at debug as it comes,
