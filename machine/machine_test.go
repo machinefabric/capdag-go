@@ -1730,7 +1730,7 @@ func Test7285_a_patch_step_gives_a_complete_thing_from_a_planned_source(t *testi
 	graph.SetBookends([]*urn.MediaUrn{source, target})
 
 	var strand *planner.Strand
-	for _, found := range graph.FindPathsToExactTarget(source, target, false, 4, 10) {
+	for _, found := range admitted(graph.FindPathsToExactTarget(source, target, false, 4, 10)) {
 		if found.CapStepCount == 2 {
 			strand = found
 		}
