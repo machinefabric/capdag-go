@@ -1644,11 +1644,12 @@ func Test7228_a_strand_input_keeps_the_narrower_of_two_types(t *testing.T) {
 }
 
 // TEST7278: a strand is written from what its source is labelled, a complete
-// thing: a JSON record file, and one with a marker the cap does not name, take
-// the edge into the collection of JSON objects, whose input refuses lists, and
-// the strand through it and the save of a JSON list of records is written as
-// notation; the text reads back with its input typed by what the steps need,
-// writes the same text again, and a run binds the source to that input.
+// thing: a JSON record file, and a market quote record, a live feed's content
+// planned as a sequence, take the edge into the collection of JSON objects,
+// whose input refuses lists and names no market quote, and the strand through
+// it and the save of a JSON list of records is written as notation; the text
+// reads back with its input typed by what the steps need, writes the same text
+// again, and a run binds the source to that input.
 func Test7278_a_strand_is_written_from_what_its_source_is_labelled(t *testing.T) {
 	const (
 		collectUrn = `cap:collect-json-objects;in="media:enc=utf8;fmt=json;!list;record";out="media:enc=utf8;fmt=json;list;record"`
@@ -1660,19 +1661,24 @@ func Test7278_a_strand_is_written_from_what_its_source_is_labelled(t *testing.T)
 	save := buildCap(saveUrn, "Save as JSON List of Records", []string{"media:enc=utf8;fmt=json;list;record;!ext"}, "media:enc=utf8;ext=json;fmt=json;list;record")
 	registry := registryWith([]*cap.Cap{collect, save})
 	target := mediaUrn("media:enc=utf8;ext=json;fmt=json;list;record")
-	sources := []*urn.MediaUrn{
-		mediaUrn("media:enc=utf8;ext=json;fmt=json;record"),
-		mediaUrn("media:enc=utf8;ext=json;fmt=json;market-quote;record"),
+	recordFile := mediaUrn("media:enc=utf8;ext=json;fmt=json;record")
+	sources := []struct {
+		media      *urn.MediaUrn
+		isSequence bool
+	}{
+		{recordFile, false},
+		{mediaUrn("media:enc=utf8;fmt=json;market-quote;record"), true},
 	}
 	graph := planner.NewLiveCapFab()
 	graph.AddCap(collect)
 	graph.AddCap(save)
-	graph.SetBookends(append(append([]*urn.MediaUrn{}, sources...), target))
+	graph.SetBookends([]*urn.MediaUrn{recordFile, target})
 
-	for _, source := range sources {
+	for _, planned := range sources {
+		source := planned.media
 		assert.False(t, source.ConformsTo(mediaUrn(noList)), "read as a type, %s may be a list", source)
 		var strand *planner.Strand
-		for _, found := range graph.FindPathsToExactTarget(source, target, false, 4, 10) {
+		for _, found := range graph.FindPathsToExactTarget(source, target, planned.isSequence, 4, 10) {
 			if found.CapStepCount == 2 {
 				strand = found
 			}
