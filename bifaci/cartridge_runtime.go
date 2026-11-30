@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1182,6 +1183,21 @@ func (pr *CartridgeRuntime) FindHandlerWithPattern(capUrn string) (HandlerFunc, 
 // Run runs the cartridge runtime (automatic mode detection)
 func (pr *CartridgeRuntime) Run() error {
 	args := os.Args
+	// What the cartridge logs through slog or the log package goes to
+	// stderr: as records its host logs at their level under a host, as lines
+	// a person reads on a command line (cartridge_log.go).
+	level, err := LogLevelFromEnv()
+	if err != nil {
+		// Said as a plain line, there being no log to say it in: the host
+		// quotes it where the cartridge's start fails.
+		fmt.Fprintln(os.Stderr, err)
+		return err
+	}
+	mode := LogLines
+	if len(args) == 1 {
+		mode = LogRecords
+	}
+	InstallCartridgeLogging(mode, level)
 
 	// No CLI arguments at all → Cartridge CBOR mode
 	if len(args) == 1 {
@@ -1336,14 +1352,14 @@ func runLiveHandler(qr *liveHandlerRequest, manifest *CapManifest, writer *syncF
 		return stream
 	})
 	if deriveErr != nil {
-		fmt.Fprintf(os.Stderr, "[CartridgeRuntime] response media derivation FAILED: cap=%s req_id=%s error=%v\n", qr.capUrn, requestID.ToString(), deriveErr)
+		slog.Error(fmt.Sprintf("response media derivation FAILED: cap=%s req_id=%s error=%v", qr.capUrn, requestID.ToString(), deriveErr))
 		if !qr.terminal.forHandler() {
 			return
 		}
 		errFrame := NewErr(requestID, "HANDLER_ERROR", AttributionClassInternal, deriveErr.Error(), nil)
 		errFrame.RoutingId = qr.routingId
 		if writeErr := writer.WriteFrame(errFrame); writeErr != nil {
-			fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write error: %v\n", writeErr)
+			slog.Error(fmt.Sprintf("Failed to write error: %v", writeErr))
 		}
 		return
 	}
@@ -1355,7 +1371,7 @@ func runLiveHandler(qr *liveHandlerRequest, manifest *CapManifest, writer *syncF
 	peerInvoker := newPeerInvokerImpl(writer, pendingPeerRequests, limits.MaxChunk, creditRouter, uint64(limits.InitialCredit))
 	peerInvoker.origin = requestID.ToString()
 
-	fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Invoking handler for cap=%s (req_id=%s)\n", qr.capUrn, requestID.ToString())
+	slog.Debug(fmt.Sprintf("Invoking handler for cap=%s (req_id=%s)", qr.capUrn, requestID.ToString()))
 
 	// Invoke handler directly against the live channel — frames are already
 	// arriving (or queued in unboundedFrameChan's internal buffer if none
@@ -1365,7 +1381,7 @@ func runLiveHandler(qr *liveHandlerRequest, manifest *CapManifest, writer *syncF
 	// A cancel that claimed the request first ends it with its own ERR, sent
 	// once this handler has returned.
 	if !qr.terminal.forHandler() {
-		fmt.Fprintf(os.Stderr, "[CartridgeRuntime] request was cancelled first — the handler's terminal is not sent: req_id=%s\n", requestID.ToString())
+		slog.Debug(fmt.Sprintf("request was cancelled first — the handler's terminal is not sent: req_id=%s", requestID.ToString()))
 		return
 	}
 	if err != nil {
@@ -1378,7 +1394,7 @@ func runLiveHandler(qr *liveHandlerRequest, manifest *CapManifest, writer *syncF
 		errFrame := NewErr(requestID, code, class, message, argUrn)
 		errFrame.RoutingId = qr.routingId
 		if writeErr := writer.WriteFrame(errFrame); writeErr != nil {
-			fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write error: %v\n", writeErr)
+			slog.Error(fmt.Sprintf("Failed to write error: %v", writeErr))
 		}
 		return
 	}
@@ -1387,11 +1403,11 @@ func runLiveHandler(qr *liveHandlerRequest, manifest *CapManifest, writer *syncF
 	// sent empty, an optional one it never wrote to is not sent — and then
 	// the request.
 	if finishErr := outputs.finish(); finishErr != nil {
-		fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to end the response streams: %v\n", finishErr)
+		slog.Error(fmt.Sprintf("Failed to end the response streams: %v", finishErr))
 		return
 	}
 	if writeErr := writer.WriteFrame(emitter.endFrame()); writeErr != nil {
-		fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write END: %v\n", writeErr)
+		slog.Error(fmt.Sprintf("Failed to write END: %v", writeErr))
 	}
 }
 
@@ -1486,7 +1502,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 		errFrame := NewErr(rid, code, AttributionClassInternal, message, nil)
 		errFrame.RoutingId = routingId
 		if err := writer.WriteFrame(errFrame); err != nil {
-			fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write error: %v\n", err)
+			slog.Error(fmt.Sprintf("Failed to write error: %v", err))
 		}
 		if req != nil && req.frames != nil {
 			req.frames.Close()
@@ -1547,7 +1563,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 			dequeuedLog := NewLog(next.requestID, "dequeued", AttributionClassInternal, "Request dequeued, handler starting", nil)
 			dequeuedLog.RoutingId = next.routingId
 			if err := writer.WriteFrame(dequeuedLog); err != nil {
-				fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write dequeued LOG: %v\n", err)
+				slog.Error(fmt.Sprintf("Failed to write dequeued LOG: %v", err))
 			}
 			runHandlerNow(next)
 		}
@@ -1588,7 +1604,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 					errFrame := NewErr(qr.requestID, reason.TerminalCode(), reason.TerminalClass(), reason.TerminalMessage(), nil)
 					errFrame.RoutingId = qr.routingId
 					if err := writer.WriteFrame(errFrame); err != nil {
-						fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write cancel ERR: %v\n", err)
+						slog.Error(fmt.Sprintf("Failed to write cancel ERR: %v", err))
 					}
 				}
 				pr.pools.mu.Lock()
@@ -1619,7 +1635,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 			logFrame := NewLog(qr.requestID, "queued", AttributionClassInternal, fmt.Sprintf("Request queued (position %d on pool '%s')", queuePos, qr.pattern), nil)
 			logFrame.RoutingId = qr.routingId
 			if err := writer.WriteFrame(logFrame); err != nil {
-				fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write queued LOG: %v\n", err)
+				slog.Error(fmt.Sprintf("Failed to write queued LOG: %v", err))
 			}
 			// It waits behind whoever could already go: start them.
 			admitWaiting()
@@ -1681,7 +1697,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 				errFrame := NewErr(frame.Id, "INVALID_REQUEST", AttributionClassInternal, "Request missing cap URN", nil)
 				errFrame.RoutingId = routingId
 				if writeErr := writer.WriteFrame(errFrame); writeErr != nil {
-					fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write error: %v\n", writeErr)
+					slog.Error(fmt.Sprintf("Failed to write error: %v", writeErr))
 				}
 				continue
 			}
@@ -1698,7 +1714,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 					fmt.Sprintf("request for '%s' arrived before the host sent its policy; a host sends Policy before it routes anything to a cartridge", capUrn), nil)
 				errFrame.RoutingId = routingId
 				if err := writer.WriteFrame(errFrame); err != nil {
-					fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write PROTOCOL_VIOLATION: %v\n", err)
+					slog.Error(fmt.Sprintf("Failed to write PROTOCOL_VIOLATION: %v", err))
 				}
 				continue
 			}
@@ -1708,7 +1724,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 				errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal, "REQ frame must have empty payload - use STREAM_START for arguments", nil)
 				errFrame.RoutingId = routingId
 				if err := writer.WriteFrame(errFrame); err != nil {
-					fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write PROTOCOL_ERROR: %v\n", err)
+					slog.Error(fmt.Sprintf("Failed to write PROTOCOL_ERROR: %v", err))
 				}
 				continue
 			}
@@ -1720,7 +1736,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 				errFrame := NewErr(frame.Id, "INVALID_REQUEST", AttributionClassInternal, fmt.Sprintf("Request cap URN '%s' does not parse: %v", capUrn, findErr), nil)
 				errFrame.RoutingId = routingId
 				if writeErr := writer.WriteFrame(errFrame); writeErr != nil {
-					fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write error: %v\n", writeErr)
+					slog.Error(fmt.Sprintf("Failed to write error: %v", writeErr))
 				}
 				continue
 			}
@@ -1730,7 +1746,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 				errFrame := NewErr(frame.Id, "NO_HANDLER", AttributionClassEnvironment, fmt.Sprintf("No handler registered for cap: %s", capUrn), nil)
 				errFrame.RoutingId = routingId
 				if writeErr := writer.WriteFrame(errFrame); writeErr != nil {
-					fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write error: %v\n", writeErr)
+					slog.Error(fmt.Sprintf("Failed to write error: %v", writeErr))
 				}
 				continue
 			}
@@ -1760,7 +1776,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 				grantFrame := NewCredit(requestID, &streamID, n, CreditDirectionRequest)
 				grantFrame.RoutingId = incoming.routingId
 				if err := writer.WriteFrame(grantFrame); err != nil {
-					fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write CREDIT grant: %v\n", err)
+					slog.Error(fmt.Sprintf("Failed to write CREDIT grant: %v", err))
 				}
 			}
 			liveFrames := newUnboundedFrameChanWith(
@@ -1796,7 +1812,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 			pendingIncomingMu.Lock()
 			pendingIncoming[frame.Id.ToString()] = incoming
 			pendingIncomingMu.Unlock()
-			fmt.Fprintf(os.Stderr, "[CartridgeRuntime] REQ: req_id=%s cap=%s - dispatching live\n", frame.Id.ToString(), capUrn)
+			slog.Debug(fmt.Sprintf("REQ: req_id=%s cap=%s - dispatching live", frame.Id.ToString(), capUrn))
 			dispatchOrQueue(&liveHandlerRequest{
 				requestID: frame.Id,
 				capUrn:    capUrn,
@@ -1826,7 +1842,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 			if frame.StreamId == nil {
 				errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal, "CHUNK frame missing stream_id", nil)
 				if err := writer.WriteFrame(errFrame); err != nil {
-					fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write error: %v\n", err)
+					slog.Error(fmt.Sprintf("Failed to write error: %v", err))
 				}
 				continue
 			}
@@ -1835,7 +1851,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 			if err := VerifyChunkChecksum(frame); err != nil {
 				errFrame := NewErr(frame.Id, "CORRUPTED_DATA", AttributionClassInternal, err.Error(), nil)
 				if err := writer.WriteFrame(errFrame); err != nil {
-					fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write error: %v\n", err)
+					slog.Error(fmt.Sprintf("Failed to write error: %v", err))
 				}
 				continue
 			}
@@ -1855,7 +1871,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 					pendingIncomingMu.Unlock()
 					errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal, "CHUNK after request END", nil)
 					if err := writer.WriteFrame(errFrame); err != nil {
-						fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write error: %v\n", err)
+						slog.Error(fmt.Sprintf("Failed to write error: %v", err))
 					}
 					continue
 				}
@@ -1872,7 +1888,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 					pendingIncomingMu.Unlock()
 					errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal, fmt.Sprintf("CHUNK for unknown stream_id: %s", streamID), nil)
 					if err := writer.WriteFrame(errFrame); err != nil {
-						fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write error: %v\n", err)
+						slog.Error(fmt.Sprintf("Failed to write error: %v", err))
 					}
 					continue
 				}
@@ -1886,7 +1902,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 					pendingIncomingMu.Unlock()
 					errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal, fmt.Sprintf("CHUNK for ended stream: %s", streamID), nil)
 					if err := writer.WriteFrame(errFrame); err != nil {
-						fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write error: %v\n", err)
+						slog.Error(fmt.Sprintf("Failed to write error: %v", err))
 					}
 					continue
 				}
@@ -1908,7 +1924,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 				if !foundStream.window.Arrive() {
 					foundStream.broken = true
 					total := pr.dropCounters.Record(DropReasonCreditViolation, frame.FrameType)
-					fmt.Fprintf(os.Stderr, "[CartridgeRuntime] CREDIT_VIOLATION on stream %s (credit_violation_total=%d)\n", streamID, total)
+					slog.Warn(fmt.Sprintf("CREDIT_VIOLATION on stream %s (credit_violation_total=%d)", streamID, total))
 					pendingReq.frames.Send(*NewStreamErr(
 						frame.Id,
 						streamID,
@@ -1942,7 +1958,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 								grantFrame := NewCredit(frame.Id, &streamID, n, CreditDirectionRequest)
 								grantFrame.RoutingId = pendingReq.routingId
 								if err := writer.WriteFrame(grantFrame); err != nil {
-									fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write CREDIT grant: %v\n", err)
+									slog.Error(fmt.Sprintf("Failed to write CREDIT grant: %v", err))
 								}
 							}
 						}
@@ -2031,7 +2047,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 				errFrame := NewErr(targetRid, reason.TerminalCode(), reason.TerminalClass(), reason.TerminalMessage()+" (while queued)", nil)
 				errFrame.RoutingId = queued.routingId
 				if err := writer.WriteFrame(errFrame); err != nil {
-					fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write cancel ERR: %v\n", err)
+					slog.Error(fmt.Sprintf("Failed to write cancel ERR: %v", err))
 				}
 				continue
 			}
@@ -2052,11 +2068,11 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 			runningMu.Unlock()
 			if !isRunning {
 				// Case 3: unknown — already ended, or never seen.
-				fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Cancel for unknown req_id=%s — ignoring\n", key)
+				slog.Debug(fmt.Sprintf("Cancel for unknown req_id=%s — ignoring", key))
 				continue
 			}
 			if !claimed {
-				fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Cancel for req_id=%s whose handler already ended it — nothing to send\n", key)
+				slog.Debug(fmt.Sprintf("Cancel for req_id=%s whose handler already ended it — nothing to send", key))
 				continue
 			}
 			pendingIncomingMu.Lock()
@@ -2080,12 +2096,12 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 					return true
 				}
 				if err := writer.WriteFrame(NewCancelFrame(peer.rid, reason)); err != nil {
-					fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write peer Cancel: %v\n", err)
+					slog.Error(fmt.Sprintf("Failed to write peer Cancel: %v", err))
 				}
 				peer.frames.Close()
 				return true
 			})
-			fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Cancelled in-flight request (cooperative): req_id=%s\n", key)
+			slog.Info(fmt.Sprintf("Cancelled in-flight request (cooperative): req_id=%s", key))
 
 		case FrameTypeErr:
 			// Error frame from host - could be response to peer request
@@ -2117,7 +2133,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 			if frame.StreamId == nil {
 				errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal, "STREAM_START missing stream_id", nil)
 				if err := writer.WriteFrame(errFrame); err != nil {
-					fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write error: %v\n", err)
+					slog.Error(fmt.Sprintf("Failed to write error: %v", err))
 				}
 				continue
 			}
@@ -2125,7 +2141,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 			if frame.MediaUrn == nil {
 				errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal, "STREAM_START missing media_urn", nil)
 				if err := writer.WriteFrame(errFrame); err != nil {
-					fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write error: %v\n", err)
+					slog.Error(fmt.Sprintf("Failed to write error: %v", err))
 				}
 				continue
 			}
@@ -2133,8 +2149,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 			streamID := *frame.StreamId
 			mediaUrn := *frame.MediaUrn
 
-			fmt.Fprintf(os.Stderr, "[CartridgeRuntime] STREAM_START: req_id=%s stream_id=%s media_urn=%s\n",
-				frame.Id.ToString(), streamID, mediaUrn)
+			slog.Debug(fmt.Sprintf("STREAM_START: req_id=%s stream_id=%s media_urn=%s", frame.Id.ToString(), streamID, mediaUrn))
 
 			// STRICT: Add stream with validation
 			pendingIncomingMu.Lock()
@@ -2149,7 +2164,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 					pendingIncomingMu.Unlock()
 					errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal, "STREAM_START after request END", nil)
 					if err := writer.WriteFrame(errFrame); err != nil {
-						fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write error: %v\n", err)
+						slog.Error(fmt.Sprintf("Failed to write error: %v", err))
 					}
 					continue
 				}
@@ -2167,7 +2182,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 					errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal,
 						fmt.Sprintf("request stream '%s' names an output ('%s'): a request stream is an argument", streamID, *frame.Output), nil)
 					if err := writer.WriteFrame(errFrame); err != nil {
-						fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write error: %v\n", err)
+						slog.Error(fmt.Sprintf("Failed to write error: %v", err))
 					}
 					continue
 				}
@@ -2182,7 +2197,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 					pendingIncomingMu.Unlock()
 					errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal, fmt.Sprintf("Duplicate stream_id: %s", streamID), nil)
 					if err := writer.WriteFrame(errFrame); err != nil {
-						fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write error: %v\n", err)
+						slog.Error(fmt.Sprintf("Failed to write error: %v", err))
 					}
 					continue
 				}
@@ -2208,7 +2223,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 				// which reconstructed a bare STREAM_START and lost them.
 				pendingReq.frames.Send(*frame)
 				pendingIncomingMu.Unlock()
-				fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Incoming stream started: %s\n", streamID)
+				slog.Debug(fmt.Sprintf("Incoming stream started: %s", streamID))
 				continue
 			}
 			pendingIncomingMu.Unlock()
@@ -2221,7 +2236,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 				// Forward bare STREAM_START frame to handler
 				pendingReq.frames.Send(*frame)
 			} else {
-				fmt.Fprintf(os.Stderr, "[CartridgeRuntime] STREAM_START for unknown request_id: %s\n", frame.Id.ToString())
+				slog.Warn(fmt.Sprintf("STREAM_START for unknown request_id: %s", frame.Id.ToString()))
 			}
 
 		case FrameTypeStreamEnd:
@@ -2229,13 +2244,13 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 			if frame.StreamId == nil {
 				errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal, "STREAM_END missing stream_id", nil)
 				if err := writer.WriteFrame(errFrame); err != nil {
-					fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write error: %v\n", err)
+					slog.Error(fmt.Sprintf("Failed to write error: %v", err))
 				}
 				continue
 			}
 
 			streamID := *frame.StreamId
-			fmt.Fprintf(os.Stderr, "[CartridgeRuntime] STREAM_END: stream_id=%s\n", streamID)
+			slog.Debug(fmt.Sprintf("STREAM_END: stream_id=%s", streamID))
 
 			// STRICT: Mark stream as complete with validation
 			pendingIncomingMu.Lock()
@@ -2252,13 +2267,13 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 					pendingIncomingMu.Unlock()
 					errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal, fmt.Sprintf("STREAM_END for unknown stream_id: %s", streamID), nil)
 					if err := writer.WriteFrame(errFrame); err != nil {
-						fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write error: %v\n", err)
+						slog.Error(fmt.Sprintf("Failed to write error: %v", err))
 					}
 					continue
 				}
 
 				foundStream.complete = true
-				fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Incoming stream marked complete: %s\n", streamID)
+				slog.Debug(fmt.Sprintf("Incoming stream marked complete: %s", streamID))
 
 				// A broken stream ended with its error; its STREAM_END is
 				// not forwarded (L12).
@@ -2295,7 +2310,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 				// Forward bare STREAM_END frame to handler
 				pendingReq.frames.Send(*frame)
 			} else {
-				fmt.Fprintf(os.Stderr, "[CartridgeRuntime] STREAM_END for unknown request_id: %s\n", frame.Id.ToString())
+				slog.Warn(fmt.Sprintf("STREAM_END for unknown request_id: %s", frame.Id.ToString()))
 			}
 
 		case FrameTypeCredit:
@@ -2438,7 +2453,7 @@ func (pr *CartridgeRuntime) dispatchCliPayload(capDef *cap.Cap, handler HandlerF
 		var arguments []interface{}
 		if len(payload) > 0 {
 			if err := cborlib.Unmarshal(payload, &arguments); err != nil {
-				fmt.Fprintf(os.Stderr, "Failed to decode CBOR arguments: %v\n", err)
+				slog.Error(fmt.Sprintf("Failed to decode CBOR arguments: %v", err))
 				return
 			}
 		}
@@ -2475,7 +2490,7 @@ func (pr *CartridgeRuntime) dispatchCliPayload(capDef *cap.Cap, handler HandlerF
 
 			cborValue, err := cborlib.Marshal(value)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "Failed to encode argument value: %v\n", err)
+				slog.Error(fmt.Sprintf("Failed to encode argument value: %v", err))
 				continue
 			}
 			checksum := ComputeChecksum(cborValue)
@@ -3251,9 +3266,7 @@ func (s *syncFrameWriter) WriteFrame(frame *Frame) error {
 		ends = write.Ends
 	case model.WriteSuppress:
 		total := s.stragglers.Record(frame.FrameType)
-		fmt.Fprintf(os.Stderr,
-			"[CartridgeRuntime] writer: suppressed benign post-terminal straggler — END/ERR already written for this flow, the frame is moot (L4) type=%v rid=%s straggler_total=%d\n",
-			frame.FrameType, frame.Id.ToString(), total)
+		slog.Debug(fmt.Sprintf("writer: suppressed benign post-terminal straggler — END/ERR already written for this flow, the frame is moot (L4) type=%v rid=%s straggler_total=%d", frame.FrameType, frame.Id.ToString(), total))
 		return nil
 	default:
 		panic(fmt.Sprintf("BUG: unknown answer to a write: %T", write))
@@ -3264,9 +3277,7 @@ func (s *syncFrameWriter) WriteFrame(frame *Frame) error {
 	err := s.writer.WriteFrame(frame)
 	if err != nil {
 		total := s.drops.Record(DropReasonChannelClosed, frame.FrameType)
-		fmt.Fprintf(os.Stderr,
-			"[CartridgeRuntime] frame dropped: output write failed (channel_closed_total=%d) type=%v rid=%s: %v\n",
-			total, frame.FrameType, frame.Id.ToString(), err)
+		slog.Warn(fmt.Sprintf("frame dropped: output write failed (channel_closed_total=%d) type=%v rid=%s: %v", total, frame.FrameType, frame.Id.ToString(), err))
 		return err
 	}
 	// Clean up flow tracking + mark terminal after terminal frames
@@ -3875,7 +3886,7 @@ func (e *threadSafeEmitter) EmitLog(level string, class AttributionClass, messag
 	frame := NewLog(e.requestID, level, class, message, argUrn)
 	frame.RoutingId = e.routingId
 	if err := e.writer.WriteFrame(frame); err != nil {
-		fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write log: %v\n", err)
+		slog.Error(fmt.Sprintf("Failed to write log: %v", err))
 	}
 }
 
@@ -3883,7 +3894,7 @@ func (e *threadSafeEmitter) Progress(progress float32, message string) {
 	frame := NewProgress(e.requestID, progress, message)
 	frame.RoutingId = e.routingId
 	if err := e.writer.WriteFrame(frame); err != nil {
-		fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write progress: %v\n", err)
+		slog.Error(fmt.Sprintf("Failed to write progress: %v", err))
 	}
 }
 
@@ -4097,7 +4108,7 @@ func (p *peerInvokerImpl) Invoke(capUrn string, arguments []cap.CapArgumentValue
 	grant := func(streamID string, n uint64) {
 		grantFrame := NewCredit(requestID, &streamID, n, CreditDirectionResponse)
 		if err := p.writer.WriteFrame(grantFrame); err != nil {
-			fmt.Fprintf(os.Stderr, "[CartridgeRuntime] Failed to write peer-response CREDIT grant: %v\n", err)
+			slog.Error(fmt.Sprintf("Failed to write peer-response CREDIT grant: %v", err))
 		}
 	}
 	pending.frames = newUnboundedFrameChanWith(
