@@ -118,7 +118,7 @@ func startNaming(t *testing.T, sent []started, output string) started {
 // TEST7273: a handler may state what an output gave, inside what the output
 // declares, before its stream starts. A declared cap's main output takes a
 // label inside its declared out=, read complete, and its STREAM_START carries
-// it; another output takes one inside its own URN. A label outside the
+// it; another output takes one inside its own URN, read complete. A label outside the
 // output, one stated after the stream started, one on the main output of an
 // effect=none cap and one on an output that carries the input are each
 // refused, naming the stream's default label and the label stated.
@@ -172,17 +172,22 @@ func Test7273_a_handler_states_what_an_output_gave_inside_what_it_declares(t *te
 	assert.Contains(t, fixed, listOfRecords)
 	assert.Contains(t, fixed, media("media:enc=utf8;fmt=json"))
 
-	// Another output: inside its own URN it is stated, an output that
-	// carries the input takes none.
+	// Another output: inside its own URN read complete it is stated, a tag
+	// the URN does not say is outside it, and an output that carries the
+	// input takes none.
 	definition := regressCap(t)
 	manifest := createTestManifest("Regress", "1.0.0", "Test", []*cap.Cap{definition})
 	recorded = newRecordedOutputs(t, definition.UrnString(), manifest)
+	noteUrn := media("media:note;enc=utf8")
 	shortNote := media("media:enc=utf8;note;short")
 	note, err := recorded.outputs.streamFor(noteOut)
 	require.NoError(t, err)
-	require.NoError(t, note.Label(shortNote))
+	more := refusal(note.Label(shortNote))
+	assert.Contains(t, more, noteOut)
+	assert.Contains(t, more, shortNote)
+	require.NoError(t, note.Label(noteUrn))
 	require.NoError(t, note.(outputStream).startDeclared(false))
-	assert.Equal(t, shortNote, startNaming(t, startsOf(recorded.frames(t)), noteOut).label)
+	assert.Equal(t, noteUrn, startNaming(t, startsOf(recorded.frames(t)), noteOut).label)
 	residuals, err := recorded.outputs.streamFor(residualsOut)
 	require.NoError(t, err)
 	outsideNote := refusal(residuals.Label(shortNote))
@@ -328,50 +333,126 @@ func residualsOnly(fail bool) HandlerFunc {
 
 func silent(<-chan Frame, StreamEmitter, PeerInvoker) error { return nil }
 
+// mainOnly writes one value on the main output and nothing else.
+func mainOnly(_ <-chan Frame, emitter StreamEmitter, _ PeerInvoker) error {
+	return emitter.EmitCbor([]byte("the fit"))
+}
+
+// TEST7370: what the runtime does for an output the handler did not write to,
+// once it has returned OK. A required single value fails the request,
+// HANDLER_ERROR, class internal, naming the cartridge, the output and the cap;
+// nothing is closed or made up for it. A required sequence is sent as an empty
+// sequence: STREAM_START stating a sequence, then STREAM_END promising no
+// chunks. An optional output is not sent: it did not fire.
+func Test7370_an_unwritten_required_value_fails_and_a_required_sequence_is_empty(t *testing.T) {
+	definition := regressCap(t)
+	manifest := createTestManifest("Regress", "1.0.0", "Test", []*cap.Cap{definition})
+
+	// The fit written, nothing else: the residuals are an empty sequence, the
+	// optional outputs are not sent.
+	all := liveRun(t, definition.UrnString(), manifest, mainOnly)
+	sent := startsOf(all)
+	require.Len(t, sent, 2, "the fit and the empty residuals, nothing optional: %+v", sent)
+	residuals := startNaming(t, sent, residualsOut)
+	assert.True(t, residuals.isSequence, "the residuals are declared a sequence")
+	var residualFrames []Frame
+	for _, frame := range all {
+		if frame.StreamId != nil && *frame.StreamId == residuals.streamID {
+			residualFrames = append(residualFrames, frame)
+		}
+	}
+	require.Len(t, residualFrames, 2, "STREAM_START and STREAM_END only")
+	require.Equal(t, FrameTypeStreamEnd, residualFrames[1].FrameType)
+	require.NotNil(t, residualFrames[1].ChunkCount)
+	assert.Equal(t, uint64(0), *residualFrames[1].ChunkCount)
+	assert.Equal(t, 2, countOf(all, FrameTypeStreamEnd))
+	assert.Equal(t, FrameTypeEnd, all[len(all)-1].FrameType)
+
+	// Nothing written: the fit is missing, and the request fails.
+	all = liveRun(t, definition.UrnString(), manifest, silent)
+	assert.Empty(t, startsOf(all), "nothing is sent for a request that failed")
+	require.Len(t, all, 1)
+	require.Equal(t, FrameTypeErr, all[0].FrameType)
+	assert.Equal(t, "HANDLER_ERROR", all[0].ErrorCode())
+	class, err := all[0].AttributionClass()
+	require.NoError(t, err)
+	assert.Equal(t, AttributionClassInternal, class)
+	assert.Equal(t, "Regress did not give its output 'fit', which "+definition.UrnString()+" requires as one value", all[0].ErrorMessage())
+}
+
+// TEST7371: a label a handler states for an output other than the main one is
+// held to that output read complete: an output does not give what it does not
+// mention. An output declared media:enc=utf8;fmt=json refuses
+// media:enc=utf8;fmt=json;record, naming both, and takes
+// media:enc=utf8;fmt=json; one declared media:enc=utf8;fmt=json;?record takes
+// both.
+func Test7371_another_outputs_stated_label_is_inside_it_read_complete(t *testing.T) {
+	media := func(text string) string {
+		parsed, err := urn.NewMediaUrnFromString(text)
+		require.NoError(t, err)
+		return parsed.String()
+	}
+	json := media("media:enc=utf8;fmt=json")
+	record := media("media:enc=utf8;fmt=json;record")
+	summarize := func(data string) *recordedOutputs {
+		parsed, err := urn.NewCapUrnFromString(`cap:in="media:enc=utf8";summarize;out="media:enc=utf8;summary"`)
+		require.NoError(t, err)
+		stdin := "media:enc=utf8"
+		c := cap.NewCapWithArgs(parsed, "Summarize", []string{"summarize"},
+			[]cap.CapArg{cap.NewCapArg("media:enc=utf8", "input", true, []cap.ArgSource{{Stdin: &stdin}})})
+		c.AddOutput(*cap.NewCapOutput("media:enc=utf8;summary", "summary", "The summary"))
+		c.AddOutput(*cap.NewCapOutput(data, "data", "What it read"))
+		require.NoError(t, cap.ValidateCapDefinition(c), "the fixture is a valid definition")
+		return newRecordedOutputs(t, c.UrnString(), createTestManifest("Summarize", "1.0.0", "Test", []*cap.Cap{c}))
+	}
+
+	recorded := summarize("media:enc=utf8;fmt=json")
+	data, err := recorded.outputs.streamFor("media:enc=utf8;fmt=json")
+	require.NoError(t, err)
+	refused := data.Label(record)
+	require.Error(t, refused)
+	assert.Contains(t, refused.Error(), record)
+	assert.Contains(t, refused.Error(), json+"'")
+	require.NoError(t, data.Label(json))
+	require.NoError(t, data.(outputStream).startDeclared(false))
+	assert.Equal(t, json, startsOf(recorded.frames(t))[0].label)
+
+	for _, stated := range []string{record, json} {
+		recorded := summarize("media:enc=utf8;fmt=json;?record")
+		data, err := recorded.outputs.streamFor("media:enc=utf8;fmt=json;?record")
+		require.NoError(t, err)
+		require.NoError(t, data.Label(stated), stated)
+		require.NoError(t, data.(outputStream).startDeclared(false))
+		assert.Equal(t, stated, startsOf(recorded.frames(t))[0].label)
+	}
+}
+
 // TEST12720: what the runtime sends for outputs the handler did not write to,
-// once it has returned. A required output is sent empty in its declared
-// cardinality, so its consumers get a value; an optional one is not sent — it
-// did not fire. A handler that failed gets nothing sent on its behalf.
+// once it has returned, beyond TEST7370. A handler that wrote a required
+// sequence and not the required single value fails, and what it wrote is left
+// open — the request ends with ERR. A handler that failed gets nothing sent on
+// its behalf. A cap whose `out=` is void has no output; one served without a
+// definition answers on the one output its URN states, a single value it must
+// write; a main output declared a sequence is sent empty; one declared
+// optional is not sent.
 func Test12720_unwritten_outputs_when_the_handler_returns(t *testing.T) {
 	definition := regressCap(t)
 	manifest := createTestManifest("Regress", "1.0.0", "Test", []*cap.Cap{definition})
 
+	// The residuals written, the fit not: the request fails naming the fit,
+	// and the residuals' stream is not closed for it.
 	all := liveRun(t, definition.UrnString(), manifest, residualsOnly(false))
 	sent := startsOf(all)
-	require.Len(t, sent, 2, "the written output and the required unwritten one: %+v", sent)
-	named := []string{}
-	for _, each := range sent {
-		if each.output != "" {
-			named = append(named, each.output)
-		}
-	}
-	assert.Equal(t, []string{residualsOut}, named, "the residuals are named; optional outputs did not fire")
-	// The other stream is the main output's: it names none.
-	fit := startNaming(t, sent, "")
-	assert.Equal(t, fitOut, fit.label)
-	assert.False(t, fit.isSequence, "the fit is declared a single value")
-	// The empty stream is a whole stream: STREAM_END promising no chunks.
-	var fitFrames []Frame
-	for _, frame := range all {
-		if frame.StreamId != nil && *frame.StreamId == fit.streamID {
-			fitFrames = append(fitFrames, frame)
-		}
-	}
-	require.Len(t, fitFrames, 2, "STREAM_START and STREAM_END only")
-	require.Equal(t, FrameTypeStreamEnd, fitFrames[1].FrameType)
-	require.NotNil(t, fitFrames[1].ChunkCount)
-	assert.Equal(t, uint64(0), *fitFrames[1].ChunkCount)
-	// Every stream that was opened was closed, and then the request.
-	assert.Equal(t, 2, countOf(all, FrameTypeStreamEnd))
-	assert.Equal(t, 1, countOf(all, FrameTypeEnd))
-	assert.Equal(t, FrameTypeEnd, all[len(all)-1].FrameType, "END comes after every stream's end")
-	assert.Equal(t, 0, countOf(all, FrameTypeErr))
+	require.Len(t, sent, 1, "%+v", sent)
+	assert.Equal(t, residualsOut, sent[0].output)
+	assert.Equal(t, 0, countOf(all, FrameTypeStreamEnd))
+	assert.Equal(t, 0, countOf(all, FrameTypeEnd))
+	require.Equal(t, FrameTypeErr, all[len(all)-1].FrameType)
+	assert.Contains(t, all[len(all)-1].ErrorMessage(), "'fit'")
 
 	// The stream a handler is given is its cap's main output: what it writes
 	// there is the cap's answer, on the stream that names no output.
-	all = liveRun(t, definition.UrnString(), manifest, func(_ <-chan Frame, emitter StreamEmitter, _ PeerInvoker) error {
-		return emitter.EmitCbor([]byte("the fit"))
-	})
+	all = liveRun(t, definition.UrnString(), manifest, mainOnly)
 	sent = startsOf(all)
 	answer := startNaming(t, sent, "")
 	wrote := 0
@@ -383,13 +464,6 @@ func Test12720_unwritten_outputs_when_the_handler_returns(t *testing.T) {
 	}
 	assert.Equal(t, 1, wrote)
 
-	// A required SEQUENCE output nobody wrote to is an empty sequence.
-	all = liveRun(t, definition.UrnString(), manifest, silent)
-	sent = startsOf(all)
-	require.Len(t, sent, 2, "%+v", sent)
-	assert.True(t, startNaming(t, sent, residualsOut).isSequence, "the residuals are declared a sequence")
-	assert.Equal(t, 2, countOf(all, FrameTypeStreamEnd))
-
 	// A failed handler: only what it wrote itself, and that left open — the
 	// request ends with ERR, not with outputs made up for it.
 	all = liveRun(t, definition.UrnString(), manifest, residualsOnly(true))
@@ -399,6 +473,7 @@ func Test12720_unwritten_outputs_when_the_handler_returns(t *testing.T) {
 	assert.Equal(t, 0, countOf(all, FrameTypeStreamEnd))
 	assert.Equal(t, 0, countOf(all, FrameTypeEnd))
 	assert.Equal(t, 1, countOf(all, FrameTypeErr))
+	assert.Equal(t, "no fit", all[len(all)-1].ErrorMessage(), "its own failure")
 
 	// A cap whose `out=` is void has no output: nothing is opened for it, and
 	// the request still ends.
@@ -411,7 +486,7 @@ func Test12720_unwritten_outputs_when_the_handler_returns(t *testing.T) {
 	// a cap that passes its input through labels the stream with the input's
 	// type and names the output its `out=`.
 	pass := `cap:effect=none;in="media:enc=utf8;line";out="media:enc=utf8";pass`
-	sent = startsOf(liveRun(t, pass, nil, silent))
+	sent = startsOf(liveRun(t, pass, nil, mainOnly))
 	require.Len(t, sent, 1)
 	assert.Equal(t, "", sent[0].output, "the main output's stream names no output")
 	derived, err := DeriveResponseMedia(pass)
@@ -419,10 +494,18 @@ func Test12720_unwritten_outputs_when_the_handler_returns(t *testing.T) {
 	assert.Equal(t, derived, sent[0].label)
 	assert.NotEqual(t, "media:enc=utf8", sent[0].label, "the label is the input's type")
 
-	// A cap served without a definition answers on the one output its URN states.
-	sent = startsOf(liveRun(t, `cap:in="media:enc=utf8";count;out="media:integer"`, nil, silent))
+	// A cap served without a definition answers on the one output its URN
+	// states: a single value, which a handler that wrote nothing did not give,
+	// named by its URN for want of a name.
+	count := `cap:in="media:enc=utf8";count;out="media:integer"`
+	sent = startsOf(liveRun(t, count, nil, mainOnly))
 	require.Len(t, sent, 1)
 	assert.Equal(t, started{label: "media:integer", streamID: sent[0].streamID}, sent[0])
+	all = liveRun(t, count, nil, silent)
+	assert.Empty(t, startsOf(all))
+	require.Len(t, all, 1)
+	require.Equal(t, FrameTypeErr, all[0].FrameType)
+	assert.Contains(t, all[0].ErrorMessage(), "'media:integer'")
 
 	// An output the definition marks optional and the handler does not write
 	// is not sent even when it is the main one.
