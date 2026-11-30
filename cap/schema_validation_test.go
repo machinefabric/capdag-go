@@ -199,12 +199,14 @@ func Test6271_SchemaValidator_ValidateArguments_Integration(t *testing.T) {
 		"required": []interface{}{"name"},
 	}
 
-	registry.AddSpec((media.NewMediaDefWithSchema(
+	if err := registry.AddSpec((media.NewMediaDefWithSchema(
 		"media:user;enc=utf8;record",
 		"application/json",
 		"https://example.com/schema/user",
 		userSchema,
-	)).ToStored())
+	)).ToStored()); err != nil {
+		panic(err)
+	}
 
 	// Add argument referencing the custom spec using new architecture
 	cliFlag := "--user"
@@ -314,12 +316,14 @@ func Test6182_InputValidator_WithSchemaValidation(t *testing.T) {
 		"required": []interface{}{"value"},
 	}
 
-	registry.AddSpec((media.NewMediaDefWithSchema(
+	if err := registry.AddSpec((media.NewMediaDefWithSchema(
 		"media:config;enc=utf8;record",
 		"application/json",
 		"https://example.com/schema/config",
 		schema,
-	)).ToStored())
+	)).ToStored()); err != nil {
+		panic(err)
+	}
 
 	cliFlag := "--config"
 	pos := 0
@@ -378,12 +382,14 @@ func Test6183_OutputValidator_WithSchemaValidation(t *testing.T) {
 		"required": []interface{}{"status"},
 	}
 
-	registry.AddSpec((media.NewMediaDefWithSchema(
+	if err := registry.AddSpec((media.NewMediaDefWithSchema(
 		"media:result;enc=utf8;record",
 		"application/json",
 		"https://example.com/schema/result",
 		schema,
-	)).ToStored())
+	)).ToStored()); err != nil {
+		panic(err)
+	}
 
 	output := NewCapOutput("media:result;enc=utf8;record", "output", "Command result")
 	cap.AddOutput(*output)
@@ -434,12 +440,14 @@ func Test6184_CapValidationCoordinator_EndToEnd(t *testing.T) {
 		"required": []interface{}{"query"},
 	}
 
-	registry.AddSpec((media.NewMediaDefWithSchema(
+	if err := registry.AddSpec((media.NewMediaDefWithSchema(
 		"media:query-params;enc=utf8;record",
 		"application/json",
 		"https://example.com/schema/query-params",
 		inputSchema,
-	)).ToStored())
+	)).ToStored()); err != nil {
+		panic(err)
+	}
 
 	cliFlag := "--query"
 	pos := 0
@@ -469,12 +477,14 @@ func Test6184_CapValidationCoordinator_EndToEnd(t *testing.T) {
 		"required": []interface{}{"results", "total"},
 	}
 
-	registry.AddSpec((media.NewMediaDefWithSchema(
+	if err := registry.AddSpec((media.NewMediaDefWithSchema(
 		"media:query-results;enc=utf8;record",
 		"application/json",
 		"https://example.com/schema/query-results",
 		outputSchema,
-	)).ToStored())
+	)).ToStored()); err != nil {
+		panic(err)
+	}
 
 	output := NewCapOutput("media:query-results;enc=utf8;record", "output", "Query results")
 	cap.AddOutput(*output)
@@ -653,7 +663,9 @@ func Test6317_MediaUrnResolutionWithRegistry(t *testing.T) {
 		{Urn: standard.MediaJSON, MediaType: "application/json", ProfileURI: media.ProfileObj},
 		{Urn: media.MediaIdentity, MediaType: "application/octet-stream"},
 	} {
-		registry.AddSpec(def.ToStored())
+		if err := registry.AddSpec(def.ToStored()); err != nil {
+			panic(err)
+		}
 	}
 
 	resolved, err := media.ResolveMediaUrn(media.MediaString, registry)
@@ -690,7 +702,9 @@ func Test6320_CustomMediaUrnResolution(t *testing.T) {
 			map[string]interface{}{"type": "object"},
 		),
 	} {
-		registry.AddSpec(def.ToStored())
+		if err := registry.AddSpec(def.ToStored()); err != nil {
+			panic(err)
+		}
 	}
 
 	// Resolution

@@ -21,7 +21,9 @@ func testRegistry(t *testing.T) *testMediaDefSource {
 		{Urn: "media:", MediaType: "application/octet-stream"},
 		{Urn: "media:void", MediaType: "application/x-void", ProfileURI: media.ProfileVoid},
 	} {
-		registry.AddSpec(def.ToStored())
+		if err := registry.AddSpec(def.ToStored()); err != nil {
+			panic(err)
+		}
 	}
 	return registry
 }

@@ -28,28 +28,34 @@ func createTestFabricRegistry(t *testing.T) *fabric.FabricRegistry {
 	registry := fabric.NewForTest()
 
 	// PDF.
-	registry.AddSpec(media.StoredMediaDef{
+	if err := registry.AddSpec(media.StoredMediaDef{
 		Urn:        "media:document;ext=pdf",
 		MediaType:  "application/pdf",
 		Title:      "PDF",
 		Extensions: []string{"pdf"},
-	})
+	}); err != nil {
+		panic(err)
+	}
 
 	// JSON family.
-	registry.AddSpec(media.StoredMediaDef{
+	if err := registry.AddSpec(media.StoredMediaDef{
 		Urn:        "media:enc=utf8;ext=json;fmt=json;record",
 		MediaType:  "application/json",
 		Title:      "JSON",
 		Extensions: []string{"json"},
-	})
+	}); err != nil {
+		panic(err)
+	}
 
 	// Plain text.
-	registry.AddSpec(media.StoredMediaDef{
+	if err := registry.AddSpec(media.StoredMediaDef{
 		Urn:        "media:enc=utf8;ext=txt;list;plain-text",
 		MediaType:  "text/plain",
 		Title:      "Text",
 		Extensions: []string{"txt"},
-	})
+	}); err != nil {
+		panic(err)
+	}
 
 	return registry
 }

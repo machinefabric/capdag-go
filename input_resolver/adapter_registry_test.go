@@ -15,12 +15,14 @@ import (
 func createTestRegistry(t *testing.T) *fabric.FabricRegistry {
 	t.Helper()
 	registry := fabric.NewForTest()
-	registry.AddSpec(media.StoredMediaDef{
+	if err := registry.AddSpec(media.StoredMediaDef{
 		Urn:        "media:enc=utf8;ext=json;fmt=json;record",
 		MediaType:  "application/json",
 		Title:      "JSON",
 		Extensions: []string{"json"},
-	})
+	}); err != nil {
+		panic(err)
+	}
 	return registry
 }
 

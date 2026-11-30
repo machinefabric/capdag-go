@@ -68,12 +68,14 @@ func Test051_input_validation_success(t *testing.T) {
 	registry := newTestMediaDefSource()
 	// The unified registry resolves the cap's referenced media URNs
 	// at validation time; seed the spec the cap references.
-	registry.AddSpec(media.MediaDef{
+	if err := registry.AddSpec(media.MediaDef{
 		Urn:        standard.MediaString,
 		MediaType:  "text/plain",
 		Title:      "String",
 		ProfileURI: media.ProfileStr,
-	}.ToStored())
+	}.ToStored()); err != nil {
+		panic(err)
+	}
 
 	err = validator.ValidateArguments(cap, inputArgs, registry)
 	assert.NoError(t, err)
@@ -103,12 +105,14 @@ func Test053_input_validation_wrong_type(t *testing.T) {
 	cap := NewCap(u, "Test Capability", []string{"test-command"})
 
 	registry := newTestMediaDefSource()
-	registry.AddSpec((media.NewMediaDefWithSchema(
+	if err := registry.AddSpec((media.NewMediaDefWithSchema(
 		standard.MediaInteger,
 		"text/plain",
 		"https://capdag.com/schema/integer",
 		map[string]interface{}{"type": "integer"},
-	)).ToStored())
+	)).ToStored()); err != nil {
+		panic(err)
+	}
 	cap.AddArg(NewCapArg(standard.MediaInteger, "arg", true, []ArgSource{positionSource(0)}))
 
 	inputArgs := []interface{}{"not_a_number"}

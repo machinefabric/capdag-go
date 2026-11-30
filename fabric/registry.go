@@ -2416,10 +2416,11 @@ func newForTestInDirAt(config Config, registryDir string, manifestVersion uint32
 	return r
 }
 
-// AddCapsToCache inserts caps directly into the in-memory cache and records
-// each in the manifest at its version. A cap at version 0 is one no registry
-// has published (a dev cartridge's, or a test fixture's); it is recorded at
-// the pinned manifest version, the snapshot it now belongs to.
+// AddCapsToCache inserts caps directly into the in-memory cache, each keyed
+// by its URN's canonical text, and records each in the manifest at its
+// version. A cap at version 0 is one no registry has published (a dev
+// cartridge's, or a test fixture's); it is recorded at the pinned manifest
+// version, the snapshot it now belongs to.
 func (r *FabricRegistry) AddCapsToCache(caps []*cap.Cap) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -2427,34 +2428,31 @@ func (r *FabricRegistry) AddCapsToCache(caps []*cap.Cap) {
 		if c.Version == 0 {
 			c.Version = r.manifestVersion
 		}
-		normalized, err := NormalizeCapURN(c.Urn.String())
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[WARN] AddCapsToCache: skipping cap: %v\n", err)
-			continue
-		}
-		r.cachedCaps[normalized] = c
-		r.manifest.Caps[normalized] = c.Version
+		key := c.Urn.String()
+		r.cachedCaps[key] = c
+		r.manifest.Caps[key] = c.Version
 	}
 }
 
-// AddSpec inserts a media def directly into the in-memory cache and records it
-// in the manifest, which is then no longer the file it was read from. A media
-// def at version 0 is recorded at the pinned manifest version, as
-// AddCapsToCache records a cap.
-func (r *FabricRegistry) AddSpec(spec media.StoredMediaDef) {
+// AddSpec inserts a media def directly into the in-memory cache, keyed by its
+// URN's canonical text, and records it in the manifest, which is then no
+// longer the file it was read from. A media def at version 0 is recorded at
+// the pinned manifest version, as AddCapsToCache records a cap. A media def
+// whose URN does not parse is refused, naming it, and nothing is cached.
+func (r *FabricRegistry) AddSpec(spec media.StoredMediaDef) error {
+	normalized, err := NormalizeMediaURN(spec.Urn)
+	if err != nil {
+		return err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if spec.Version == 0 {
 		spec.Version = r.manifestVersion
 	}
-	normalized, err := NormalizeMediaURN(spec.Urn)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "[WARN] AddSpec: skipping media def: %v\n", err)
-		return
-	}
 	r.cachedSpecs[normalized] = spec
 	r.manifest.Media[normalized] = spec.Version
 	r.manifestPath = ""
+	return nil
 }
 
 // PinMediaDefForTest names a media def in the pinned manifest at defver
@@ -2480,28 +2478,46 @@ func (r *FabricRegistry) PinAliasForTest(name string, defver uint32) {
 }
 
 // InsertCachedAliasForTest inserts one alias directly into the in-memory cache
-// and registers its defver in the manifest, bypassing the network.
-func (r *FabricRegistry) InsertCachedAliasForTest(alias media.StoredAlias) {
-	r.AddAliasesToCache([]media.StoredAlias{alias})
+// and registers its defver in the manifest, bypassing the network, as
+// AddAliasesToCache does.
+func (r *FabricRegistry) InsertCachedAliasForTest(alias media.StoredAlias) error {
+	return r.AddAliasesToCache([]media.StoredAlias{alias})
 }
 
-// AddAliasesToCache inserts aliases directly into the in-memory cache and
-// registers each defver in the manifest, bypassing the network.
-func (r *FabricRegistry) AddAliasesToCache(aliases []media.StoredAlias) {
+// AddAliasesToCache inserts aliases directly into the in-memory cache, each
+// held and keyed under its normalized name, and registers each defver in the manifest,
+// bypassing the network. An alias whose name is not an alias name is refused,
+// naming it, and nothing of the batch is cached.
+func (r *FabricRegistry) AddAliasesToCache(aliases []media.StoredAlias) error {
+	names := make([]string, len(aliases))
+	for i, alias := range aliases {
+		normalized, err := media.NormalizeAliasName(alias.Name)
+		if err != nil {
+			return errf(ErrValidation, "invalid alias name: %v", err)
+		}
+		names[i] = normalized
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, alias := range aliases {
-		r.cachedAliases[alias.Name] = alias
-		r.manifest.Aliases[alias.Name] = alias.Version
+	for i, alias := range aliases {
+		alias.Name = names[i]
+		r.cachedAliases[names[i]] = alias
+		r.manifest.Aliases[names[i]] = alias.Version
 	}
+	return nil
 }
 
 // InsertCachedDimForTest inserts a dim directly into the in-memory cache and
 // registers its defver in the manifest, bypassing the network. Mirrors
-// InsertCachedAliasForTest.
-func (r *FabricRegistry) InsertCachedDimForTest(dim media.StoredDim) {
+// InsertCachedAliasForTest: a dim whose name is not a dim name is refused,
+// naming it, and nothing is cached.
+func (r *FabricRegistry) InsertCachedDimForTest(dim media.StoredDim) error {
+	if !media.IsDimName(dim.Name) {
+		return errf(ErrValidation, "'%s' is not a dim name", dim.Name)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.cachedDims[dim.Name] = dim
 	r.manifest.Dims[dim.Name] = dim.Version
+	return nil
 }

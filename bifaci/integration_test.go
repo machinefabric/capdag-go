@@ -27,7 +27,9 @@ func createTestRegistry(t *testing.T) *testMediaDefSource {
 		{Urn: "media:", MediaType: "application/octet-stream"},
 		{Urn: "media:void", MediaType: "application/x-void", ProfileURI: media.ProfileVoid},
 	} {
-		registry.AddSpec(def.ToStored())
+		if err := registry.AddSpec(def.ToStored()); err != nil {
+			panic(err)
+		}
 	}
 	return registry
 }
@@ -128,7 +130,9 @@ func Test6433_IntegrationCapValidation(t *testing.T) {
 		{Urn: standard.MediaJSON, MediaType: "application/json", ProfileURI: media.ProfileObj},
 		{Urn: standard.MediaString, MediaType: "text/plain", ProfileURI: media.ProfileStr},
 	} {
-		registry.AddSpec(def.ToStored())
+		if err := registry.AddSpec(def.ToStored()); err != nil {
+			panic(err)
+		}
 	}
 
 	// Add required string argument using new architecture
@@ -166,7 +170,9 @@ func Test0183_IntegrationMediaUrnResolution(t *testing.T) {
 		{Urn: standard.MediaJSON, MediaType: "application/json", ProfileURI: media.ProfileObj},
 		{Urn: standard.MediaIdentity, MediaType: "application/octet-stream"},
 	} {
-		registry.AddSpec(def.ToStored())
+		if err := registry.AddSpec(def.ToStored()); err != nil {
+			panic(err)
+		}
 	}
 
 	// Test string media URN resolution
@@ -191,11 +197,13 @@ func Test0183_IntegrationMediaUrnResolution(t *testing.T) {
 	assert.False(t, resolved.HasEncoding(), "identity media carries no enc= tag")
 
 	// Test custom media URN resolution
-	registry.AddSpec(media.MediaDef{
+	if err := registry.AddSpec(media.MediaDef{
 		Urn:        "media:custom;enc=utf8",
 		MediaType:  "text/html",
 		ProfileURI: "https://example.com/schema/html",
-	}.ToStored())
+	}.ToStored()); err != nil {
+		panic(err)
+	}
 
 	resolved, err = media.ResolveMediaUrn("media:custom;enc=utf8", registry)
 	require.NoError(t, err)

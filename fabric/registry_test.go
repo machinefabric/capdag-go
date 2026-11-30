@@ -211,7 +211,9 @@ func Test1887_ManifestSerdeRoundTripsAliases(t *testing.T) {
 // TEST1888: resolve_alias returns the alias target untyped. Seeding a media alias and resolving it yields the media URN; a malformed alias name is rejected before any lookup.
 func Test1888_ResolveAliasReturnsTarget(t *testing.T) {
 	reg := NewForTest()
-	reg.InsertCachedAliasForTest(media.StoredAlias{Name: "jsondoc", Target: "media:enc=utf8;fmt=json;record", Version: 1})
+	if err := reg.InsertCachedAliasForTest(media.StoredAlias{Name: "jsondoc", Target: "media:enc=utf8;fmt=json;record", Version: 1}); err != nil {
+		panic(err)
+	}
 
 	target, err := reg.ResolveAlias("jsondoc")
 	require.NoError(t, err)
@@ -232,7 +234,9 @@ func Test1888_ResolveAliasReturnsTarget(t *testing.T) {
 // Test1889: resolve alias typed enforces the expected kind.
 func Test1889_ResolveAliasTypedEnforcesKind(t *testing.T) {
 	reg := NewForTest()
-	reg.InsertCachedAliasForTest(media.StoredAlias{Name: "jsondoc", Target: "media:enc=utf8;fmt=json;record", Version: 1})
+	if err := reg.InsertCachedAliasForTest(media.StoredAlias{Name: "jsondoc", Target: "media:enc=utf8;fmt=json;record", Version: 1}); err != nil {
+		panic(err)
+	}
 
 	_, err := reg.ResolveAliasTyped("jsondoc", media.AliasTargetMedia)
 	assert.NoError(t, err)
@@ -252,13 +256,17 @@ func Test1890_GetCapViaAliasAndTypeMismatch(t *testing.T) {
 	c := buildCap(`cap:extract;in="media:document;ext=pdf";out="media:enc=utf8"`, "extract", []string{"media:document;ext=pdf"}, "media:enc=utf8")
 	canonical := c.UrnString()
 	reg.AddCapsToCache([]*cap.Cap{c})
-	reg.InsertCachedAliasForTest(media.StoredAlias{Name: "pdf2text", Target: canonical, Version: 1})
+	if err := reg.InsertCachedAliasForTest(media.StoredAlias{Name: "pdf2text", Target: canonical, Version: 1}); err != nil {
+		panic(err)
+	}
 
 	got, err := reg.GetCap("pdf2text")
 	require.NoError(t, err)
 	assert.Equal(t, canonical, got.UrnString())
 
-	reg.InsertCachedAliasForTest(media.StoredAlias{Name: "jsondoc", Target: "media:enc=utf8;fmt=json;record", Version: 1})
+	if err := reg.InsertCachedAliasForTest(media.StoredAlias{Name: "jsondoc", Target: "media:enc=utf8;fmt=json;record", Version: 1}); err != nil {
+		panic(err)
+	}
 	_, err = reg.GetCap("jsondoc")
 	assert.Error(t, err, "a media alias at GetCap must fail hard")
 }
@@ -270,18 +278,24 @@ func Test1890_GetCapViaAliasAndTypeMismatch(t *testing.T) {
 // TEST1891: get_media_def accepts a media alias and returns the aliased spec; a cap alias passed to get_media_def fails hard.
 func Test1891_GetMediaDefViaAliasAndTypeMismatch(t *testing.T) {
 	reg := NewForTest()
-	reg.AddSpec(media.StoredMediaDef{Urn: "media:enc=utf8;fmt=json;record", MediaType: "application/json", Title: "JSON"})
-	reg.InsertCachedAliasForTest(media.StoredAlias{Name: "jsondoc", Target: "media:enc=utf8;fmt=json;record", Version: 1})
+	if err := reg.AddSpec(media.StoredMediaDef{Urn: "media:enc=utf8;fmt=json;record", MediaType: "application/json", Title: "JSON"}); err != nil {
+		panic(err)
+	}
+	if err := reg.InsertCachedAliasForTest(media.StoredAlias{Name: "jsondoc", Target: "media:enc=utf8;fmt=json;record", Version: 1}); err != nil {
+		panic(err)
+	}
 
 	spec, err := reg.GetMediaDef("jsondoc")
 	require.NoError(t, err)
 	assert.Equal(t, "media:enc=utf8;fmt=json;record", spec.Urn)
 
-	reg.InsertCachedAliasForTest(media.StoredAlias{
+	if err := reg.InsertCachedAliasForTest(media.StoredAlias{
 		Name:    "pdf2text",
 		Target:  `cap:extract;in="media:document;ext=pdf";out="media:enc=utf8"`,
 		Version: 1,
-	})
+	}); err != nil {
+		panic(err)
+	}
 	_, err = reg.GetMediaDef("pdf2text")
 	assert.Error(t, err, "a cap alias at GetMediaDef must fail hard")
 }
@@ -417,22 +431,28 @@ func Test1894_SelectDisplayAliasOrdering(t *testing.T) {
 func Test1895_DisplayAliasForURN(t *testing.T) {
 	registry := NewForTest()
 	// Two aliases on the same cap target; "i2s" is shorter than "int2str".
-	registry.InsertCachedAliasForTest(media.StoredAlias{
+	if err := registry.InsertCachedAliasForTest(media.StoredAlias{
 		Name:    "int2str",
 		Target:  `cap:coerce;in="media:integer;numeric";out="media:enc=utf8"`,
 		Version: 1,
-	})
-	registry.InsertCachedAliasForTest(media.StoredAlias{
+	}); err != nil {
+		panic(err)
+	}
+	if err := registry.InsertCachedAliasForTest(media.StoredAlias{
 		Name:    "i2s",
 		Target:  `cap:coerce;in="media:integer;numeric";out="media:enc=utf8"`,
 		Version: 1,
-	})
+	}); err != nil {
+		panic(err)
+	}
 	// A media alias too.
-	registry.InsertCachedAliasForTest(media.StoredAlias{
+	if err := registry.InsertCachedAliasForTest(media.StoredAlias{
 		Name:    "json",
 		Target:  "media:enc=utf8;fmt=json;record",
 		Version: 1,
-	})
+	}); err != nil {
+		panic(err)
+	}
 
 	// Canonical query → shortest alias wins.
 	got, ok := registry.DisplayAliasForURN(`cap:coerce;in="media:integer;numeric";out="media:enc=utf8"`)
@@ -469,16 +489,20 @@ func Test1895_DisplayAliasForURN(t *testing.T) {
 func Test1896_CachedCapAliasesFiltersToCapTargets(t *testing.T) {
 	registry := NewForTest()
 	capTarget := `cap:coerce;in="media:integer;numeric";out="media:enc=utf8"`
-	registry.InsertCachedAliasForTest(media.StoredAlias{
+	if err := registry.InsertCachedAliasForTest(media.StoredAlias{
 		Name:    "int2str",
 		Target:  capTarget,
 		Version: 1,
-	})
-	registry.InsertCachedAliasForTest(media.StoredAlias{
+	}); err != nil {
+		panic(err)
+	}
+	if err := registry.InsertCachedAliasForTest(media.StoredAlias{
 		Name:    "json",
 		Target:  "media:enc=utf8;fmt=json;record",
 		Version: 1,
-	})
+	}); err != nil {
+		panic(err)
+	}
 	capAliases := registry.CachedCapAliases()
 	// Only the cap alias is returned; the media alias is filtered out.
 	require.Len(t, capAliases, 1, "got: %v", capAliases)
@@ -523,12 +547,14 @@ func Test1899_MediaDefResolvesToVersionedObjectPathUnderManifest(t *testing.T) {
 	assert.GreaterOrEqual(t, registry.ManifestVersion(), uint32(1),
 		"the production registry must be pinned at manifest v >= 1, never the legacy v0 flat-path mode")
 
-	registry.AddSpec(media.StoredMediaDef{
+	if err := registry.AddSpec(media.StoredMediaDef{
 		Urn:        mediaUrn,
 		MediaType:  "text/markdown",
 		Title:      "Markdown",
 		Extensions: []string{"md"},
-	})
+	}); err != nil {
+		panic(err)
+	}
 	defver, err := registry.MediaDefverFor(mediaUrn)
 	require.NoError(t, err, "a published media def under a v >= 1 manifest must resolve a defver")
 	assert.Equal(t, registry.ManifestVersion(), defver,
@@ -596,8 +622,10 @@ func Test6325_RegistryValidation(t *testing.T) {
 // TEST6329: Cache operations
 func Test6329_CacheOperations(t *testing.T) {
 	registry := NewForTest()
-	registry.AddSpec(media.StoredMediaDef{
-		Urn: "media:enc=utf8;fmt=json;record", MediaType: "application/json", Title: "JSON"})
+	if err := registry.AddSpec(media.StoredMediaDef{
+		Urn: "media:enc=utf8;fmt=json;record", MediaType: "application/json", Title: "JSON"}); err != nil {
+		panic(err)
+	}
 	_, err := registry.GetCachedMediaDef("media:enc=utf8;fmt=json;record")
 	require.NoError(t, err)
 
@@ -824,12 +852,14 @@ func fileMediaURNs(t *testing.T, registry *FabricRegistry, extension string) []s
 // definition of the manifest declares
 func Test607_file_media_for_an_unknown_extension_is_none(t *testing.T) {
 	registry := NewForTest()
-	registry.AddSpec(media.StoredMediaDef{
+	if err := registry.AddSpec(media.StoredMediaDef{
 		Urn:        "media:document;ext=pdf",
 		MediaType:  "application/pdf",
 		Title:      "PDF Document",
 		Extensions: []string{"pdf"},
-	})
+	}); err != nil {
+		panic(err)
+	}
 
 	assert.Empty(t, fileMediaURNs(t, registry, "zzzzunknown"), "no definition declares .zzzzunknown")
 }
@@ -838,12 +868,14 @@ func Test607_file_media_for_an_unknown_extension_is_none(t *testing.T) {
 // list the extension, whatever its case
 func Test608_file_media_for_extension_lists_the_declaring_definitions(t *testing.T) {
 	registry := NewForTest()
-	registry.AddSpec(media.StoredMediaDef{
+	if err := registry.AddSpec(media.StoredMediaDef{
 		Urn:        "media:document;ext=pdf",
 		MediaType:  "application/pdf",
 		Title:      "PDF Document",
 		Extensions: []string{"pdf"},
-	})
+	}); err != nil {
+		panic(err)
+	}
 
 	lower := fileMediaURNs(t, registry, "pdf")
 	assert.Equal(t, []string{"media:document;ext=pdf"}, lower)
@@ -855,18 +887,22 @@ func Test608_file_media_for_extension_lists_the_declaring_definitions(t *testing
 // extension, even when it is cached
 func Test609_content_types_that_list_an_extension_are_no_file_types(t *testing.T) {
 	registry := NewForTest()
-	registry.AddSpec(media.StoredMediaDef{
+	if err := registry.AddSpec(media.StoredMediaDef{
 		Urn:        "media:download-result;enc=utf8;fmt=json;record",
 		MediaType:  "application/json",
 		Title:      "Model Download Result",
 		Extensions: []string{"json"},
-	})
-	registry.AddSpec(media.StoredMediaDef{
+	}); err != nil {
+		panic(err)
+	}
+	if err := registry.AddSpec(media.StoredMediaDef{
 		Urn:        "media:enc=utf8;ext=json;fmt=json",
 		MediaType:  "application/json",
 		Title:      "JSON File",
 		Extensions: []string{"json"},
-	})
+	}); err != nil {
+		panic(err)
+	}
 
 	assert.Equal(t, []string{"media:enc=utf8;ext=json;fmt=json"}, fileMediaURNs(t, registry, "json"))
 }
@@ -881,11 +917,13 @@ func Test610_get_cached_spec(t *testing.T) {
 	assert.True(t, IsNotFound(err), "an unknown media def is not found: %v", err)
 
 	// Add a spec and verify retrieval
-	registry.AddSpec(media.StoredMediaDef{
+	if err := registry.AddSpec(media.StoredMediaDef{
 		Urn:       "media:enc=utf8;test;spec",
 		MediaType: "text/plain",
 		Title:     "Test Spec",
-	})
+	}); err != nil {
+		panic(err)
+	}
 
 	retrieved, err := registry.GetCachedMediaDef("media:enc=utf8;test;spec")
 	require.NoError(t, err, "Should find spec by URN")
@@ -1127,7 +1165,9 @@ func Test1966_ManifestCarriesADimsMapAndRequiresIt(t *testing.T) {
 // one); a string that is no dim name is refused as such.
 func Test1967_GetDimResolvesThroughTheManifest(t *testing.T) {
 	reg := NewForTest()
-	reg.InsertCachedDimForTest(testDim("language", 1, "en", "es"))
+	if err := reg.InsertCachedDimForTest(testDim("language", 1, "en", "es")); err != nil {
+		panic(err)
+	}
 	got, err := reg.GetDim("language")
 	require.NoError(t, err, "a held dim resolves")
 	require.NotNil(t, got.Value("es"))
@@ -1376,7 +1416,9 @@ func sortedStrings(s []string) []string {
 // refused.
 func Test1972_ADefinitionNeedsEveryDimItNames(t *testing.T) {
 	reg := NewForTest()
-	reg.InsertCachedDimForTest(testDim("language", 1, "en"))
+	if err := reg.InsertCachedDimForTest(testDim("language", 1, "en")); err != nil {
+		panic(err)
+	}
 	reg.SetOffline(true)
 
 	require.NoError(t, reg.ensureDimsCached("cap 'cap:probe'", dimRefs([2]string{"language", "en"})),
@@ -1712,4 +1754,114 @@ func Test7187_corrupt_kept_file_types_are_an_error_naming_the_file(t *testing.T)
 	assert.Contains(t, err.Error(), indexFile, "names the file")
 	assert.Contains(t, err.Error(), "corrupt")
 	assert.FileExists(t, indexFile, "the file is left for whoever reads the error")
+}
+
+func seededAlias(name string) media.StoredAlias {
+	return media.StoredAlias{Name: name, Target: "media:enc=utf8;ext=txt", Version: 3}
+}
+
+// TEST7300: a batch of aliases holding one whose name is not an alias name is
+// refused, naming it, and nothing of the batch is cached; a valid name is held
+// under its normalized (lower-case) name.
+func Test7300_AddAliasesRefusesAnInvalidNameAndCachesNothing(t *testing.T) {
+	registry := NewForTest()
+	for _, bad := range []string{"a:b", "a b"} {
+		err := registry.AddAliasesToCache([]media.StoredAlias{seededAlias("Pdf2Text"), seededAlias(bad)})
+		require.Error(t, err)
+		var regErr *Error
+		require.ErrorAs(t, err, &regErr)
+		assert.Equal(t, ErrValidation, regErr.Kind)
+		assert.Contains(t, err.Error(), "'"+bad+"'")
+		_, held, _ := registry.ResolveAliasCached("pdf2text")
+		assert.False(t, held, "nothing of a refused batch is cached")
+		assert.Empty(t, registry.cachedAliases)
+	}
+	require.NoError(t, registry.AddAliasesToCache([]media.StoredAlias{seededAlias("Pdf2Text")}))
+	for _, asked := range []string{"pdf2text", "PDF2TEXT"} {
+		target, held, err := registry.ResolveAliasCached(asked)
+		require.NoError(t, err)
+		assert.True(t, held)
+		assert.Equal(t, "media:enc=utf8;ext=txt", target)
+	}
+}
+
+// TEST7301: inserting one alias whose name is not an alias name is refused,
+// naming it, with nothing cached or listed; a valid name is held, and listed
+// in the manifest at its version, under its normalized name.
+func Test7301_InsertAliasRefusesAnInvalidNameAndKeysTheNormalizedName(t *testing.T) {
+	registry := NewForTest()
+	err := registry.InsertCachedAliasForTest(seededAlias("a:b"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "'a:b'")
+	assert.Empty(t, registry.cachedAliases)
+	assert.NotContains(t, registry.manifest.Aliases, "a:b")
+
+	require.NoError(t, registry.InsertCachedAliasForTest(seededAlias("Shout")))
+	stored, held := registry.cachedAliases["shout"]
+	assert.True(t, held)
+	assert.Equal(t, "shout", stored.Name, "the alias is held under its normalized name")
+	assert.Len(t, registry.cachedAliases, 1)
+	defver, err := registry.AliasDefverFor("shout")
+	require.NoError(t, err)
+	assert.Equal(t, uint32(3), defver)
+}
+
+// TEST7302: a cap added to the cache is held, and listed in the manifest at
+// the pinned version, under its URN's canonical text, however the URN was
+// written.
+func Test7302_ACapIsKeyedByItsUrnsCanonicalText(t *testing.T) {
+	registry := NewForTest()
+	written := `cap:shout;out="media:enc=utf8";in="media:enc=utf8"`
+	capUrn, err := urn.NewCapUrnFromString(written)
+	require.NoError(t, err)
+	canonical := capUrn.String()
+	require.NotEqual(t, written, canonical, "the URN is written non-canonically")
+	registry.AddCapsToCache([]*cap.Cap{cap.NewCap(capUrn, "Shout", []string{"shout"})})
+	held, ok := registry.cachedCaps[canonical]
+	require.True(t, ok, "the cap is held under its canonical text")
+	assert.Equal(t, registry.ManifestVersion(), held.Version)
+	defver, err := registry.CapDefverFor(written)
+	require.NoError(t, err)
+	assert.Equal(t, registry.ManifestVersion(), defver)
+}
+
+// TEST7303: a media definition whose URN does not parse is refused, naming
+// it, and nothing is cached.
+func Test7303_InsertMediaDefRefusesAnUnparseableUrn(t *testing.T) {
+	registry := NewForTest()
+	before := len(registry.cachedSpecs)
+	err := registry.AddSpec(media.StoredMediaDef{Urn: "not a urn", MediaType: "text/plain", Title: "Text"})
+	require.Error(t, err)
+	var regErr *Error
+	require.ErrorAs(t, err, &regErr)
+	assert.Equal(t, ErrParse, regErr.Kind)
+	assert.Contains(t, err.Error(), "'not a urn'")
+	assert.Len(t, registry.cachedSpecs, before)
+
+	seeded := "media:enc=utf8;ext=txt;seeded"
+	require.NoError(t, registry.AddSpec(media.StoredMediaDef{Urn: seeded, MediaType: "text/plain", Title: "Text"}))
+	def, err := registry.GetCachedMediaDef(seeded)
+	require.NoError(t, err)
+	assert.Equal(t, registry.ManifestVersion(), def.Version)
+}
+
+// TEST7304: a dim whose name is not a dim name is refused, naming it, and
+// nothing is cached or listed.
+func Test7304_InsertDimRefusesAnInvalidName(t *testing.T) {
+	registry := NewForTest()
+	for _, bad := range []string{"Language", "lang uage", "1language"} {
+		err := registry.InsertCachedDimForTest(testDim(bad, 2, "en"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "'"+bad+"'")
+		_, held := registry.GetCachedDim(bad)
+		assert.False(t, held)
+		assert.NotContains(t, registry.manifest.Dims, bad)
+	}
+	require.NoError(t, registry.InsertCachedDimForTest(testDim("language", 2, "en")))
+	dim, held := registry.GetCachedDim("language")
+	require.True(t, held)
+	assert.Equal(t, uint32(2), dim.Version)
+	defver, err := registry.DimDefverFor("language")
+	require.NoError(t, err)
+	assert.Equal(t, uint32(2), defver)
 }

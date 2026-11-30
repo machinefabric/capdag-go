@@ -162,7 +162,9 @@ func Test6230_ResponseWrapperMatchesOutputType(t *testing.T) {
 		{Urn: "media:enc=utf8;fmt=json;record", MediaType: "application/json", ProfileURI: media.ProfileObj},
 		{Urn: "media:void", MediaType: "application/x-void", ProfileURI: media.ProfileVoid},
 	} {
-		registry.AddSpec(def.ToStored())
+		if err := registry.AddSpec(def.ToStored()); err != nil {
+			panic(err)
+		}
 	}
 
 	// Setup cap definitions with media URNs - all need in/out with proper tags
@@ -247,7 +249,7 @@ func Test6234_ResponseWrapperValidateAgainstCap(t *testing.T) {
 	cap := NewCap(capUrn, "Test Cap", []string{"test"})
 
 	// Add custom spec with schema - needs map tag for JSON
-	registry.AddSpec((media.NewMediaDefWithSchema(
+	if err := registry.AddSpec((media.NewMediaDefWithSchema(
 		"media:result;enc=utf8;record",
 		"application/json",
 		"https://example.com/schema/result",
@@ -258,7 +260,9 @@ func Test6234_ResponseWrapperValidateAgainstCap(t *testing.T) {
 			},
 			"required": []interface{}{"status"},
 		},
-	)).ToStored())
+	)).ToStored()); err != nil {
+		panic(err)
+	}
 
 	cap.AddOutput(*NewCapOutput("media:result;enc=utf8;record", "output", "Result output"))
 

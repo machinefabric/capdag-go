@@ -32,7 +32,9 @@ func testRegistry(t *testing.T) *testMediaDefSource {
 		{Urn: "media:enc=utf8;record", MediaType: "application/json", ProfileURI: "https://capdag.com/schema/object"},
 		{Urn: "media:", MediaType: "application/octet-stream"},
 	} {
-		registry.AddSpec(def.ToStored())
+		if err := registry.AddSpec(def.ToStored()); err != nil {
+			panic(err)
+		}
 	}
 	return registry
 }
@@ -40,11 +42,13 @@ func testRegistry(t *testing.T) *testMediaDefSource {
 // TEST88: Resolving a media URN seeded into the registry returns the seeded spec verbatim. A regression in the registry-resolution path would surface as a `None`-shaped result here, since there is no local-override fallback to mask it.
 func Test088_resolve_seeded_spec(t *testing.T) {
 	registry := testRegistry(t)
-	registry.AddSpec(MediaDef{
+	if err := registry.AddSpec(MediaDef{
 		Urn:       "media:enc=utf8",
 		MediaType: "text/plain",
 		Title:     "Textable",
-	}.ToStored())
+	}.ToStored()); err != nil {
+		panic(err)
+	}
 	resolved, err := ResolveMediaUrn("media:enc=utf8", registry)
 	require.NoError(t, err)
 	assert.Equal(t, "text/plain", resolved.MediaType)
@@ -58,13 +62,15 @@ func Test089_resolve_seeded_record_spec(t *testing.T) {
 		"type":       "object",
 		"properties": map[string]any{"name": map[string]any{"type": "string"}},
 	}
-	registry.AddSpec(MediaDef{
+	if err := registry.AddSpec(MediaDef{
 		Urn:        "media:json;output-spec;record",
 		MediaType:  "application/json",
 		Title:      "Output Spec",
 		ProfileURI: "https://example.com/schema/output",
 		Schema:     schema,
-	}.ToStored())
+	}.ToStored()); err != nil {
+		panic(err)
+	}
 	resolved, err := ResolveMediaUrn("media:json;output-spec;record", registry)
 	require.NoError(t, err)
 	assert.Equal(t, "application/json", resolved.MediaType)
@@ -75,12 +81,14 @@ func Test089_resolve_seeded_record_spec(t *testing.T) {
 // TEST6282: Test resolving a custom media URN from a registry-seeded media def
 func Test6282_resolve_custom_media_def(t *testing.T) {
 	registry := newTestMediaDefSource()
-	registry.AddSpec(StoredMediaDef{
+	if err := registry.AddSpec(StoredMediaDef{
 		Urn:        "media:custom-spec;enc=utf8;fmt=json",
 		MediaType:  "application/json",
 		Title:      "Custom Spec",
 		ProfileURI: "https://example.com/schema",
-	})
+	}); err != nil {
+		panic(err)
+	}
 	resolved, err := ResolveMediaUrn("media:custom-spec;enc=utf8;fmt=json", registry)
 	require.NoError(t, err)
 	require.NotNil(t, resolved)
@@ -97,13 +105,15 @@ func Test6283_resolve_custom_with_schema(t *testing.T) {
 		"type":       "object",
 		"properties": map[string]any{"name": map[string]any{"type": "string"}},
 	}
-	registry.AddSpec(StoredMediaDef{
+	if err := registry.AddSpec(StoredMediaDef{
 		Urn:        "media:enc=utf8;fmt=json;output-spec;record",
 		MediaType:  "application/json",
 		Title:      "Output Spec",
 		ProfileURI: "https://example.com/schema/output",
 		Schema:     schema,
-	})
+	}); err != nil {
+		panic(err)
+	}
 	resolved, err := ResolveMediaUrn("media:enc=utf8;fmt=json;output-spec;record", registry)
 	require.NoError(t, err)
 	require.NotNil(t, resolved)
@@ -344,7 +354,9 @@ func Test105_metadata_propagation(t *testing.T) {
 
 	registry := testRegistry(t)
 	for _, d := range mediaDefs {
-		registry.AddSpec(d.ToStored())
+		if err := registry.AddSpec(d.ToStored()); err != nil {
+			panic(err)
+		}
 	}
 	resolved, err := ResolveMediaUrn("media:custom-setting", registry)
 	require.NoError(t, err)
@@ -379,7 +391,9 @@ func Test106_metadata_with_validation(t *testing.T) {
 
 	registry := testRegistry(t)
 	for _, d := range mediaDefs {
-		registry.AddSpec(d.ToStored())
+		if err := registry.AddSpec(d.ToStored()); err != nil {
+			panic(err)
+		}
 	}
 	resolved, err := ResolveMediaUrn("media:bounded-number;numeric", registry)
 	require.NoError(t, err)
@@ -416,7 +430,9 @@ func Test107_extensions_propagation(t *testing.T) {
 
 	registry := testRegistry(t)
 	for _, d := range mediaDefs {
-		registry.AddSpec(d.ToStored())
+		if err := registry.AddSpec(d.ToStored()); err != nil {
+			panic(err)
+		}
 	}
 	resolved, err := ResolveMediaUrn("media:custom-pdf", registry)
 	require.NoError(t, err)
@@ -473,7 +489,9 @@ func Test893_extensions_with_metadata_and_validation(t *testing.T) {
 
 	registry := testRegistry(t)
 	for _, d := range mediaDefs {
-		registry.AddSpec(d.ToStored())
+		if err := registry.AddSpec(d.ToStored()); err != nil {
+			panic(err)
+		}
 	}
 	resolved, err := ResolveMediaUrn("media:custom-output;json", registry)
 	require.NoError(t, err)
@@ -502,7 +520,9 @@ func Test894_multiple_extensions(t *testing.T) {
 
 	registry := testRegistry(t)
 	for _, d := range mediaDefs {
-		registry.AddSpec(d.ToStored())
+		if err := registry.AddSpec(d.ToStored()); err != nil {
+			panic(err)
+		}
 	}
 	resolved, err := ResolveMediaUrn("media:ext=jpeg;image", registry)
 	require.NoError(t, err)
@@ -544,7 +564,9 @@ func Test288_media_documentation_propagates_through_resolve(t *testing.T) {
 	}
 
 	for _, d := range []MediaDef{spec} {
-		registry.AddSpec(d.ToStored())
+		if err := registry.AddSpec(d.ToStored()); err != nil {
+			panic(err)
+		}
 	}
 
 	resolved, err := ResolveMediaUrn(docUrn, registry)
