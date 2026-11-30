@@ -3742,9 +3742,10 @@ func Test538_input_package_error_propagation(t *testing.T) {
 	}
 }
 
-// finishAsOnlyOutput ends a request whose one required output is `emitter`,
-// as the runtime does when the handler has returned: the stream is closed —
-// opened empty first if nothing was written to it — and then the request.
+// finishAsOnlyOutput ends a request whose one required output, a single
+// value, is `emitter`, as the runtime does when the handler has returned: the
+// stream the handler wrote to is closed, and then the request. A handler that
+// wrote nothing to it fails the test, as it fails the request.
 func finishAsOnlyOutput(t *testing.T, writer *syncFrameWriter, emitter *threadSafeEmitter) {
 	t.Helper()
 	outputs := &responseOutputs{main: responseOutput{required: true, stream: emitter}}

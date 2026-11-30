@@ -37,8 +37,10 @@ const (
 	// inside the declared out= read complete, as the proved model's audit
 	// decides (CapUrn.DeclaredOutputHolds).
 	labelDeclared
-	// labelWithin: an output other than the main one. A stated label is
-	// inside its media URN (MediaUrn.Satisfies).
+	// labelWithin: an output other than the main one. A stated label, read
+	// complete, is inside its media URN read complete
+	// (MediaUrn.WithinComplete): an output does not give what it does not
+	// mention.
 	labelWithin
 )
 
@@ -82,7 +84,7 @@ func (r labelRule) check(defaultLabel string, stated *urn.MediaUrn) error {
 		}
 		return nil
 	case labelWithin:
-		if !stated.Satisfies(r.output) {
+		if !stated.WithinComplete(r.output) {
 			return refused(fmt.Sprintf("it is not inside the output '%s'", r.output))
 		}
 		return nil
@@ -119,12 +121,17 @@ type responseOutput struct {
 	// urn is the output's media URN: its identity, and — for an output other
 	// than the main one — what its STREAM_START names.
 	urn *urn.MediaUrn
-	// required: an output the handler never wrote to is sent as an empty
-	// value when the handler returns; an optional one is not sent — it did
-	// not fire.
+	// name is what a failure names the output by: its declared name, or its
+	// media URN for a cap served without a definition.
+	name string
+	// required: whether the cap requires this output. When the handler
+	// returns without writing to it, a required sequence is sent empty (a
+	// sequence of no items); a required single value fails the request, since
+	// an empty value is not known to be of the output's type; an optional
+	// output is not sent — it did not fire.
 	required bool
-	// isSequence is the declared cardinality, which an empty stream opened
-	// by the runtime states in the handler's place.
+	// isSequence is the declared cardinality: whether a required output never
+	// written is an empty sequence or a missing value.
 	isSequence bool
 	stream     outputStream
 }
@@ -134,8 +141,11 @@ type responseOutput struct {
 // own.
 type responseOutputs struct {
 	capUrn string
-	main   responseOutput
-	others []responseOutput
+	// implementation is what a failure names the cartridge serving the cap
+	// by: its manifest's name.
+	implementation string
+	main           responseOutput
+	others         []responseOutput
 }
 
 // responseOutputsForCap returns the outputs of `capUrn` as `manifest` defines
@@ -193,9 +203,13 @@ func responseOutputsForCap(
 		return nil, err
 	}
 
-	outputs := &responseOutputs{capUrn: capUrn}
+	outputs := &responseOutputs{capUrn: capUrn, implementation: "the cartridge"}
+	if manifest != nil {
+		outputs.implementation = manifest.Name
+	}
 	outputs.main = responseOutput{
-		urn: outSpec,
+		urn:  outSpec,
+		name: parsed.OutSpec(),
 		// A cap whose `out=` is void has no output: its stream exists for
 		// progress and logs, and is never opened on the handler's behalf.
 		required: !outSpec.IsEquivalent(void),
@@ -205,6 +219,7 @@ func responseOutputsForCap(
 		if outputs.main.urn, err = parse(declaredMain.MediaUrn); err != nil {
 			return nil, err
 		}
+		outputs.main.name = declaredMain.Name
 		outputs.main.required = outputs.main.required && !declaredMain.Optional
 		outputs.main.isSequence = declaredMain.IsSequence
 	}
@@ -230,6 +245,7 @@ func responseOutputsForCap(
 		named := output.MediaUrn
 		outputs.others = append(outputs.others, responseOutput{
 			urn:        outputUrn,
+			name:       output.Name,
 			required:   !output.Optional,
 			isSequence: output.IsSequence,
 			stream:     open(label, &named, rule),
@@ -262,16 +278,23 @@ func (o *responseOutputs) streamFor(mediaUrn string) (StreamEmitter, error) {
 }
 
 // finish ends every output once the handler has returned successfully: a
-// stream the handler wrote to is closed; a required output it never wrote to
-// is opened and closed empty, in its declared cardinality; an optional one it
-// never wrote to sends nothing.
+// stream the handler wrote to is closed; a required sequence it never wrote to
+// is opened and closed empty; an optional output it never wrote to sends
+// nothing. A required single value it never wrote to fails the request, before
+// any output is closed: an empty value is not known to be of the output's type.
 func (o *responseOutputs) finish() error {
+	for _, output := range o.all() {
+		if output.required && !output.isSequence && !output.stream.isStarted() {
+			return fmt.Errorf("%s did not give its output '%s', which %s requires as one value",
+				o.implementation, output.name, o.capUrn)
+		}
+	}
 	for _, output := range o.all() {
 		if !output.stream.isStarted() {
 			if !output.required {
 				continue
 			}
-			if err := output.stream.startDeclared(output.isSequence); err != nil {
+			if err := output.stream.startDeclared(true); err != nil {
 				return err
 			}
 		}
