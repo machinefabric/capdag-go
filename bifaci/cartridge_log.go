@@ -138,6 +138,12 @@ func (r LogRecord) ToLine() string {
 	return strings.TrimRight(out.String(), "\n")
 }
 
+// Quoted is the record as a failure that quotes a cartridge's stderr shows
+// it: "<level> <target>: <message>".
+func (r LogRecord) Quoted() string {
+	return fmt.Sprintf("%s %s: %s", r.Level, r.Target, r.Message)
+}
+
 // StderrLineKind is what a line of a cartridge's stderr is.
 type StderrLineKind int
 
@@ -203,7 +209,7 @@ func ForwardStderrLine(logger *slog.Logger, cartridge, line string) string {
 	case StderrRecord:
 		logger.Log(ctx, recordLevels[record.Level], record.Message,
 			slog.String("cartridge", cartridge), slog.String("origin", record.Target))
-		return fmt.Sprintf("%s %s: %s", record.Level, record.Target, record.Message)
+		return record.Quoted()
 	case StderrMalformed:
 		logger.Warn(fmt.Sprintf("the cartridge wrote a log record that is not well formed (%s): %s", what, line),
 			slog.String("cartridge", cartridge))
@@ -220,7 +226,7 @@ func QuotedStderr(text string) string {
 	lines := strings.Split(strings.TrimRight(text, " \t\r\n"), "\n")
 	for i, line := range lines {
 		if kind, record, _ := ReadStderrLine(strings.TrimRight(line, "\r")); kind == StderrRecord {
-			lines[i] = fmt.Sprintf("%s %s: %s", record.Level, record.Target, record.Message)
+			lines[i] = record.Quoted()
 		}
 	}
 	return strings.Join(lines, "\n")
