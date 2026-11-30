@@ -42,10 +42,10 @@ func sameLogs(t *testing.T, got, want [][3]string) {
 
 var internal = AttributionClassInternal.String()
 
-// TEST7286: a record logged while a request is handled is a LOG frame on that
+// TEST7291: a record logged while a request is handled is a LOG frame on that
 // request: its level, its message and attributes, and the internal class;
 // records below the level the host asked for are not sent.
-func Test7286_ARecordInARequestIsItsLogFrame(t *testing.T) {
+func Test7291_ARecordInARequestIsItsLogFrame(t *testing.T) {
 	logger := slog.New(NewLogFrameHandler("info"))
 	request := &sentLogs{}
 	ctx := WithRequest(context.Background(), request)
