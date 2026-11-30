@@ -1697,6 +1697,48 @@ func Test7278_a_strand_is_written_from_what_its_source_is_labelled(t *testing.T)
 	}
 }
 
+// TEST7285: what a patch step gives a source is a complete thing when the
+// source is: from a YAML record file, the route through YAML to JSON (a patch,
+// keeping the record) to the save of a JSON record, whose input refuses lists,
+// is written as notation, reads back and writes the same text again, where the
+// converted record, read as a type, may have been a list.
+func Test7285_a_patch_step_gives_a_complete_thing_from_a_planned_source(t *testing.T) {
+	const (
+		yamlToJsonUrn = `cap:convert-format;effect=patch;in="media:enc=utf8;fmt=yaml";out="media:enc=utf8;fmt=json;!ext";yaml-to-json`
+		saveUrn       = `cap:in="media:enc=utf8;fmt=json;!list;record;!ext";out="media:enc=utf8;ext=json;fmt=json;record";save-as-json`
+		recordNoFile  = "media:enc=utf8;fmt=json;!list;record;!ext"
+	)
+	yamlToJson := buildCap(yamlToJsonUrn, "Convert YAML to JSON", []string{"media:enc=utf8;fmt=yaml"}, "media:enc=utf8;fmt=json;!ext")
+	save := buildCap(saveUrn, "Save as JSON Record", []string{recordNoFile}, "media:enc=utf8;ext=json;fmt=json;record")
+	registry := registryWith([]*cap.Cap{yamlToJson, save})
+	source := mediaUrn("media:enc=utf8;ext=yaml;fmt=yaml;record")
+	target := mediaUrn("media:enc=utf8;ext=json;fmt=json;record")
+	graph := planner.NewLiveCapFab()
+	graph.AddCap(yamlToJson)
+	graph.AddCap(save)
+	graph.SetBookends([]*urn.MediaUrn{source, target})
+
+	var strand *planner.Strand
+	for _, found := range graph.FindPathsToExactTarget(source, target, false, 4, 10) {
+		if found.CapStepCount == 2 {
+			strand = found
+		}
+	}
+	require.NotNil(t, strand, "YAML to JSON, then the record save, is a route")
+	converted := strand.Steps[0].ToSpec
+	assert.False(t, converted.ConformsTo(mediaUrn(recordNoFile)), "read as a type, %s may be a list", converted)
+	written, err := FromStrand(strand, registry)
+	require.Nil(t, err, "the strand from %s is written as a machine", source)
+	notation := written.ToMachineNotation()
+	read, parseErr := ParseMachine(notation, registry)
+	require.Nil(t, parseErr, "%s must read back", notation)
+	assert.Equal(t, notation, read.ToMachineNotation(), "the text read back writes the same text")
+	inputs := read.Strands()[0].InputAnchors()
+	require.Len(t, inputs, 1, notation)
+	assert.True(t, inputs[0].IsEquivalent(mediaUrn("media:enc=utf8;fmt=yaml;!list;record")), "%s: the input is %s", notation, inputs[0])
+	assert.True(t, source.Satisfies(inputs[0]), "a run binds %s to %s", source, inputs[0])
+}
+
 // TEST7279: a strand's input holds what the route was planned from, a complete
 // thing. A market quote record, which names no `list`, feeds the collection of
 // JSON objects, whose input refuses lists; a second step that reads the input
