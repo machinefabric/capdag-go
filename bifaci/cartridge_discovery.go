@@ -56,15 +56,14 @@ func drainProbeStderr(stream io.Reader) *probeStderr {
 }
 
 // quote is message, followed by what the cartridge wrote on stderr when it
-// wrote anything, records rendered (QuotedStderr). Call it once the drain
-// has ended.
+// wrote anything. Call it once the drain has ended.
 func (t *probeStderr) quote(message string) string {
 	<-t.done
 	text := string(t.bytes)
 	if strings.TrimSpace(text) == "" {
 		return message
 	}
-	return fmt.Sprintf("%s\n--- cartridge stderr (last %d bytes) ---\n%s", message, len(t.bytes), QuotedStderr(text))
+	return fmt.Sprintf("%s\n--- cartridge stderr (last %d bytes) ---\n%s", message, len(t.bytes), strings.TrimRight(text, " \t\r\n"))
 }
 
 // DiscoveryIdentity is the identity a host accepts cartridges for. A cartridge
