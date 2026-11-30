@@ -362,6 +362,11 @@ type LiveCapFab struct {
 	// / SyncFromCapUrns / SetBookends. The graph is rebuilt on every cap-set
 	// change, so the bookend set tracks the live registry state exactly.
 	bookendNodes map[string][]*urn.MediaUrn
+	// bookends is every bookend this graph knows, in structural order: each
+	// media definition of the snapshot it was built from that lists a file
+	// extension. A plan's source is held to them (AdmitsSource), whether or
+	// not it is a node.
+	bookends []*urn.MediaUrn
 }
 
 // NewLiveCapFab creates a new empty capability graph.
@@ -383,6 +388,7 @@ func (g *LiveCapFab) Clear() {
 	g.nodes = make(map[string]*urn.MediaUrn)
 	g.capToEdges = make(map[string][]int)
 	g.bookendNodes = make(map[string][]*urn.MediaUrn)
+	g.bookends = nil
 }
 
 // IsBookend reports whether the given node ends on bookends: every shape it
@@ -442,7 +448,24 @@ func (g *LiveCapFab) SetBookends(bookendUrns []*urn.MediaUrn) {
 // refreshBookends recomputes which nodes end on bookends, and on which, from
 // the supplied registry snapshot. Mirrors Rust's LiveCapFab::refresh_bookends.
 func (g *LiveCapFab) refreshBookends(bookendUrns []*urn.MediaUrn) {
-	g.bookendNodes = nodesEndingOn(g.nodes, sortedDistinctMediaUrns(bookendUrns))
+	g.bookends = sortedDistinctMediaUrns(bookendUrns)
+	g.bookendNodes = nodesEndingOn(g.nodes, g.bookends)
+}
+
+// AdmitsSource reports whether a plan may begin on source: what it is
+// labelled ends on bookends, each shape it may have, read complete, a media
+// definition that lists file extensions (MediaUrn.EndsOn). Content that is no
+// file — a market quote, a settings key, a model list — is a step on the way,
+// which a plan never begins on: it becomes a file only through a save cap.
+// Refused, the error names the source.
+//
+// The one place a source is admitted: every search asks it before anything
+// is searched.
+func (g *LiveCapFab) AdmitsSource(source *urn.MediaUrn) *PlannerError {
+	if _, ok := source.EndsOn(g.bookends); ok {
+		return nil
+	}
+	return NewSourceNotAFileTypeError(source)
 }
 
 // nodesEndingOn is each of nodes that ends on bookends, with the bookends it
@@ -734,8 +757,12 @@ func (g *LiveCapFab) getOutgoingEdges(source *urn.MediaUrn, isSequence bool) ([]
 
 // GetReachableTargets performs BFS from source and returns the reachable
 // targets: the bookends the reached nodes end on, one target for each, sorted
-// by (MinPathLength, DisplayName).
-func (g *LiveCapFab) GetReachableTargets(source *urn.MediaUrn, isSequence bool, maxDepth int) []ReachableTargetInfo {
+// by (MinPathLength, DisplayName). A source a plan may not begin on is refused
+// (AdmitsSource).
+func (g *LiveCapFab) GetReachableTargets(source *urn.MediaUrn, isSequence bool, maxDepth int) ([]ReachableTargetInfo, *PlannerError) {
+	if err := g.AdmitsSource(source); err != nil {
+		return nil, err
+	}
 	type visitKey struct {
 		canonical      string
 		isSequence     bool
@@ -860,7 +887,7 @@ func (g *LiveCapFab) GetReachableTargets(source *urn.MediaUrn, isSequence bool, 
 		}
 		return results[i].DisplayName < results[j].DisplayName
 	})
-	return results
+	return results, nil
 }
 
 // visitedKey is used to track (canonical_urn, isSequence) pairs during DFS.
@@ -948,15 +975,18 @@ func (g *LiveCapFab) distancesToExactTarget(source, target *urn.MediaUrn, isSequ
 // target, read open: a route ends where its node, read complete, is inside the
 // target (reaches), and names what it gives as its TargetMediaUrn. It steps
 // only into states the target is within reach of, and returns the routes in
-// inRouteOrder.
+// inRouteOrder. A source a plan may not begin on is refused (AdmitsSource).
 func (g *LiveCapFab) FindPathsToExactTarget(
 	source, target *urn.MediaUrn,
 	isSequence bool,
 	maxDepth, maxPaths int,
-) []*Strand {
+) ([]*Strand, *PlannerError) {
+	if err := g.AdmitsSource(source); err != nil {
+		return nil, err
+	}
 	distances := g.distancesToExactTarget(source, target, isSequence, maxDepth)
 	if distances == nil {
-		return nil
+		return nil, nil
 	}
 	var results []*Strand
 
@@ -968,21 +998,25 @@ func (g *LiveCapFab) FindPathsToExactTarget(
 		g.iddfsFind(source, source, target, isSequence, distances, nil, visited, depth, maxPaths, &results)
 	}
 
-	return inRouteOrder(target, results)
+	return inRouteOrder(target, results), nil
 }
 
 // FindPathsStreaming performs iterative deepening DFS and streams events to onEvent.
 // cancelled is an *int32 that can be set to 1 via atomic store to cancel the search.
+// A source a plan may not begin on is refused (AdmitsSource) before any event.
 func (g *LiveCapFab) FindPathsStreaming(
 	source, target *urn.MediaUrn,
 	isSequence bool,
 	maxDepth, maxPaths int,
 	cancelled *int32,
 	onEvent func(PathFindingEvent),
-) []*Strand {
+) ([]*Strand, *PlannerError) {
+	if err := g.AdmitsSource(source); err != nil {
+		return nil, err
+	}
 	distances := g.distancesToExactTarget(source, target, isSequence, maxDepth)
 	if distances == nil {
-		return nil
+		return nil, nil
 	}
 	var results []*Strand
 	totalNodesExplored := 0
@@ -1023,7 +1057,7 @@ func (g *LiveCapFab) FindPathsStreaming(
 		onEvent(PathFindingEventPathFound{Path: p})
 	}
 
-	return results
+	return results, nil
 }
 
 // inRouteOrder orders the routes to target as the proved model does
