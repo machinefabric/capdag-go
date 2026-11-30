@@ -2,7 +2,7 @@
 
 Generated from the test catalogue. Edit the tests, not this file.
 
-1469 tests: 1446 numbered, 23 unnumbered.
+1472 tests: 1448 numbered, 24 unnumbered.
 
 ## Numbered
 
@@ -1337,6 +1337,8 @@ Generated from the test catalogue. Edit the tests, not this file.
 | TEST8065 | capdag/capdag-go | go | `Test8065_SequenceShapeUsesMainInputIdentityNotArgumentOrder` | cap/definition_test.go:1066 | TEST8065: cardinality follows the declared main input even when another stdin-capable argument appears first. |
 | TEST8066 | capdag/capdag-go | go | `Test8066_VoidInputSequenceShapeIsScalarWithoutArguments` | cap/definition_test.go:1094 | TEST8066: a void-input cap has scalar input cardinality without inventing an arg. |
 | TEST8067 | capdag/capdag-go | go | `Test8067_stale_reader_death_cannot_kill_replacement_generation` | bifaci/host_multi_test.go:1792 | TEST8067: a delayed reader death from a retired process generation must not tear down the replacement occupying the same cartridge slot. The current generation still performs the real death transition. |
+| TEST8083 | capdag/capdag-go | go | `Test8083_AFailedHandshakeQuotesTheCartridgesStderr` | bifaci/host_stderr_test.go:114 | TEST8083: what a cartridge writes on stderr is logged at debug as it comes, and a start that fails its handshake quotes it: here a cartridge that says why on stderr and exits before its HELLO. |
+| TEST8084 | capdag/capdag-go | go | `Test8084_ACartridgesDeathQuotesItsStderr` | bifaci/host_stderr_test.go:137 | TEST8084: a cartridge that dies while it handles a request is reported with what it wrote on stderr as it went: here one that ends its process as a native library's abort would. |
 | TEST8111 | capdag/capdag-go | go | `Test8111_decode_frame_normalizes_narrow_float_widths` | bifaci/frame_test.go:2388 | TEST8111: DecodeFrame reads narrow-width wire floats into the single in-memory float representation, matching the reference decoder (ciborium yields f64 for every CBOR float width). The reference ENCODER shrinks lossless floats to half-precision on the wire (0.5 travels as 0xf9), so a mirror must read a half- or single-precision progress and still expose it numerically. |
 | TEST8112 | capdag/capdag-go | go | `Test8112_half_precision_progress_survives_decode_encode_relay_hop` | bifaci/frame_test.go:2416 | TEST8112: the relay forwarding hop — decode a cartridge frame whose progress rode the wire as half-precision, re-encode it, and decode again: the value must survive as a number and the re-encoded bytes must never contain CBOR undefined (0xf7). In the Swift mirror this exact hop corrupted progress to undefined (read as null by the engine), failing every ForEach body on macOS. |
 | TEST8113 | capdag/capdag-go | go | `Test8113_array_split_assemble_normalize_half_precision_floats` | orchestrator/cbor_util_test.go:426 | TEST8113: SplitCborArray / AssembleCborArray decode-then-re-encode arbitrary CBOR values. The reference encoder shrinks lossless floats to half-precision on the wire, so a ciborium-authored array holding 0.5 arrives as 0xf9 — both directions must carry the value through as a number, never CBOR undefined (the corruption the Swift mirror hit when its CBOR library could not re-encode half-precision). |
@@ -1463,6 +1465,7 @@ Generated from the test catalogue. Edit the tests, not this file.
 | capdag/capdag-go | go | `TestPoolCapacityQueuesRequestsBeyondLimit` | bifaci/cartridge_runtime_test.go:5102 |
 | capdag/capdag-go | go | `TestOutputStreamFinishSetsEndFinalProgress` | bifaci/cartridge_runtime_test.go:5187 |
 | capdag/capdag-go | go | `TestOutputStreamDefaultFinalProgressIsOne` | bifaci/cartridge_runtime_test.go:5216 |
+| capdag/capdag-go | go | `TestMain` | bifaci/host_stderr_test.go:27 |
 | capdag/capdag-go | go | `TestTest8150RegistryVerdictWireVocabularyIsClosed` | bifaci/registry_verdict_test.go:17 |
 | capdag/capdag-go | go | `TestTest8151UnreadableFormatIsUnverifiable` | bifaci/registry_verdict_test.go:57 |
 | capdag/capdag-go | go | `TestTest8152OnlyVerifiedPermitsAttachment` | bifaci/registry_verdict_test.go:110 |

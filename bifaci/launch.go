@@ -71,7 +71,8 @@ func Launcher(entry string) (string, []string) {
 // probing its caps, hosting it — starts it the same way. They did not: each
 // wrote `exec.Command(entry, …)`, and all three were wrong on Windows in the
 // same way at once. It tells the cartridge the level this process's default
-// logger listens at: the level it writes its log records at (cartridge_log.go).
+// logger listens at: the level it sends its log at, as LOG frames
+// (cartridge_log.go).
 func Command(entry string, arguments ...string) *exec.Cmd {
 	program, leading := Launcher(entry)
 	cmd := exec.Command(program, append(leading, arguments...)...)
