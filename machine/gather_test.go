@@ -103,7 +103,7 @@ func gatherFixture(t *testing.T, firstProducesSequence bool) (*MachineStrand, *M
 		{tokenId: mustStepToken(t, "tok-b"), capUrn: capUrnVal(urnB), sourceNodeIds: []NodeId{1}, targets: []wiringTarget{{node: 3}}},
 		{tokenId: mustStepToken(t, "tok-concat"), capUrn: capUrnVal(urnConcat), sourceNodeIds: []NodeId{2, 3}, targets: []wiringTarget{{node: 4}}},
 	}
-	return resolvePreInterned(nodes, wirings, registry, 0)
+	return resolvePreInterned(nodes, nil, wirings, registry, 0)
 }
 
 func concatEdge(t *testing.T, strand *MachineStrand) *MachineEdge {

@@ -762,7 +762,7 @@ func give(nodeMedia map[string]*urn.MediaUrn, node string, media *urn.MediaUrn) 
 		nodeMedia[node] = media
 		return nil
 	}
-	narrower, inside := narrowerOf(existing, media)
+	narrower, inside := narrowerOf(existing, media, false)
 	if !inside {
 		return abstractionParseError(nodeMediaConflictError(node, existing.String(), media.String()))
 	}
@@ -772,17 +772,21 @@ func give(nodeMedia map[string]*urn.MediaUrn, node string, media *urn.MediaUrn) 
 	return nil
 }
 
-// narrowerOf reports whether `given` should replace `held` as one node's type:
-// (true, true) when `given` is strictly inside `held`, (false, true) when `held`
-// is inside `given` (equivalent types included), and (false, false) when
-// neither is inside the other.
-func narrowerOf(held, given *urn.MediaUrn) (narrower bool, inside bool) {
-	givenInside := given.ConformsTo(held)
-	heldInside := held.ConformsTo(given)
+// narrowerOf reports whether `other` should replace `held` as what one node
+// holds: (true, true) when `other` is strictly inside `held`, (false, true)
+// when `held` is inside `other` (equivalent ones included), and (false, false)
+// when neither is inside the other.
+//
+// given says the node holds a complete thing, what a value bound to it is
+// labelled, so inclusion is read as Satisfies; a node the text typed holds a
+// type, and inclusion is read as ConformsTo (see sourceFits).
+func narrowerOf(held, other *urn.MediaUrn, given bool) (narrower bool, inside bool) {
+	otherInside := sourceFits(other, given, held)
+	heldInside := sourceFits(held, given, other)
 	switch {
 	case heldInside:
 		return false, true
-	case givenInside:
+	case otherInside:
 		return true, true
 	default:
 		return false, false
@@ -918,7 +922,7 @@ func narrowestInsideAll(types []*urn.MediaUrn) *urn.MediaUrn {
 	}
 	narrowest := types[0]
 	for _, t := range types[1:] {
-		narrower, inside := narrowerOf(narrowest, t)
+		narrower, inside := narrowerOf(narrowest, t, false)
 		if !inside {
 			return nil
 		}
@@ -1219,7 +1223,7 @@ func typeNodes(
 			continue
 		}
 		if held, typed := nodeMedia[node]; typed {
-			if narrower, inside := narrowerOf(held, must); inside && narrower {
+			if narrower, inside := narrowerOf(held, must, false); inside && narrower {
 				nodeMedia[node] = must
 			}
 		}

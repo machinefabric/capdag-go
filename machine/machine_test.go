@@ -1090,6 +1090,7 @@ func Test7217_a_given_node_binds_by_satisfaction_at_a_negative_distance(t *testi
 	yaml := mediaUrn("media:enc=utf8;fmt=yaml;record")
 	strand, err := resolvePreInterned(
 		[]*urn.MediaUrn{text, record, yaml},
+		nil,
 		[]preInternedWiring{wiring("tok-1", makeRecord, 0, 1), wiring("tok-2", toYaml, 1, 2)},
 		registry, 0)
 	require.Nil(t, err, "the given record feeds the step that refuses lists")
@@ -1098,6 +1099,7 @@ func Test7217_a_given_node_binds_by_satisfaction_at_a_negative_distance(t *testi
 	// The record as an input of the machine: a type, which may be a list.
 	_, err = resolvePreInterned(
 		[]*urn.MediaUrn{record, yaml},
+		nil,
 		[]preInternedWiring{wiring("tok-3", toYaml, 0, 1)},
 		registry, 0)
 	require.NotNil(t, err)
@@ -1393,7 +1395,7 @@ func Test1138_assignment_bindings_are_sorted_by_cap_arg_media_urn(t *testing.T) 
 		},
 	}
 
-	strand, err := resolvePreInterned(nodes, wirings, registry, 0)
+	strand, err := resolvePreInterned(nodes, nil, wirings, registry, 0)
 	require.Nil(t, err)
 	require.Equal(t, 1, len(strand.Edges()))
 
@@ -1510,7 +1512,7 @@ func Test1308_CyclicStrandFailsHard(t *testing.T) {
 		},
 	}
 
-	_, err := resolvePreInterned(nodes, wirings, registry, 5)
+	_, err := resolvePreInterned(nodes, nil, wirings, registry, 5)
 	if err == nil {
 		t.Fatal("expected CyclicMachineStrand error, got nil")
 	}
@@ -1641,6 +1643,122 @@ func Test7228_a_strand_input_keeps_the_narrower_of_two_types(t *testing.T) {
 		err.Message)
 }
 
+// TEST7278: a strand is written from what its source is labelled, a complete
+// thing: a JSON record file, and one with a marker the cap does not name, take
+// the edge into the collection of JSON objects, whose input refuses lists, and
+// the strand through it and the save of a JSON list of records is written as
+// notation; the text reads back with its input typed by what the steps need,
+// writes the same text again, and a run binds the source to that input.
+func Test7278_a_strand_is_written_from_what_its_source_is_labelled(t *testing.T) {
+	const (
+		collectUrn = `cap:collect-json-objects;in="media:enc=utf8;fmt=json;!list;record";out="media:enc=utf8;fmt=json;list;record"`
+		saveUrn    = `cap:in="media:enc=utf8;fmt=json;list;record;!ext";out="media:enc=utf8;ext=json;fmt=json;list;record";save-as-json`
+		noList     = "media:enc=utf8;fmt=json;!list;record"
+	)
+	collect := buildCap(collectUrn, "Collect JSON Objects into Array", []string{noList}, "media:enc=utf8;fmt=json;list;record")
+	collect.Args[0].IsSequence = true
+	save := buildCap(saveUrn, "Save as JSON List of Records", []string{"media:enc=utf8;fmt=json;list;record;!ext"}, "media:enc=utf8;ext=json;fmt=json;list;record")
+	registry := registryWith([]*cap.Cap{collect, save})
+	target := mediaUrn("media:enc=utf8;ext=json;fmt=json;list;record")
+	sources := []*urn.MediaUrn{
+		mediaUrn("media:enc=utf8;ext=json;fmt=json;record"),
+		mediaUrn("media:enc=utf8;ext=json;fmt=json;market-quote;record"),
+	}
+	graph := planner.NewLiveCapFab()
+	graph.AddCap(collect)
+	graph.AddCap(save)
+	graph.SetBookends(append(append([]*urn.MediaUrn{}, sources...), target))
+
+	for _, source := range sources {
+		assert.False(t, source.ConformsTo(mediaUrn(noList)), "read as a type, %s may be a list", source)
+		var strand *planner.Strand
+		for _, found := range graph.FindPathsToExactTarget(source, target, false, 4, 10) {
+			if found.CapStepCount == 2 {
+				strand = found
+			}
+		}
+		require.NotNil(t, strand, "from %s, the collection then the save is a route", source)
+		written, err := FromStrand(strand, registry)
+		require.Nil(t, err, "the strand from %s is written as a machine", source)
+		notation := written.ToMachineNotation()
+		read, parseErr := ParseMachine(notation, registry)
+		require.Nil(t, parseErr, "%s must read back", notation)
+		assert.Equal(t, notation, read.ToMachineNotation(), "the text read back writes the same text")
+		inputs := read.Strands()[0].InputAnchors()
+		require.Len(t, inputs, 1, notation)
+		assert.True(t, inputs[0].IsEquivalent(mediaUrn(noList)), "%s: the input is %s", notation, inputs[0])
+		assert.True(t, source.Satisfies(inputs[0]), "a run binds %s to %s", source, inputs[0])
+	}
+}
+
+// TEST7279: a strand's input holds what the route was planned from, a complete
+// thing. A market quote record, which names no `list`, feeds the collection of
+// JSON objects, whose input refuses lists; a second step that reads the input
+// as a record with no list keeps the quote, which is one; and the same record
+// handed to the resolver as a given input fits, while as a type it may be a
+// list.
+func Test7279_a_strand_input_is_what_its_source_is_labelled(t *testing.T) {
+	const (
+		collectUrn = `cap:collect-json-objects;in="media:enc=utf8;fmt=json;!list;record";out="media:enc=utf8;fmt=json;list;record"`
+		toYamlUrn  = `cap:in="media:enc=utf8;fmt=json;!list;record";to-yaml;out="media:enc=utf8;fmt=yaml;record"`
+		quote      = "media:enc=utf8;fmt=json;market-quote;record"
+		noList     = "media:enc=utf8;fmt=json;!list;record"
+	)
+	collect := buildCap(collectUrn, "collect", []string{noList}, "media:enc=utf8;fmt=json;list;record")
+	collect.Args[0].IsSequence = true
+	registry := registryWith([]*cap.Cap{
+		collect,
+		buildCap(toYamlUrn, "to yaml", []string{noList}, "media:enc=utf8;fmt=yaml;record"),
+	})
+	assert.False(t, mediaUrn(quote).ConformsTo(mediaUrn(noList)), "as a type the quote may be a list")
+	assert.True(t, mediaUrn(quote).Satisfies(mediaUrn(noList)), "the quote is no list")
+
+	strandOf := func(steps ...*planner.StrandStep) *planner.Strand {
+		return &planner.Strand{
+			Steps:          steps,
+			SourceMediaUrn: mediaUrn(quote),
+			TargetMediaUrn: steps[len(steps)-1].ToSpec,
+			TotalSteps:     len(steps),
+			CapStepCount:   len(steps),
+			Description:    "from a market quote",
+		}
+	}
+	collecting := func() *planner.StrandStep {
+		return capStep(collectUrn, "collect", quote, "media:enc=utf8;fmt=json;list;record")
+	}
+	toYaml := func() *planner.StrandStep {
+		return capStep(toYamlUrn, "to yaml", noList, "media:enc=utf8;fmt=yaml;record")
+	}
+	resolved, err := resolveStrand(strandOf(collecting()), registry, 0)
+	require.Nil(t, err, "the quote feeds the collection")
+	assert.True(t, resolved.NodeUrn(resolved.InputAnchorIds()[0]).IsEquivalent(mediaUrn(quote)))
+
+	for _, steps := range [][]*planner.StrandStep{{collecting(), toYaml()}, {toYaml(), collecting()}} {
+		resolved, err := resolveStrand(strandOf(steps...), registry, 0)
+		require.Nil(t, err, "the quote is a record with no list")
+		anchor := resolved.NodeUrn(resolved.InputAnchorIds()[0])
+		assert.True(t, anchor.IsEquivalent(mediaUrn(quote)),
+			"the input holds the quote, whichever step comes first: %s", anchor)
+	}
+
+	wiring := func() []preInternedWiring {
+		return []preInternedWiring{{
+			tokenId:       planner.MintStepToken(),
+			capUrn:        capUrnVal(collectUrn),
+			sourceNodeIds: []NodeId{0},
+			targets:       []wiringTarget{{node: 1}},
+		}}
+	}
+	nodes := func() []*urn.MediaUrn {
+		return []*urn.MediaUrn{mediaUrn(quote), mediaUrn("media:enc=utf8;fmt=json;list;record")}
+	}
+	_, err = resolvePreInterned(nodes(), []NodeId{0}, wiring(), registry, 0)
+	require.Nil(t, err, "a given quote fits")
+	_, err = resolvePreInterned(nodes(), nil, wiring(), registry, 0)
+	require.NotNil(t, err)
+	assert.Equal(t, ErrAbstractionUnmatchedSourceInCapArgs, err.Kind)
+}
+
 // TEST12837: the resolver holds a wiring it is handed to the names its cap's
 // definition declares, whoever built the wiring: a member or a target naming
 // what the cap does not declare is refused by name, with what it does declare.
@@ -1660,17 +1778,17 @@ func Test12837_the_resolver_refuses_names_a_definition_does_not_declare(t *testi
 	}
 
 	// By the names the definition declares, it resolves.
-	resolved, err := resolvePreInterned(nodes(), wiring("input", wiringTarget{name: "output", hasName: true, node: 1}), registry, 0)
+	resolved, err := resolvePreInterned(nodes(), nil, wiring("input", wiringTarget{name: "output", hasName: true, node: 1}), registry, 0)
 	require.Nil(t, err)
 	assert.Equal(t, NodeId(1), mainTarget(t, resolved.Edges()[0]))
 
-	_, err = resolvePreInterned(nodes(), wiring("document", wiringTarget{node: 1}), registry, 2)
+	_, err = resolvePreInterned(nodes(), nil, wiring("document", wiringTarget{node: 1}), registry, 2)
 	require.NotNil(t, err)
 	assert.Equal(t, ErrAbstractionUnknownArgName, err.Kind)
 	assert.Contains(t, err.Message, "strand 2: ")
 	assert.Contains(t, err.Message, "declares no arg named 'document' (it declares: input)")
 
-	_, err = resolvePreInterned(nodes(), wiring("input", wiringTarget{name: "text", hasName: true, node: 1}), registry, 2)
+	_, err = resolvePreInterned(nodes(), nil, wiring("input", wiringTarget{name: "text", hasName: true, node: 1}), registry, 2)
 	require.NotNil(t, err)
 	assert.Equal(t, ErrAbstractionUnknownOutputName, err.Kind)
 	assert.Contains(t, err.Message, "declares no output named 'text' (it declares: output)")

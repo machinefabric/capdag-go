@@ -137,7 +137,9 @@ func resolveStrand(
 	// The single shared strand input anchor node, allocated on first
 	// StrandInput reference and refined to the narrower consuming FromSpec —
 	// the one inside the other; two neither of which is inside the other are
-	// an ErrAbstractionNodeMediaConflict.
+	// an ErrAbstractionNodeMediaConflict. It holds what the route was planned
+	// from, the source as it is labelled: a given node, a complete thing, read
+	// as one wherever it is compared.
 	var strandInputNode *NodeId
 
 	for _, step := range strand.Steps {
@@ -151,7 +153,7 @@ func resolveStrand(
 					if strandInputNode != nil {
 						id := *strandInputNode
 						held := nodes[id]
-						narrower, inside := narrowerOf(held, step.FromSpec)
+						narrower, inside := narrowerOf(held, step.FromSpec, true)
 						if !inside {
 							return nil, nodeMediaConflictError(
 								fmt.Sprintf("strand %d input", strandIndex), held.String(), step.FromSpec.String())
@@ -211,7 +213,11 @@ func resolveStrand(
 		return nil, noCapabilityStepsError()
 	}
 
-	return resolvePreInterned(nodes, preInterned, registry, strandIndex)
+	var givenInputs []NodeId
+	if strandInputNode != nil {
+		givenInputs = append(givenInputs, *strandInputNode)
+	}
+	return resolvePreInterned(nodes, givenInputs, preInterned, registry, strandIndex)
 }
 
 func mustMedia(text, what string) *urn.MediaUrn {
@@ -232,13 +238,19 @@ func mustMedia(text, what string) *urn.MediaUrn {
 //  2. Which steps map (IterationOf).
 //  3. Cycle detection and canonical edge ordering.
 //  4. Anchor computation (NodeIds with no producer / no consumer in the strand).
+//
+// givenInputs are the nodes no wiring produces that hold what a value bound to
+// them is labelled, a complete thing: the source a route was planned from. Each
+// fits an arg it satisfies. Every other node no wiring produces holds a type,
+// and fits an arg it conforms to.
 func resolvePreInterned(
 	nodes []*urn.MediaUrn,
+	givenInputs []NodeId,
 	wirings []preInternedWiring,
 	registry *fabric.FabricRegistry,
 	strandIndex int,
 ) (*MachineStrand, *MachineAbstractionError) {
-	return resolveWirings(nodes, nil, wirings, registry, strandIndex)
+	return resolveWirings(nodes, nil, givenInputs, wirings, registry, strandIndex)
 }
 
 // resolveNamedWirings is resolvePreInterned for wirings read from notation:
@@ -254,12 +266,14 @@ func resolveNamedWirings(
 	if len(nodes) != len(nodeNames) {
 		panic("every node of a strand read from notation has a name")
 	}
-	return resolveWirings(nodes, nodeNames, wirings, registry, strandIndex)
+	// The text types every node it names: none is given.
+	return resolveWirings(nodes, nodeNames, nil, wirings, registry, strandIndex)
 }
 
 func resolveWirings(
 	nodes []*urn.MediaUrn,
 	nodeNames []string,
+	givenInputs []NodeId,
 	wirings []preInternedWiring,
 	registry *fabric.FabricRegistry,
 	strandIndex int,
@@ -282,10 +296,14 @@ func resolveWirings(
 	// effect=patch cap says how what it gives follows from what it takes, not
 	// what it gives, so a node it produces holds what it gives for what it is
 	// sent: a complete thing when what it is sent is one (read below), and
-	// otherwise a type, as every node nothing produces holds: one the text or an
-	// input anchor wrote.
+	// otherwise a type. A node nothing produces holds a type the text wrote,
+	// unless the caller hands it in givenInputs: the source a route was planned
+	// from, as it is labelled.
 	nodeIsSequence := make([]bool, len(nodes))
 	nodeIsGiven := make([]bool, len(nodes))
+	for _, node := range givenInputs {
+		nodeIsGiven[node] = true
+	}
 	definitions := make([]*cap.Cap, len(wirings))
 	wiringOutputs := make([][]EdgeOutput, len(wirings))
 	for index, wiring := range wirings {
