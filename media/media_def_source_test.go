@@ -22,12 +22,15 @@ func newTestMediaDefSource() *testMediaDefSource {
 	}
 }
 
-func (s *testMediaDefSource) AddSpec(spec StoredMediaDef) {
-	normalized := spec.Urn
-	if parsed, err := urn.NewMediaUrnFromString(spec.Urn); err == nil {
-		normalized = parsed.String()
+// AddSpec holds a media def under its URN's canonical text, as the registry's
+// AddSpec does, and refuses one whose URN does not parse.
+func (s *testMediaDefSource) AddSpec(spec StoredMediaDef) error {
+	parsed, err := urn.NewMediaUrnFromString(spec.Urn)
+	if err != nil {
+		return err
 	}
-	s.specs[normalized] = spec
+	s.specs[parsed.String()] = spec
+	return nil
 }
 
 func (s *testMediaDefSource) GetMediaDef(urnOrAlias string) (*StoredMediaDef, error) {

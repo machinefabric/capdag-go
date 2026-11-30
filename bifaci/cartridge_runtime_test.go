@@ -5257,7 +5257,7 @@ type recordedLog struct {
 }
 
 func (e *recordingEmitter) StartUnbounded(isSequence bool) error { panic("not used by forwarding") }
-func (e *recordingEmitter) Label(mediaUrn string) error           { panic("not used by forwarding") }
+func (e *recordingEmitter) Label(mediaUrn string) error          { panic("not used by forwarding") }
 func (e *recordingEmitter) EmitCbor(value interface{}) error     { panic("not used by forwarding") }
 func (e *recordingEmitter) Write(data []byte) error              { panic("not used by forwarding") }
 func (e *recordingEmitter) EmitListItem(value interface{}) error { panic("not used by forwarding") }

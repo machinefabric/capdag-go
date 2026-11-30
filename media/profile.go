@@ -5,10 +5,12 @@
 // cache: disk-based cached schemas and in-memory compiled schemas.
 //
 // The disk cache is shared: every capdag process on a machine reads and writes
-// it, and they run at once. It follows the fabric definition cache's rules:
+// it, and they run at once. It is laid out as:
 //
 //	<os cache>/capdag/profile_schemas/              the profile-schema cache
 //	  capdag-go-<version>/<sha256 of URL>.json      one schema, as this library at <version> keeps it
+//
+// It follows the fabric definition cache's rules:
 //
 //   - One folder per library and version. The schemas are capdag's own,
 //     versioned with it, and each capdag library compiles them with its own
