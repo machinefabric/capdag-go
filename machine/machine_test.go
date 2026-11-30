@@ -48,6 +48,15 @@ func buildCap(capUrnStr, title string, argMediaUrns []string, outputMediaUrn str
 	}
 }
 
+// admitted is what a planner search gave, failing the test when the search
+// refused its source.
+func admitted[T any](value T, err *planner.PlannerError) T {
+	if err != nil {
+		panic(err.Error())
+	}
+	return value
+}
+
 // registryWith builds a test FabricRegistry pre-populated with the given caps.
 func registryWith(caps []*cap.Cap) *fabric.FabricRegistry {
 	r := fabric.NewForTest()
@@ -1662,23 +1671,25 @@ func Test7278_a_strand_is_written_from_what_its_source_is_labelled(t *testing.T)
 	registry := registryWith([]*cap.Cap{collect, save})
 	target := mediaUrn("media:enc=utf8;ext=json;fmt=json;list;record")
 	recordFile := mediaUrn("media:enc=utf8;ext=json;fmt=json;record")
+	quote := mediaUrn("media:enc=utf8;fmt=json;market-quote;record")
 	sources := []struct {
 		media      *urn.MediaUrn
 		isSequence bool
 	}{
 		{recordFile, false},
-		{mediaUrn("media:enc=utf8;fmt=json;market-quote;record"), true},
+		{quote, true},
 	}
 	graph := planner.NewLiveCapFab()
 	graph.AddCap(collect)
 	graph.AddCap(save)
 	graph.SetBookends([]*urn.MediaUrn{recordFile, target})
+	graph.SetLiveContents([]*urn.MediaUrn{quote})
 
 	for _, planned := range sources {
 		source := planned.media
 		assert.False(t, source.ConformsTo(mediaUrn(noList)), "read as a type, %s may be a list", source)
 		var strand *planner.Strand
-		for _, found := range graph.FindPathsToExactTarget(source, target, planned.isSequence, 4, 10) {
+		for _, found := range admitted(graph.FindPathsToExactTarget(source, target, planned.isSequence, 4, 10)) {
 			if found.CapStepCount == 2 {
 				strand = found
 			}

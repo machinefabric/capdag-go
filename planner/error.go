@@ -1,6 +1,10 @@
 package planner
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/machinefabric/capdag-go/urn"
+)
 
 // PlannerErrorKind identifies the category of planner error.
 type PlannerErrorKind int
@@ -18,6 +22,10 @@ const (
 	ErrExecution
 	// ErrInvalidPath — invalid capability chain path.
 	ErrInvalidPath
+	// ErrSourceNotAFileType — a plan was asked to begin on content that is
+	// neither a file type, a media definition that lists file extensions, nor
+	// a live feed's content.
+	ErrSourceNotAFileType
 )
 
 // String returns the kind name for error messages.
@@ -35,6 +43,8 @@ func (k PlannerErrorKind) String() string {
 		return "Execution"
 	case ErrInvalidPath:
 		return "InvalidPath"
+	case ErrSourceNotAFileType:
+		return "SourceNotAFileType"
 	default:
 		return "Unknown"
 	}
@@ -73,6 +83,16 @@ func NewFabricRegistryError(msg string) *PlannerError {
 // NewExecutionError creates an Execution planner error.
 func NewExecutionError(msg string) *PlannerError {
 	return &PlannerError{Kind: ErrExecution, Message: msg}
+}
+
+// NewSourceNotAFileTypeError creates the refusal of a plan's source that is
+// neither a file type nor a live feed's content, naming it.
+func NewSourceNotAFileTypeError(source *urn.MediaUrn) *PlannerError {
+	return &PlannerError{
+		Kind: ErrSourceNotAFileType,
+		Message: fmt.Sprintf("'%s' is neither a file type nor a live feed's content: a plan begins on a "+
+			"media type that lists file extensions, or on what a live feed delivers", source),
+	}
 }
 
 // NewInvalidPathError creates an InvalidPath planner error.
