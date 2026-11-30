@@ -42,10 +42,10 @@ func sameLogs(t *testing.T, got, want [][3]string) {
 
 var internal = AttributionClassInternal.String()
 
-// TEST7280: a record logged while a request is handled is a LOG frame on that
+// TEST7286: a record logged while a request is handled is a LOG frame on that
 // request: its level, its message and attributes, and the internal class;
 // records below the level the host asked for are not sent.
-func Test7280_ARecordInARequestIsItsLogFrame(t *testing.T) {
+func Test7286_ARecordInARequestIsItsLogFrame(t *testing.T) {
 	logger := slog.New(NewLogFrameHandler("info"))
 	request := &sentLogs{}
 	ctx := WithRequest(context.Background(), request)
@@ -58,9 +58,9 @@ func Test7280_ARecordInARequestIsItsLogFrame(t *testing.T) {
 	})
 }
 
-// TEST7281: a record logged with no request goes nowhere, and each request's
+// TEST7287: a record logged with no request goes nowhere, and each request's
 // records go to that request alone.
-func Test7281_ARecordOutsideARequestGoesNowhere(t *testing.T) {
+func Test7287_ARecordOutsideARequestGoesNowhere(t *testing.T) {
 	logger := slog.New(NewLogFrameHandler("warn"))
 	first, second := &sentLogs{}, &sentLogs{}
 	logger.Warn("before any request")
@@ -71,9 +71,9 @@ func Test7281_ARecordOutsideARequestGoesNowhere(t *testing.T) {
 	sameLogs(t, second.logs(), [][3]string{{"warn", internal, "second"}})
 }
 
-// TEST7282: the level variable takes the six level words and nothing else,
+// TEST7288: the level variable takes the six level words and nothing else,
 // and a host names its own level as one of them.
-func Test7282_LevelWords(t *testing.T) {
+func Test7288_LevelWords(t *testing.T) {
 	for _, level := range LogLevels {
 		t.Setenv(LogLevelEnv, level)
 		if got, err := LogLevelFromEnv(); err != nil || got != level {
@@ -99,9 +99,9 @@ func Test7282_LevelWords(t *testing.T) {
 	}
 }
 
-// TEST7283: a goroutine the handler starts logs to the handler's request when
+// TEST7289: a goroutine the handler starts logs to the handler's request when
 // given its context.
-func Test7283_AGoroutineGivenTheRequestLogsToIt(t *testing.T) {
+func Test7289_AGoroutineGivenTheRequestLogsToIt(t *testing.T) {
 	logger := slog.New(NewLogFrameHandler("warn"))
 	request := &sentLogs{}
 	ctx := WithRequest(context.Background(), request)
@@ -114,9 +114,9 @@ func Test7283_AGoroutineGivenTheRequestLogsToIt(t *testing.T) {
 	sameLogs(t, request.logs(), [][3]string{{"warn", internal, "from the goroutine"}})
 }
 
-// TEST7284: a cartridge started with a level the variable does not name stops
+// TEST7290: a cartridge started with a level the variable does not name stops
 // before its handshake, naming the variable.
-func Test7284_AnUnknownLevelStopsTheCartridgeBeforeItsHandshake(t *testing.T) {
+func Test7290_AnUnknownLevelStopsTheCartridgeBeforeItsHandshake(t *testing.T) {
 	t.Setenv(LogLevelEnv, "loud")
 	err := (&CartridgeRuntime{}).Run()
 	if err == nil || !strings.Contains(err.Error(), LogLevelEnv) {
