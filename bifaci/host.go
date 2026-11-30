@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"os/exec"
@@ -1940,9 +1941,12 @@ func (c *ManagedCartridge) takeStderrTail() string {
 }
 
 // drainCartridgeStderr reads a cartridge's stderr line by line for its whole
-// life — into the cartridge's bounded tail and the host's own stderr — and
-// returns at EOF (the process closed stderr, normally at death). Mirrors the
-// reference host's stderr forwarding task.
+// life, and returns at EOF (the process closed stderr, normally at death):
+// each log record the cartridge wrote is logged on the default slog logger at
+// its own level as the cartridge's, each raw line at debug
+// (ForwardStderrLine), and the end of it is kept in the cartridge's bounded
+// tail for a death report. Mirrors the reference host's stderr forwarding
+// task.
 func drainCartridgeStderr(cartridge *ManagedCartridge, stderr io.Reader) {
 	name := filepath.Base(cartridge.path)
 	scanner := bufio.NewScanner(stderr)
@@ -1952,8 +1956,7 @@ func drainCartridgeStderr(cartridge *ManagedCartridge, stderr io.Reader) {
 		if line == "" {
 			continue
 		}
-		cartridge.appendStderr(line)
-		fmt.Fprintf(os.Stderr, "[cartridge stderr] %s: %s\n", name, line)
+		cartridge.appendStderr(ForwardStderrLine(slog.Default(), name, line))
 	}
 }
 

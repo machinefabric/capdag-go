@@ -18,10 +18,54 @@ package bifaci
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
+
+// ProbeStderrTail is how much of what a probed cartridge writes on stderr is
+// kept: the end of it, where a crash or a refusal says why.
+const ProbeStderrTail = 4096
+
+// probeStderr is a probed cartridge's stderr, drained to its end, keeping
+// the last ProbeStderrTail bytes.
+type probeStderr struct {
+	bytes []byte
+	done  chan struct{}
+}
+
+func drainProbeStderr(stream io.Reader) *probeStderr {
+	tail := &probeStderr{done: make(chan struct{})}
+	go func() {
+		defer close(tail.done)
+		buffer := make([]byte, 4096)
+		for {
+			read, err := stream.Read(buffer)
+			tail.bytes = append(tail.bytes, buffer[:read]...)
+			if len(tail.bytes) > ProbeStderrTail {
+				tail.bytes = tail.bytes[len(tail.bytes)-ProbeStderrTail:]
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return tail
+}
+
+// quote is message, followed by what the cartridge wrote on stderr when it
+// wrote anything, records rendered (QuotedStderr). Call it once the drain
+// has ended.
+func (t *probeStderr) quote(message string) string {
+	<-t.done
+	text := string(t.bytes)
+	if strings.TrimSpace(text) == "" {
+		return message
+	}
+	return fmt.Sprintf("%s\n--- cartridge stderr (last %d bytes) ---\n%s", message, len(t.bytes), QuotedStderr(text))
+}
 
 // DiscoveryIdentity is the identity a host accepts cartridges for. A cartridge
 // whose cartridge.json diverges from this on channel, registry URL, registry
@@ -252,26 +296,42 @@ func ProbeCartridgeCapGroups(path string) ([]CapGroup, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cartridge '%s' stdout pipe: %w", path, err)
 	}
-	cmd.Stderr = os.Stderr
+	// Its stderr is never this process's: whoever ran it owns that stream.
+	// It is drained, and its end quoted if the probe fails (mirrors the
+	// reference's launch::drain_stderr_tail).
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return nil, fmt.Errorf("cartridge '%s' stderr pipe: %w", path, err)
+	}
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("failed to spawn cartridge '%s': %w", path, err)
 	}
+	tail := drainProbeStderr(stderr)
 	// SIGKILL immediately once we are done — we have (or failed to get) the
-	// manifest and don't wait for a clean exit.
-	defer func() {
+	// manifest and don't wait for a clean exit. The drain ends with the
+	// process, before Wait closes the pipe.
+	stopped := false
+	stop := func() {
+		if stopped {
+			return
+		}
+		stopped = true
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
+		<-tail.done
 		_ = cmd.Wait()
-	}()
+	}
+	defer stop()
 
 	reader := NewFrameReader(stdout)
 	writer := NewFrameWriter(stdin)
 
 	manifest, limits, _, err := HandshakeInitiate(reader, writer)
 	if err != nil {
-		return nil, fmt.Errorf("cartridge '%s' HELLO failed: %w", path, err)
+		stop()
+		return nil, fmt.Errorf("%s", tail.quote(fmt.Sprintf("cartridge '%s' HELLO failed: %v", path, err)))
 	}
 	reader.SetLimits(limits)
 	writer.SetLimits(limits)
