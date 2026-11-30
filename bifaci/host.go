@@ -216,6 +216,8 @@ type ManagedCartridge struct {
 	// death report quotes.
 	stderrMu   sync.Mutex
 	stderrTail string
+	// stderrDone is closed when the drain has read the stream to its end.
+	stderrDone chan struct{}
 	manifest   []byte
 	limits     Limits
 	// caps is the flat URN view derived from capGroups (kept in sync
@@ -1940,6 +1942,37 @@ func (c *ManagedCartridge) takeStderrTail() string {
 	return tail
 }
 
+// stderrDrainGrace is how long a stopped cartridge's drain is given to read
+// the last lines it wrote.
+const stderrDrainGrace = 500 * time.Millisecond
+
+// stoppedStderr stops the cartridge's process (when it has one) and takes the
+// end of what it wrote on stderr: the process's end ends the stream, and the
+// drain is given stderrDrainGrace to read to its last line. A descendant
+// still holding the pipe keeps it open; what was read by then is what is
+// taken.
+func (c *ManagedCartridge) stoppedStderr(cmd *exec.Cmd) string {
+	if cmd != nil && cmd.Process != nil {
+		cmd.Process.Kill()
+	}
+	if c.stderrDone != nil {
+		select {
+		case <-c.stderrDone:
+		case <-time.After(stderrDrainGrace):
+		}
+	}
+	return strings.TrimRight(c.takeStderrTail(), "\n")
+}
+
+// stderrSaid is what a failed start quotes of a cartridge's stderr:
+// ". stderr:\n<tail>", or nothing when it wrote nothing.
+func stderrSaid(tail string) string {
+	if strings.TrimSpace(tail) == "" {
+		return ""
+	}
+	return ". stderr:\n" + tail
+}
+
 // drainCartridgeStderr reads a cartridge's stderr line by line for its whole
 // life, and returns at EOF (the process closed stderr, normally at death). A
 // cartridge logs through LOG frames and writes nothing here itself, so what
@@ -1982,10 +2015,10 @@ func (h *CartridgeHost) handleCartridgeDeath(cartridgeIdx int, generation uint64
 		cartridge.writerCh = nil
 	}
 
-	if cartridge.cmd != nil && cartridge.cmd.Process != nil {
-		cartridge.cmd.Process.Kill()
-		cartridge.cmd = nil
-	}
+	// The process has ended, or is ended now; what it wrote on stderr to the
+	// last line is what the report quotes.
+	stderrTail := cartridge.stoppedStderr(cartridge.cmd)
+	cartridge.cmd = nil
 
 	// Send ERR for all pending requests this cartridge was involved
 	// in — both the request bodies it was handling (incomingRxids)
@@ -2003,8 +2036,8 @@ func (h *CartridgeHost) handleCartridgeDeath(cartridgeIdx int, generation uint64
 	// engine either way. Mirrors Rust ShutdownReason::RosterRetired.
 	deathCode := "CARTRIDGE_DIED"
 	deathReason := fmt.Sprintf("cartridge %d died", cartridgeIdx)
-	if tail := cartridge.takeStderrTail(); tail != "" {
-		deathReason = fmt.Sprintf("cartridge %d died. stderr:\n%s", cartridgeIdx, tail)
+	if stderrTail != "" {
+		deathReason = fmt.Sprintf("cartridge %d died. stderr:\n%s", cartridgeIdx, stderrTail)
 	}
 	if h.cartridges[cartridgeIdx].retired {
 		deathCode = "CARTRIDGE_RETIRED"
@@ -2152,7 +2185,12 @@ func (h *CartridgeHost) spawnCartridgeLocked(cartridgeIdx int) error {
 	cartridge.stderrMu.Lock()
 	cartridge.stderrTail = ""
 	cartridge.stderrMu.Unlock()
-	go drainCartridgeStderr(cartridge, stderr)
+	drained := make(chan struct{})
+	cartridge.stderrDone = drained
+	go func() {
+		defer close(drained)
+		drainCartridgeStderr(cartridge, stderr)
+	}()
 
 	reader := NewFrameReader(stdout)
 	writer := NewFrameWriter(stdin)
@@ -2160,8 +2198,7 @@ func (h *CartridgeHost) spawnCartridgeLocked(cartridgeIdx int) error {
 	manifest, limits, poolStates, err := HandshakeInitiate(reader, writer)
 	if err != nil {
 		cartridge.helloFailed = true
-		cmd.Process.Kill()
-		return fmt.Errorf("handshake failed: %w", err)
+		return fmt.Errorf("handshake failed: %w%s", err, stderrSaid(cartridge.stoppedStderr(cmd)))
 	}
 
 	reader.SetLimits(limits)
@@ -2170,8 +2207,7 @@ func (h *CartridgeHost) spawnCartridgeLocked(cartridgeIdx int) error {
 	capGroups, parseErr := parseCapGroupsFromManifest(manifest)
 	if parseErr != nil {
 		cartridge.helloFailed = true
-		cmd.Process.Kill()
-		return fmt.Errorf("failed to parse manifest: %w", parseErr)
+		return fmt.Errorf("failed to parse manifest: %w%s", parseErr, stderrSaid(cartridge.stoppedStderr(cmd)))
 	}
 
 	cartridge.manifest = manifest
