@@ -18,10 +18,6 @@ type MediaUrn struct {
 	inner *taggedurn.TaggedUrn
 }
 
-type MediaUrnCoordinateDelta struct {
-	inner *taggedurn.TaggedUrnCoordinateDelta
-}
-
 // MediaUrnError represents errors that can occur during media URN operations.
 type MediaUrnError struct {
 	Code    int
@@ -216,6 +212,17 @@ func (m *MediaUrn) Satisfies(pattern *MediaUrn) bool {
 	return mediaAnswer(a.Satisfies(b))
 }
 
+// WithinComplete reports whether this media URN, read complete, lies inside
+// output read complete: both sides say everything they hold, so a tag output
+// does not mention is one it does not give. A label stated for an output other
+// than a cap's main one is held to this: media:enc=utf8;fmt=json;record is not
+// inside media:enc=utf8;fmt=json, and is inside media:enc=utf8;fmt=json;?record.
+// Decided by the proved model (CapDAG.Exec.withinComplete).
+func (m *MediaUrn) WithinComplete(output *MediaUrn) bool {
+	a, b := m.comparable("WithinComplete", output)
+	return decided(capformal.WithinComplete(a.Formal(), b.Formal()))
+}
+
 // MaySatisfy reports whether a value whose media this is COULD satisfy pattern.
 func (m *MediaUrn) MaySatisfy(pattern *MediaUrn) bool {
 	a, b := m.comparable("MaySatisfy", pattern)
@@ -262,37 +269,6 @@ func (m *MediaUrn) Compare(other *MediaUrn) int {
 		return 1
 	}
 	return m.inner.Compare(other.inner)
-}
-
-// DeltaFrom computes the coordinate-space delta from base to m.
-func (m *MediaUrn) DeltaFrom(base *MediaUrn) (*MediaUrnCoordinateDelta, error) {
-	if m == nil || m.inner == nil {
-		return nil, fmt.Errorf("cannot derive delta from nil media URN")
-	}
-	if base == nil || base.inner == nil {
-		return nil, fmt.Errorf("cannot derive delta from nil base media URN")
-	}
-	delta, err := m.inner.DeltaFrom(base.inner)
-	if err != nil {
-		return nil, err
-	}
-	return &MediaUrnCoordinateDelta{inner: delta}, nil
-}
-
-// ApplyDelta applies a coordinate-space delta to this media URN and validates
-// the result through MediaUrn parsing.
-func (m *MediaUrn) ApplyDelta(delta *MediaUrnCoordinateDelta) (*MediaUrn, error) {
-	if m == nil || m.inner == nil {
-		return nil, fmt.Errorf("cannot apply delta to nil media URN")
-	}
-	if delta == nil || delta.inner == nil {
-		return nil, fmt.Errorf("cannot apply nil media delta")
-	}
-	next, err := m.inner.ApplyDelta(delta.inner)
-	if err != nil {
-		return nil, err
-	}
-	return NewMediaUrnFromString(next.String())
 }
 
 // Specificity returns the specificity score (number of tags)

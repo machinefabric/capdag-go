@@ -1382,6 +1382,13 @@ func runLiveHandler(qr *liveHandlerRequest, manifest *CapManifest, writer *syncF
 		slog.Debug(fmt.Sprintf("request was cancelled first — the handler's terminal is not sent: req_id=%s", requestID.ToString()))
 		return
 	}
+	// Every output is ended — a required sequence the handler never wrote to
+	// is sent empty, an optional output it never wrote to is not sent — and
+	// then the request. A required single value it never wrote to fails the
+	// request, HANDLER_ERROR, internal.
+	if err == nil {
+		err = outputs.finish()
+	}
 	if err != nil {
 		// The ERR frame carries the failure's DECLARED identity
 		// (docs/failure-taxonomy.md): the code, class, and argument
@@ -1397,13 +1404,6 @@ func runLiveHandler(qr *liveHandlerRequest, manifest *CapManifest, writer *syncF
 		return
 	}
 
-	// Every output is ended — a required one the handler never wrote to is
-	// sent empty, an optional one it never wrote to is not sent — and then
-	// the request.
-	if finishErr := outputs.finish(); finishErr != nil {
-		slog.Error(fmt.Sprintf("Failed to end the response streams: %v", finishErr))
-		return
-	}
 	if writeErr := writer.WriteFrame(emitter.endFrame()); writeErr != nil {
 		slog.Error(fmt.Sprintf("Failed to write END: %v", writeErr))
 	}

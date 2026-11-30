@@ -5089,6 +5089,20 @@ func Splits(u formal.Wf) (result []formal.Wf, err error) {
 	return lungo.DecodeValue(program(), status, out, lungo.ListType(extWfType()))
 }
 
+// WithinComplete is Lean's CapDAG.Exec.withinComplete : TaggedUrn.Exec.Wf → TaggedUrn.Exec.Wf → Bool
+func WithinComplete(stated formal.Wf, output formal.Wf) (result bool, err error) {
+	w := lungo.NewCall(program())
+	defer w.Release()
+	if err = extWfType().Encode(w, stated); err != nil {
+		return
+	}
+	if err = extWfType().Encode(w, output); err != nil {
+		return
+	}
+	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dExec_dwithinComplete), w.Bytes())
+	return lungo.DecodeValue(program(), status, out, lungo.BoolType)
+}
+
 // Admits is Lean's CapDAG.Run.Control.admits : CapDAG.Run.Control.RunPhase → Bool
 func Admits(a RunPhase) (result bool, err error) {
 	w := lungo.NewCall(program())
