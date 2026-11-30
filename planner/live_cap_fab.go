@@ -358,13 +358,13 @@ type LiveCapFab struct {
 	// file type; a node any of whose shapes is no file type ends on none and
 	// is not listed.
 	//
-	// Computed at sync time from the registry snapshot supplied to SyncFromCaps
-	// / SyncFromCapUrns / SetBookends. The graph is rebuilt on every cap-set
-	// change, so the bookend set tracks the live registry state exactly.
+	// Computed at sync time from the bookends the graph is given (SyncFromCaps,
+	// SetBookends) or reads from its registry (SyncFromCapUrns,
+	// NewLiveCapFabFromFabric). The graph is rebuilt on every cap-set change.
 	bookendNodes map[string][]*urn.MediaUrn
 	// bookends is every bookend this graph knows, in structural order: each
-	// media definition of the snapshot it was built from that lists a file
-	// extension. A plan's source is held to them (AdmitsSource), whether or
+	// media definition it was given, or read from the registry, that lists a
+	// file extension. A plan's source is held to them (AdmitsSource), whether or
 	// not it is a node.
 	bookends []*urn.MediaUrn
 	// liveContents is the content each live feed of the fabric delivers (a
@@ -431,10 +431,9 @@ func (g *LiveCapFab) Stats() (int, int) {
 
 // SyncFromCaps rebuilds the graph from a list of Cap definitions.
 //
-// bookendUrns is the live snapshot of media-registry URNs whose stored
-// definition is a bookend (FabricRegistry.BookendUrns). Each node in the graph
-// is marked with the bookends among them it ends on, once per sync; lookups
-// during traversal are map hits with no registry calls.
+// bookendUrns are the bookends: media definitions that list file extensions.
+// Each node in the graph is marked with the bookends among them it ends on,
+// once per sync; lookups during traversal are map hits with no registry calls.
 func (g *LiveCapFab) SyncFromCaps(caps []*cap.Cap, bookendUrns []*urn.MediaUrn) {
 	g.Clear()
 	for _, c := range caps {
@@ -443,15 +442,15 @@ func (g *LiveCapFab) SyncFromCaps(caps []*cap.Cap, bookendUrns []*urn.MediaUrn) 
 	g.refreshBookends(bookendUrns)
 }
 
-// SetBookends recomputes which nodes end on bookends, and on which, from the
-// supplied registry snapshot, so a graph built with AddCap can have its
+// SetBookends recomputes which nodes end on bookends, and on which, from
+// bookendUrns, so a graph built with AddCap can have its
 // bookends set without a full sync.
 func (g *LiveCapFab) SetBookends(bookendUrns []*urn.MediaUrn) {
 	g.refreshBookends(bookendUrns)
 }
 
 // refreshBookends recomputes which nodes end on bookends, and on which, from
-// the supplied registry snapshot. Mirrors Rust's LiveCapFab::refresh_bookends.
+// bookendUrns. Mirrors Rust's LiveCapFab::refresh_bookends.
 func (g *LiveCapFab) refreshBookends(bookendUrns []*urn.MediaUrn) {
 	g.bookends = sortedDistinctMediaUrns(bookendUrns)
 	g.bookendNodes = nodesEndingOn(g.nodes, g.bookends)
@@ -529,14 +528,17 @@ func sortedDistinctMediaUrns(urns []*urn.MediaUrn) []*urn.MediaUrn {
 // Caps are matched by equivalence (IsEquivalent): the cartridge's reported URN
 // must have an exact semantic match in the registry. Identity caps are skipped.
 // Unmatched URNs are dropped from this pass — a subsequent refresh picks them up
-// once the registry cache contains them. bookendUrns is as SyncFromCaps takes
-// it.
+// once the registry cache contains them.
+//
+// Its bookends are read from the registry as the whole fabric's graph reads
+// them (BookendsIn), whatever the cache holds. When they cannot be had, the
+// registry's error is returned.
 //
 // Mirrors Rust's LiveCapFab::sync_from_cap_urns. The Rust fallback to an
 // in-memory registry hydration path has no synchronous Go analog; Go's
 // FabricRegistry.GetCachedCaps already returns the full cached set, so the
 // equivalence lookup over that set is the complete match path.
-func (g *LiveCapFab) SyncFromCapUrns(capUrns []string, registry *fabric.FabricRegistry, bookendUrns []*urn.MediaUrn) {
+func (g *LiveCapFab) SyncFromCapUrns(capUrns []string, registry *fabric.FabricRegistry) error {
 	g.Clear()
 
 	allCaps := registry.GetCachedCaps()
@@ -570,29 +572,26 @@ func (g *LiveCapFab) SyncFromCapUrns(capUrns []string, registry *fabric.FabricRe
 		// Unmatched URNs are dropped from this pass.
 	}
 
-	g.refreshBookends(bookendUrns)
+	bookends, err := g.BookendsIn(registry)
+	if err != nil {
+		return err
+	}
+	g.refreshBookends(bookends)
+	return nil
 }
 
-// NewLiveCapFabFromFabric is the graph of the whole fabric: every cap the
-// registry's pinned manifest names (FabricRegistry.ManifestCaps), each node
-// marked with the bookends it ends on: for each shape it may have, the media
-// definition the manifest publishes for that shape, read complete, when that
-// definition is a bookend (media.StoredMediaDef.IsBookend).
+// BookendsIn is the bookends of this graph in registry's fabric: the media
+// definitions the manifest publishes that list file extensions
+// (media.StoredMediaDef.IsBookend), whatever their URNs' tags. Each of the
+// fabric's file types (FabricRegistry.FileTypeBookends), so a plan may begin
+// on any type a file is detected as, and each one a shape of a node is, so a
+// plan may begin or end on any file type a cap takes or gives.
 //
-// Nothing comes from what the cache happens to hold: the caps not cached are
-// fetched, and so is every definition a node's shape is. A cap or a definition
-// that cannot be had is an error naming it, never a graph with a part of the
-// fabric missing.
-// Matches Rust: LiveCapFab::from_fabric
-func NewLiveCapFabFromFabric(registry *fabric.FabricRegistry) (*LiveCapFab, error) {
-	caps, err := registry.ManifestCaps()
-	if err != nil {
-		return nil, err
-	}
-	fab := NewLiveCapFab()
-	for _, c := range caps {
-		fab.AddCap(c)
-	}
+// Nothing comes from what the cache happens to hold: the definitions not
+// cached are fetched. One that cannot be had is an error naming it, never a
+// set with a part of the fabric's file types missing.
+// Matches Rust: LiveCapFab::bookends_in
+func (g *LiveCapFab) BookendsIn(registry *fabric.FabricRegistry) ([]*urn.MediaUrn, error) {
 	manifestMedia, err := registry.ManifestMediaUrns()
 	if err != nil {
 		return nil, err
@@ -604,26 +603,86 @@ func NewLiveCapFabFromFabric(registry *fabric.FabricRegistry) (*LiveCapFab, erro
 			published = append(published, mediaUrn)
 		}
 	}
-	isBookend := make(map[string]bool)
-	for key, shapes := range nodesEndingOn(fab.nodes, sortedDistinctMediaUrns(published)) {
-		endsOnBookends := true
-		for _, shape := range shapes {
-			shapeKey := shape.String()
-			bookend, known := isBookend[shapeKey]
-			if !known {
-				def, err := registry.GetMediaDef(shapeKey)
-				if err != nil {
-					return nil, err
-				}
-				bookend = def.IsBookend()
-				isBookend[shapeKey] = bookend
-			}
-			endsOnBookends = endsOnBookends && bookend
+	var shapes []*urn.MediaUrn
+	for _, nodeShapes := range nodesEndingOn(g.nodes, sortedDistinctMediaUrns(published)) {
+		shapes = append(shapes, nodeShapes...)
+	}
+	fileTypes, err := registry.FileTypeBookends()
+	if err != nil {
+		return nil, err
+	}
+	bookends := append([]*urn.MediaUrn(nil), fileTypes...)
+	known := make(map[string]bool, len(fileTypes))
+	for _, fileType := range fileTypes {
+		known[fileType.String()] = true
+	}
+	for _, shape := range sortedDistinctMediaUrns(shapes) {
+		if known[shape.String()] {
+			continue
 		}
-		if endsOnBookends {
-			fab.bookendNodes[key] = shapes
+		def, err := registry.GetMediaDef(shape.String())
+		if err != nil {
+			return nil, err
+		}
+		if def.IsBookend() {
+			bookends = append(bookends, shape)
 		}
 	}
+	return sortedDistinctMediaUrns(bookends), nil
+}
+
+// LiveContentsOf is the content each live feed of registry's fabric delivers
+// (FabricRegistry.LiveSourceDefs), which a plan begins on as a sequence.
+// Matches Rust: LiveCapFab::live_contents_of
+func LiveContentsOf(registry *fabric.FabricRegistry) ([]*urn.MediaUrn, error) {
+	defs, err := registry.LiveSourceDefs()
+	if err != nil {
+		return nil, err
+	}
+	contents := make([]*urn.MediaUrn, 0, len(defs))
+	for _, def := range defs {
+		content, err := urn.NewMediaUrnFromString(def.Content)
+		if err != nil {
+			return nil, fmt.Errorf("the live media definition '%s' pairs '%s', which is no media URN: %w",
+				def.Urn, def.Content, err)
+		}
+		contents = append(contents, content)
+	}
+	return contents, nil
+}
+
+// NewLiveCapFabFromFabric is the graph of the whole fabric: every cap the
+// registry's pinned manifest names (FabricRegistry.ManifestCaps), each node
+// marked with the bookends it ends on: for each shape it may have, the bookend
+// that shape is, read complete.
+//
+// Its bookends are read from the registry (BookendsIn). It knows the content
+// each of the fabric's live feeds delivers (FabricRegistry.LiveSourceDefs),
+// which a plan begins on as a sequence.
+//
+// Nothing comes from what the cache happens to hold: the caps and the media
+// definitions not cached are fetched. A cap or a definition that cannot be had
+// is an error naming it, never a graph with a part of the fabric missing.
+// Matches Rust: LiveCapFab::from_fabric
+func NewLiveCapFabFromFabric(registry *fabric.FabricRegistry) (*LiveCapFab, error) {
+	caps, err := registry.ManifestCaps()
+	if err != nil {
+		return nil, err
+	}
+	fab := NewLiveCapFab()
+	for _, c := range caps {
+		fab.AddCap(c)
+	}
+	bookends, err := fab.BookendsIn(registry)
+	if err != nil {
+		return nil, err
+	}
+	fab.refreshBookends(bookends)
+	contents, err := LiveContentsOf(registry)
+	if err != nil {
+		return nil, err
+	}
+	fab.SetLiveContents(contents)
 	return fab, nil
 }
 

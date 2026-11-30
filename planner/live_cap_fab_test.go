@@ -3,10 +3,15 @@ package planner
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/machinefabric/capdag-go/cap"
 	"github.com/machinefabric/capdag-go/fabric"
+	"github.com/machinefabric/capdag-go/media"
 	"github.com/machinefabric/capdag-go/urn"
 	taggedurn "github.com/machinefabric/tagged-urn-go"
 	"github.com/stretchr/testify/assert"
@@ -874,6 +879,121 @@ func Test7281_a_source_that_is_no_file_type_and_no_feeds_content_is_refused(t *t
 	admitted(graph.GetReachableTargets(recordFile, false, 4))
 }
 
+// TEST7283: the graph of the whole fabric takes a file type to be what its
+// media definition says, never what its URN's tags say, and knows what the
+// fabric's live feeds deliver. A word list that lists the extension `words`
+// and carries no `ext` tag is a file type: a text file reaches it, and a plan
+// may begin on it. A log whose URN carries `ext=log` and whose definition
+// lists no extensions is no file type and no feed's content: no plan reaches
+// it or begins on it. Nor does one begin on a model list, content no feed
+// delivers. A market quote, the content of the live market quotes, is planned
+// as a sequence.
+func Test7283_the_fabrics_file_types_are_the_definitions_that_list_extensions(t *testing.T) {
+	mediaUrn := func(s string) *urn.MediaUrn {
+		u, err := urn.NewMediaUrnFromString(s)
+		require.NoError(t, err)
+		return u
+	}
+	registry := fabric.NewForTest()
+	for _, def := range []struct {
+		urn        string
+		extensions []string
+	}{
+		{"media:enc=utf8;ext=txt", []string{"txt"}},
+		{"media:enc=utf8", nil},
+		{"media:enc=utf8;word-list", []string{"words"}},
+		{"media:enc=utf8;ext=log", nil},
+		{"media:enc=utf8;fmt=json;market-quote;record", nil},
+	} {
+		registry.AddSpec(media.StoredMediaDef{
+			Urn: def.urn, MediaType: "text/plain", Title: def.urn, Version: 1, Extensions: def.extensions,
+		})
+	}
+	registry.AddSpec(media.StoredMediaDef{
+		Urn:       "media:live;market-quotes",
+		MediaType: "application/x-live-feed-reference",
+		Title:     "Market Quotes Feed",
+		Version:   1,
+		Metadata:  map[string]interface{}{"content": "media:enc=utf8;fmt=json;market-quote;record"},
+	})
+	registry.AddCapsToCache([]*cap.Cap{
+		makeTestCapForGraph("media:enc=utf8", "media:enc=utf8;word-list", "split-words", "Split Words"),
+		makeTestCapForGraph("media:enc=utf8", "media:enc=utf8;ext=log", "log-text", "Log Text"),
+		makeTestCapForGraph("media:enc=utf8;fmt=json;market-quote;record", "media:enc=utf8;word-list", "quote-words", "Quote Words"),
+	})
+
+	fab, err := NewLiveCapFabFromFabric(registry)
+	require.NoError(t, err, "the fabric is read")
+
+	textFile := mediaUrn("media:enc=utf8;ext=txt")
+	wordList := mediaUrn("media:enc=utf8;word-list")
+	log := mediaUrn("media:enc=utf8;ext=log")
+	quote := mediaUrn("media:enc=utf8;fmt=json;market-quote;record")
+	models := mediaUrn("media:enc=utf8;fmt=json;model-list;record")
+	var reached []string
+	for _, target := range admitted(fab.GetReachableTargets(textFile, false, 4)) {
+		reached = append(reached, target.MediaDef.String())
+	}
+	assert.Equal(t, []string{wordList.String()}, reached, "a text file becomes a word list, and no log")
+	assert.False(t, admitted(fab.AdmitsSource(wordList, false)), "a word list lists the extension `words`; a file is planned as asked")
+	for _, content := range []*urn.MediaUrn{log, models} {
+		for _, isSequence := range []bool{false, true} {
+			_, refusal := fab.AdmitsSource(content, isSequence)
+			require.NotNil(t, refusal, "%s is no file type and no feed delivers it", content)
+			assert.Equal(t, ErrSourceNotAFileType, refusal.Kind)
+		}
+	}
+	assert.True(t, admitted(fab.AdmitsSource(quote, false)), "a live feed's content is planned as a sequence")
+}
+
+// TEST7286: a graph synced from the caps cartridges advertise takes its
+// bookends from the registry, not from what the media cache holds. A file
+// type the manifest publishes and nothing has fetched yet is admitted as a
+// source, its definition fetched, and the cap from it reaches the file type
+// it gives.
+func Test7286_a_synced_graph_plans_from_a_file_type_the_cache_does_not_hold(t *testing.T) {
+	const draftUrn = "media:enc=utf8;ext=tdraft;test-draft"
+	const outputUrn = "media:enc=utf8;ext=txt;plain-text;test-output"
+	draft, err := urn.NewMediaUrnFromString(draftUrn)
+	require.NoError(t, err)
+	output, err := urn.NewMediaUrnFromString(outputUrn)
+	require.NoError(t, err)
+	draftDef, err := json.Marshal(media.StoredMediaDef{
+		Urn: draft.String(), MediaType: "text/plain", Title: "Test Draft", Version: 1, Extensions: []string{"tdraft"},
+	})
+	require.NoError(t, err)
+	// The draft is the one media definition the registry is asked for: the
+	// output and the cap are cached.
+	var served atomic.Int32
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if !strings.Contains(req.URL.Path, "/media/") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		served.Add(1)
+		_, _ = w.Write(draftDef)
+	}))
+	t.Cleanup(stub.Close)
+
+	registry := fabric.NewForTestWithConfig(fabric.DefaultConfig().WithAnchor(stub.URL))
+	registry.PinMediaDefForTest(draftUrn, 1)
+	registry.AddSpec(media.StoredMediaDef{
+		Urn: outputUrn, MediaType: "text/plain", Title: "Test Output", Version: 1, Extensions: []string{"txt"},
+	})
+	render := makeTestCapForGraph(draftUrn, outputUrn, "render-draft", "Render Draft")
+	registry.AddCapsToCache([]*cap.Cap{render})
+
+	graph := NewLiveCapFab()
+	require.NoError(t, graph.SyncFromCapUrns([]string{render.Urn.String()}, registry), "the registry gives the fabric's file types")
+	assert.Equal(t, int32(1), served.Load(), "the draft's definition is fetched")
+	assert.False(t, admitted(graph.AdmitsSource(draft, false)), "a file type the registry publishes, cached or not, is planned as asked")
+	var reached []string
+	for _, target := range admitted(graph.GetReachableTargets(draft, false, 4)) {
+		reached = append(reached, target.MediaDef.String())
+	}
+	assert.Equal(t, []string{output.String()}, reached, "a draft is rendered as text")
+}
+
 // TEST7284: a plan begins on a live feed's content as a sequence. A market
 // quote record, the content of the fabric's live market quotes, reaches the
 // JSON record file each quote is saved as, and asked as one value it is
@@ -1310,12 +1430,8 @@ func Test791_sync_from_cap_urns_adds_edges(t *testing.T) {
 	// Cap URN strings as cartridges would report them.
 	capUrns := []string{disbind.Urn.String(), choose.Urn.String()}
 
-	// The bookend set treats every URN appearing in either cap as eligible —
-	// this is a registry-graph sync test, not a bookend-filter test.
-	bookends := allBookends(t, disbind, choose)
-
 	graph := NewLiveCapFab()
-	graph.SyncFromCapUrns(capUrns, registry, bookends)
+	require.NoError(t, graph.SyncFromCapUrns(capUrns, registry))
 
 	// Should have exactly 2 Cap edges (no pre-computed cardinality edges).
 	_, edgeCount := graph.Stats()

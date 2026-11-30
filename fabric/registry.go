@@ -1764,24 +1764,92 @@ func (r *FabricRegistry) MediaDefExists(urnStr string) (bool, error) {
 	}
 }
 
-// BookendUrns is a snapshot of every bookend media URN currently in the cache:
-// the cached media definitions that are bookends (StoredMediaDef.IsBookend).
-// Matches Rust: FabricRegistry::bookend_urns
-func (r *FabricRegistry) BookendUrns() []*urn.MediaUrn {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	var out []*urn.MediaUrn
-	for _, spec := range r.cachedSpecs {
-		if !spec.IsBookend() {
-			continue
-		}
-		mediaUrn, err := urn.NewMediaUrnFromString(spec.Urn)
-		if err != nil {
-			panic(fmt.Sprintf("fabric registry invariant: cached media def URN '%s' is a valid MediaUrn: %v", spec.Urn, err))
-		}
-		out = append(out, mediaUrn)
+// FileTypeBookends is the fabric's file types that are bookends: every media
+// definition the pinned manifest publishes with an `ext` tag that lists file
+// extensions (media.StoredMediaDef.IsBookend), the types a file is detected
+// as, in URN order. They are loaded as FileMediaForExtension loads them, so a
+// definition that cannot be had fails the call, naming each one and why. A
+// definition that lists extensions and carries no `ext` tag is a bookend too,
+// and is not among them.
+// Matches Rust: FabricRegistry::file_type_bookends
+func (r *FabricRegistry) FileTypeBookends() ([]*urn.MediaUrn, error) {
+	index, err := r.fileMediaIndex()
+	if err != nil {
+		return nil, err
 	}
-	return out
+	byUrn := make(map[string]*urn.MediaUrn)
+	for _, defs := range index {
+		for _, def := range defs {
+			mediaUrn, err := urn.NewMediaUrnFromString(def.Urn)
+			if err != nil {
+				return nil, &Error{Kind: ErrParse,
+					Message: fmt.Sprintf("the media definition '%s' is not a media URN", def.Urn), Err: err}
+			}
+			byUrn[mediaUrn.String()] = mediaUrn
+		}
+	}
+	keys := make([]string, 0, len(byUrn))
+	for key := range byUrn {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	bookends := make([]*urn.MediaUrn, 0, len(keys))
+	for _, key := range keys {
+		bookends = append(bookends, byUrn[key])
+	}
+	return bookends, nil
+}
+
+// LiveSourceDef is one live media definition of the pinned manifest: a
+// live-feed reference (urn.MediaUrn.IsLiveFeed), the content a resolved feed
+// of it delivers (its `metadata.content`), which a plan begins on as a
+// sequence, and its title.
+type LiveSourceDef struct {
+	Urn     string
+	Content string
+	Title   string
+}
+
+// LiveSourceDefs is every live media definition the pinned manifest
+// declares, with the content its feed delivers, in URN order. They are
+// enumerated from the manifest's media listing, never the cache alone: no cap
+// names a live reference, so nothing warms the cache with one. Each is had
+// with GetMediaDef, which fetches what is not cached. A live definition with
+// no `metadata.content`, or one that is no media URN, is a fabric defect and
+// an error naming it.
+// Matches Rust: FabricRegistry::live_source_defs
+func (r *FabricRegistry) LiveSourceDefs() ([]LiveSourceDef, error) {
+	r.mu.RLock()
+	var liveUrns []string
+	for key := range r.manifest.Media {
+		mediaUrn, err := urn.NewMediaUrnFromString(key)
+		if err == nil && mediaUrn.IsLiveFeed() {
+			liveUrns = append(liveUrns, key)
+		}
+	}
+	r.mu.RUnlock()
+	sort.Strings(liveUrns)
+	defs := make([]LiveSourceDef, 0, len(liveUrns))
+	for _, liveUrn := range liveUrns {
+		spec, err := r.GetMediaDef(liveUrn)
+		if err != nil {
+			return nil, err
+		}
+		content, ok := spec.Metadata["content"].(string)
+		if !ok {
+			return nil, errf(ErrCache,
+				"live media def '%s' declares no metadata.content pairing — a live reference is "+
+					"unusable as a machine source without the content urn its feed delivers; fix the "+
+					"fabric definition", spec.Urn)
+		}
+		if _, err := urn.NewMediaUrnFromString(content); err != nil {
+			return nil, errf(ErrCache, "live media def '%s' has an unparseable metadata.content '%s': %v",
+				spec.Urn, content, err)
+		}
+		defs = append(defs, LiveSourceDef{Urn: spec.Urn, Content: content, Title: spec.Title})
+	}
+	sort.Slice(defs, func(i, j int) bool { return defs[i].Urn < defs[j].Urn })
+	return defs, nil
 }
 
 // FileMediaForExtension is the file media types a file with this extension
