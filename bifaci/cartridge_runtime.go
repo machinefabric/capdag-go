@@ -1183,21 +1183,15 @@ func (pr *CartridgeRuntime) FindHandlerWithPattern(capUrn string) (HandlerFunc, 
 // Run runs the cartridge runtime (automatic mode detection)
 func (pr *CartridgeRuntime) Run() error {
 	args := os.Args
-	// What the cartridge logs through slog or the log package goes to
-	// stderr: as records its host logs at their level under a host, as lines
-	// a person reads on a command line (cartridge_log.go).
+	// What the cartridge logs through slog while it handles a request
+	// becomes that request's LOG frames, at the level the host named
+	// (cartridge_log.go). A level that names nothing stops it here, before
+	// its handshake.
 	level, err := LogLevelFromEnv()
 	if err != nil {
-		// Said as a plain line, there being no log to say it in: the host
-		// quotes it where the cartridge's start fails.
-		fmt.Fprintln(os.Stderr, err)
 		return err
 	}
-	mode := LogLines
-	if len(args) == 1 {
-		mode = LogRecords
-	}
-	InstallCartridgeLogging(mode, level)
+	InstallCartridgeLogging(level)
 
 	// No CLI arguments at all → Cartridge CBOR mode
 	if len(args) == 1 {
