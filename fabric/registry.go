@@ -1268,27 +1268,48 @@ func (r *FabricRegistry) Charter() *bifaci.Charter {
 // Atomic cap fetch — the core of the merged registry
 // ---------------------------------------------------------------------------
 
-// collectReferencedMediaURNs returns every media URN a cap references, the
-// universal type `media:` among them: the fabric defines it like any other
-// media URN, and a node of that type is drawn with its title. Order is
-// deterministic (in-spec, out-spec, args, stdin sources, output) and
-// de-duplicated.
-func collectReferencedMediaURNs(c *cap.Cap) ([]string, error) {
-	var seen []string
+// referencedShape is a published media definition a cap is held with: a
+// shape of the base of a media URN the cap references.
+type referencedShape struct {
+	// reference is the URN as the cap writes it, in canonical form.
+	reference string
+
+	// shape is the canonical text of the shape: the key the manifest pins and
+	// the registry serves the definition under.
+	shape string
+}
+
+// collectReferencedMediaURNs returns every published media definition a cap
+// is held with, each once: the shapes of the media URNs it references (in-spec,
+// out-spec, every arg and the type it accepts, every output), the universal
+// type `media:` among them, since the fabric defines it like any other media
+// URN and a node of that type is drawn with its title. Order is deterministic.
+//
+// A reference resolves to the definition of each shape of its ReferenceBase,
+// cut by Splits: `media:enc=utf8;fmt=json;!ext` refines the published
+// `media:enc=utf8;fmt=json` by an absence, and
+// `media:enc=utf8;text=prose|pip-requirements;!ext` names one kind for each
+// value, the prose definition and the pip requirements definition.
+func collectReferencedMediaURNs(c *cap.Cap) ([]referencedShape, error) {
+	var seen []referencedShape
 	push := func(u string) error {
 		if u == "" {
 			return nil
 		}
-		normalized, err := NormalizeMediaURN(u)
+		parsed, err := urn.NewMediaUrnFromString(u)
 		if err != nil {
-			return err
+			return &Error{Kind: ErrParse, Message: fmt.Sprintf("malformed media URN '%s'", u), Err: err}
 		}
-		for _, existing := range seen {
-			if existing == normalized {
-				return nil
+	shapes:
+		for _, shape := range parsed.ReferenceBase().Splits() {
+			text := shape.String()
+			for _, existing := range seen {
+				if existing.shape == text {
+					continue shapes
+				}
 			}
+			seen = append(seen, referencedShape{reference: parsed.String(), shape: text})
 		}
-		seen = append(seen, normalized)
 		return nil
 	}
 
@@ -1350,16 +1371,18 @@ func (r *FabricRegistry) fetchCapAndFootprint(capURN, normalized string, defver 
 	if err != nil {
 		return nil, err
 	}
-	for _, mediaURN := range referenced {
+	for _, ref := range referenced {
+		mediaURN := ref.shape
 		r.mu.RLock()
 		_, alreadyCached := r.cachedSpecs[mediaURN]
-		mediaDefver, defverErr := r.mediaDefver(mediaURN)
+		mediaDefver, listed := r.manifest.Media[mediaURN]
 		r.mu.RUnlock()
 		if alreadyCached {
 			continue
 		}
-		if defverErr != nil {
-			return nil, defverErr
+		if !listed {
+			return nil, errf(ErrNotFound, "cap '%s' references media URN '%s', whose shape '%s' is not in manifest v%d",
+				normalized, ref.reference, mediaURN, r.manifestVersion)
 		}
 		if _, err := r.fetchAndCacheMediaDef(mediaURN, mediaDefver); err != nil {
 			return nil, err
@@ -1726,6 +1749,41 @@ func (r *FabricRegistry) GetCachedMediaDefs() []media.StoredMediaDef {
 		out = append(out, spec)
 	}
 	return out
+}
+
+// GetCachedMediaDefs returns the cached definitions a media URN resolves to:
+// the definition of each shape of its base, in the shapes' order. A URN naming
+// one kind gives one; `media:enc=utf8;text=prose|pip-requirements;!ext` gives
+// the prose definition and the pip requirements definition. A shape not at
+// hand is what GetCachedMediaDef says of it.
+func (r *FabricRegistry) GetCachedMediaDefs(urnStr string) ([]*media.StoredMediaDef, error) {
+	parsed, err := urn.NewMediaUrnFromString(urnStr)
+	if err != nil {
+		return nil, &Error{Kind: ErrParse, Message: fmt.Sprintf("malformed media URN '%s'", urnStr), Err: err}
+	}
+	var defs []*media.StoredMediaDef
+	for _, shape := range parsed.ReferenceBase().Splits() {
+		def, err := r.GetCachedMediaDef(shape.String())
+		if err != nil {
+			return nil, err
+		}
+		defs = append(defs, def)
+	}
+	return defs, nil
+}
+
+// GetCachedMediaTitle returns the title of a media URN, as a cap side is
+// titled: the title of each definition it resolves to, joined by " or ".
+func (r *FabricRegistry) GetCachedMediaTitle(urnStr string) (string, error) {
+	defs, err := r.GetCachedMediaDefs(urnStr)
+	if err != nil {
+		return "", err
+	}
+	titles := make([]string, 0, len(defs))
+	for _, def := range defs {
+		titles = append(titles, def.Title)
+	}
+	return strings.Join(titles, " or "), nil
 }
 
 // GetCachedMediaDef is a synchronous in-memory lookup that never touches the

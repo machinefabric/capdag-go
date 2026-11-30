@@ -354,7 +354,7 @@ func Test8064_sequence_consumer_never_follows_foreach_directly(t *testing.T) {
 	graph := NewLiveCapFab()
 	concat := makeTestCapForGraph(
 		"media:enc=utf8",
-		"media:enc=utf8;ext=txt;plain-text",
+		"media:enc=utf8;ext=txt;text=prose",
 		"concat",
 		"Concat Text",
 	)
@@ -369,7 +369,7 @@ func Test8064_sequence_consumer_never_follows_foreach_directly(t *testing.T) {
 
 	source, err := urn.NewMediaUrnFromString("media:enc=utf8;page")
 	require.NoError(t, err)
-	target, err := urn.NewMediaUrnFromString("media:enc=utf8;ext=txt;plain-text")
+	target, err := urn.NewMediaUrnFromString("media:enc=utf8;ext=txt;text=prose")
 	require.NoError(t, err)
 	graph.SetBookends([]*urn.MediaUrn{source})
 	paths := admitted(graph.FindPathsToExactTarget(source, target, true, 4, 20))
@@ -957,7 +957,7 @@ func Test7283_the_fabrics_file_types_are_the_definitions_that_list_extensions(t 
 // it gives.
 func Test7286_a_synced_graph_plans_from_a_file_type_the_cache_does_not_hold(t *testing.T) {
 	const draftUrn = "media:enc=utf8;ext=tdraft;test-draft"
-	const outputUrn = "media:enc=utf8;ext=txt;plain-text;test-output"
+	const outputUrn = "media:enc=utf8;ext=txt;test-output;text=prose"
 	draft, err := urn.NewMediaUrnFromString(draftUrn)
 	require.NoError(t, err)
 	output, err := urn.NewMediaUrnFromString(outputUrn)
@@ -1448,7 +1448,7 @@ func Test791_sync_from_cap_urns_adds_edges(t *testing.T) {
 // `rest`, a sequence output `parts`, and an output `same` that carries the
 // input unchanged. And `count`, which takes `rest`.
 func splitCaps() (*cap.Cap, *cap.Cap) {
-	split := makeTestCapForGraph("media:enc=utf8;ext=txt;plain-text", "media:enc=utf8;head", "split", "Split")
+	split := makeTestCapForGraph("media:enc=utf8;ext=txt;text=prose", "media:enc=utf8;head", "split", "Split")
 	split.AddOutput(*cap.NewCapOutput("media:enc=utf8;head", "head", "the head"))
 	split.AddOutput(*cap.NewCapOutput("media:enc=utf8;rest", "rest", "the rest"))
 	parts := cap.NewCapOutput("media:enc=utf8;part", "parts", "the parts")
@@ -1479,7 +1479,7 @@ func Test12847_a_caps_other_outputs_are_reachable_by_planning(t *testing.T) {
 		require.NoError(t, err)
 		return u
 	}
-	text := media("media:enc=utf8;ext=txt;plain-text")
+	text := media("media:enc=utf8;ext=txt;text=prose")
 	onlyStep := func(target string) *StrandStep {
 		paths := admitted(graph.FindPathsToExactTarget(text, media(target), false, 3, 10))
 		require.Len(t, paths, 1, "one path to %s", target)
@@ -1519,7 +1519,7 @@ func Test12847_a_caps_other_outputs_are_reachable_by_planning(t *testing.T) {
 // the target through a value that never exists.
 func Test12877_a_sink_is_never_a_step_of_a_path(t *testing.T) {
 	discard := makeTestCapForGraph("media:", "media:void", "discard", "Discard")
-	render := makeTestCapForGraph("media:enc=utf8;ext=txt;plain-text", "media:ext=png;image", "render", "Render")
+	render := makeTestCapForGraph("media:enc=utf8;ext=txt;text=prose", "media:ext=png;image", "render", "Render")
 	thumbnail := makeTestCapForGraph("media:", "media:ext=png;image", "thumbnail", "Thumbnail")
 	graph := NewLiveCapFab()
 	graph.AddCap(discard)
@@ -1529,7 +1529,7 @@ func Test12877_a_sink_is_never_a_step_of_a_path(t *testing.T) {
 	_, edgeCount := graph.Stats()
 	assert.Equal(t, 2, edgeCount, "the sink adds no edge")
 
-	text, err := urn.NewMediaUrnFromString("media:enc=utf8;ext=txt;plain-text")
+	text, err := urn.NewMediaUrnFromString("media:enc=utf8;ext=txt;text=prose")
 	require.NoError(t, err)
 	png, err := urn.NewMediaUrnFromString("media:ext=png;image")
 	require.NoError(t, err)

@@ -231,12 +231,12 @@ func (m *Machine) ToRenderPayloadJSON(registry *fabric.FabricRegistry) (string, 
 	edgeDefinitions := make([][]*cap.Cap, len(m.strands))
 	for sIdx, strand := range m.strands {
 		for _, node := range strand.nodes {
-			spec, err := registry.GetCachedMediaDef(node.String())
+			title, err := registry.GetCachedMediaTitle(node.String())
 			if err != nil {
 				return "", definitionLookupError(node.String(), err,
 					func() *MachineAbstractionError { return uncachedMediaDefError(node.String()) })
 			}
-			nodeTitles[sIdx] = append(nodeTitles[sIdx], spec.Title)
+			nodeTitles[sIdx] = append(nodeTitles[sIdx], title)
 		}
 		for _, edge := range strand.edges {
 			definition, err := registry.GetCachedCap(edge.CapUrn.String())

@@ -599,19 +599,20 @@ func FileMediaUrnForExt(ext string) string {
 	return fmt.Sprintf("media:ext=%s", ext)
 }
 
-// PlainTextExtensions are the file extensions whose content is plain text —
-// prose written to be read rather than code, markup or data to be parsed. A
-// UTF-8 file of one of these types also carries `plain-text`, as the fabric's
-// `plain-text` dim declares.
+// PlainTextExtensions are the file extensions whose content is prose — text
+// written to be read rather than code, markup or data to be parsed. A UTF-8
+// file of one of these types carries `text=prose`, as the fabric's `text` dim
+// declares (a `.txt` is prose by presumption; its bytes may prove it pip
+// requirements instead).
 var PlainTextExtensions = []string{"txt", "md", "rst", "asciidoc", "org", "log"}
 
 // TextMediaUrnForExt builds a UTF-8 text file media URN with the given file
 // extension (media:enc=utf8;ext=html); a prose type is plain text besides
-// (media:enc=utf8;ext=md;plain-text).
+// (media:enc=utf8;ext=md;text=prose).
 func TextMediaUrnForExt(ext string) string {
 	for _, prose := range PlainTextExtensions {
 		if ext == prose {
-			return fmt.Sprintf("media:enc=utf8;ext=%s;plain-text", ext)
+			return fmt.Sprintf("media:enc=utf8;ext=%s;text=prose", ext)
 		}
 	}
 	return fmt.Sprintf("media:enc=utf8;ext=%s", ext)

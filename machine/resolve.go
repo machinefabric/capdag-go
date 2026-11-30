@@ -8,6 +8,7 @@ import (
 
 	"github.com/machinefabric/capdag-go/cap"
 	"github.com/machinefabric/capdag-go/fabric"
+	"github.com/machinefabric/capdag-go/media"
 	"github.com/machinefabric/capdag-go/planner"
 	"github.com/machinefabric/capdag-go/standard"
 	"github.com/machinefabric/capdag-go/urn"
@@ -677,32 +678,49 @@ func checkConstant(
 	refused := func(reason string) *MachineAbstractionError {
 		return constantFailsValidationError(strandIndex, capUrn, arg.Name, constantText(value), reason)
 	}
-	// Without the definition there is nothing to hold the constant to, and a
+	// Without the definitions there is nothing to hold the constant to, and a
 	// constant nobody checked is not bound. The constant is refused only when
 	// the registry holds no such definition; one that could not be fetched is
-	// reported as what kept it.
-	definition, err := registry.GetCachedMediaDef(arg.MediaUrn)
+	// reported as what kept it. The argument's URN resolves to the definition
+	// of each shape of its base, and the constant is bound when it is a value
+	// of some one of them.
+	definitions, err := registry.GetCachedMediaDefs(arg.MediaUrn)
 	if err != nil {
 		return definitionLookupError(arg.MediaUrn, err, func() *MachineAbstractionError {
 			return refused(fmt.Sprintf(
 				"the media definition of '%s' is not available, so the constant cannot be validated", arg.MediaUrn))
 		})
 	}
+	var refusals []string
+	for _, definition := range definitions {
+		if refusal := constantRefusal(definition, value); refusal != "" {
+			refusals = append(refusals, refusal)
+		}
+	}
+	if len(refusals) < len(definitions) {
+		return nil
+	}
+	return refused(strings.Join(refusals, "; "))
+}
+
+// constantRefusal is why one media definition refuses a constant, or "" when
+// it takes it.
+func constantRefusal(definition *media.StoredMediaDef, value any) string {
 	if definition.Validation != nil {
 		rule, err := definition.Validation.Violation(value)
 		if err != nil {
-			return refused(err.Error())
+			return err.Error()
 		}
 		if rule != "" {
-			return refused("it breaks the rule: " + rule)
+			return "it breaks the rule: " + rule
 		}
 	}
 	if definition.Schema != nil {
 		if details := cap.SchemaViolations(definition.Schema, value); len(details) > 0 {
-			return refused("it does not match the schema: " + strings.Join(details, "; "))
+			return "it does not match the schema: " + strings.Join(details, "; ")
 		}
 	}
-	return nil
+	return ""
 }
 
 // matchedPair is one answer of the matching: an arg, by the URN it accepts,

@@ -14,10 +14,10 @@ import (
 )
 
 const (
-	extractCap   = `cap:in="media:document;ext=pdf";extract;out="media:enc=utf8;ext=txt;plain-text"`
-	summarizeCap = `cap:in="media:enc=utf8;ext=txt;plain-text";summarize;out="media:enc=utf8;summary"`
+	extractCap   = `cap:in="media:document;ext=pdf";extract;out="media:enc=utf8;ext=txt;text=prose"`
+	summarizeCap = `cap:in="media:enc=utf8;ext=txt;text=prose";summarize;out="media:enc=utf8;summary"`
 	concatCap    = `cap:in="media:enc=utf8";concat;out="media:enc=utf8;joined"`
-	splitCap     = `cap:in="media:enc=utf8;ext=txt;plain-text";split;out="media:enc=utf8;head"`
+	splitCap     = `cap:in="media:enc=utf8;ext=txt;text=prose";split;out="media:enc=utf8;head"`
 	nowCap       = `cap:in="media:void";now;out="media:stamp"`
 	contextUrn   = "media:context;enc=utf8"
 	restUrn      = "media:enc=utf8;rest"
@@ -114,11 +114,11 @@ func Test1161_a_plan_converts_to_steps_with_their_inputs_and_outputs(t *testing.
 	extract := stepOf(t, graph, "extract")
 	assert.Equal(t, []StepInput{{StreamUrn: "media:document;ext=pdf", Source: NodeStepSource("doc")}}, extract.Inputs)
 	assert.Empty(t, extract.Outputs)
-	assert.Equal(t, "media:enc=utf8;ext=txt;plain-text", extract.OutMedia)
+	assert.Equal(t, "media:enc=utf8;ext=txt;text=prose", extract.OutMedia)
 
 	summarize := stepOf(t, graph, "summarize")
 	assert.Equal(t, []StepInput{
-		{StreamUrn: "media:enc=utf8;ext=txt;plain-text", Source: NodeStepSource("extract")},
+		{StreamUrn: "media:enc=utf8;ext=txt;text=prose", Source: NodeStepSource("extract")},
 		{StreamUrn: contextUrn, Source: NodeStepSource("now")},
 	}, summarize.Inputs)
 
@@ -150,7 +150,7 @@ func Test1161_a_plan_converts_to_steps_with_their_inputs_and_outputs(t *testing.
 	assert.Equal(t, map[string]string{
 		"split":      "media:enc=utf8;head",
 		"split.rest": restUrn,
-		"extract":    "media:enc=utf8;ext=txt;plain-text",
+		"extract":    "media:enc=utf8;ext=txt;text=prose",
 	}, alone.Nodes)
 
 	// And a step that reads a step's other output from outside the graph is
@@ -217,7 +217,7 @@ func Test771_a_step_no_invocation_can_be_given_is_refused(t *testing.T) {
 	}
 	refused(func(plan *planner.MachinePlan) {
 		plan.AddEdge(planner.NewDirectEdge("now", "summarize"))
-	}, "step 'summarize' is wired twice on input stream 'media:enc=utf8;ext=txt;plain-text'")
+	}, "step 'summarize' is wired twice on input stream 'media:enc=utf8;ext=txt;text=prose'")
 	// The same arg, its tags in another order.
 	refused(func(plan *planner.MachinePlan) {
 		plan.AddEdge(planner.NewArgEdge("doc", "summarize", "media:enc=utf8;context"))

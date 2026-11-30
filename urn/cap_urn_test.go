@@ -1562,7 +1562,7 @@ func Test6339_CapUrn_JSONSerialization(t *testing.T) {
 
 // TEST561: in_media_urn and out_media_urn parse direction specs into MediaUrn
 func Test561_in_out_media_urn(t *testing.T) {
-	cap, err := NewCapUrnFromString(`cap:in="media:document;ext=pdf";extract;out="media:enc=utf8;ext=txt;plain-text"`)
+	cap, err := NewCapUrnFromString(`cap:in="media:document;ext=pdf";extract;out="media:enc=utf8;ext=txt;text=prose"`)
 	require.NoError(t, err)
 
 	inUrn, err := cap.InMediaUrn()

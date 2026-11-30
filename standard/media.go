@@ -143,16 +143,16 @@ const MediaEPUB = "media:document;ext=epub"
 // Text format types (PRIMARY naming - type IS the format)
 
 // MediaMarkdown is the media URN for Markdown text
-const MediaMarkdown = "media:enc=utf8;ext=md;plain-text"
+const MediaMarkdown = "media:enc=utf8;ext=md;text=prose"
 
-// MediaTXT is the media URN for plain text
-const MediaTXT = "media:enc=utf8;ext=txt;plain-text"
+// MediaTXT is the media URN for a .txt file of prose, the kind the extension presumes
+const MediaTXT = "media:enc=utf8;ext=txt;text=prose"
 
 // MediaRST is the media URN for reStructuredText
-const MediaRST = "media:enc=utf8;ext=rst;plain-text"
+const MediaRST = "media:enc=utf8;ext=rst;text=prose"
 
 // MediaLog is the media URN for log files
-const MediaLog = "media:enc=utf8;ext=log;plain-text"
+const MediaLog = "media:enc=utf8;ext=log;text=prose"
 
 // MediaHTML is the media URN for HTML documents
 const MediaHTML = "media:enc=utf8;ext=html"
@@ -208,11 +208,10 @@ const MediaFilePath = "media:enc=utf8;file-path"
 
 // Semantic text input types - distinguished by their purpose/context
 
-// MediaTextablePage is the media URN for a single page of finalised plain
-// text extracted from a multi-page document (e.g. cap:disbind-pdf, one item
-// per page). Carries `role=page`, `plain-text` (the opt-in marker for
-// cap:save-as-txt's persistence path), and `file-type=txt`.
-const MediaTextablePage = "media:enc=utf8;ext=txt;page;plain-text"
+// MediaTextablePage is the media URN for a single page of prose extracted
+// from a multi-page document, as content: `role=page` and `text=prose`. That a
+// text was a page is not in its bytes, so no file type carries it.
+const MediaTextablePage = "media:enc=utf8;page;text=prose"
 
 // MediaModelSpec is the media URN for model spec (provider:model format, HuggingFace name, etc.) - scalar by default
 // Generic, backend-agnostic — used by inference caps for download/status/path operations.
@@ -290,19 +289,18 @@ const MediaPathOutput = "media:enc=utf8;fmt=json;model-path;record"
 // MediaEmbeddingVector is the media URN for embedding vector output - has record marker
 const MediaEmbeddingVector = "media:embedding-vector;enc=utf8;fmt=json;record"
 
-// MediaImageDescription is the media URN for vision inference output — a
-// concrete plain-text terminal. Carries `image-description` (the vision-specific
-// marker), `plain-text` (text written to be read, so every cap that reads text
-// as language accepts it), and `ext=txt` (binds the URN to the `.txt`
-// extension at the registry).
-const MediaImageDescription = "media:enc=utf8;ext=txt;image-description;plain-text"
+// MediaImageDescription is the media URN for a vision model's description of
+// an image, as content: prose (`text=prose`, so every cap that reads text as
+// language accepts it) whose kind is `text-kind=image-description`. Where a
+// text came from is not in its bytes, so no file type carries it.
+const MediaImageDescription = "media:enc=utf8;text=prose;text-kind=image-description"
 
-// MediaPlainText is the media URN for plain text — UTF-8 text written to be
+// MediaPlainText is the media URN for prose — UTF-8 text written to be
 // read. What a cap that reads text as language (summarizing, classifying,
 // embedding, prompting a model) takes; every prose file type, document page,
 // digitized text and image description conforms to it, and source code,
 // markup and serialized data do not.
-const MediaPlainText = "media:enc=utf8;plain-text"
+const MediaPlainText = "media:enc=utf8;text=prose"
 
 // MediaTranscriptOutput is the media URN for a transcript, the JSON record a transcription produces
 const MediaTranscriptOutput = "media:enc=utf8;fmt=json;record;transcript"

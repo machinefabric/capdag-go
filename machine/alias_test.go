@@ -92,8 +92,8 @@ func Test1883_CapPositionAliasResolvesToCap(t *testing.T) {
 // Test1884: a local header alias shadows a fabric alias of the same name.
 func Test1884_LocalHeaderShadowsCapAlias(t *testing.T) {
 	reg, _ := extractWithAliasRegistry()
-	otherUrn := `cap:other;in="media:document;ext=pdf";out="media:enc=utf8;ext=txt;plain-text"`
-	other := buildCap(otherUrn, "other", []string{"media:document;ext=pdf"}, "media:enc=utf8;ext=txt;plain-text")
+	otherUrn := `cap:other;in="media:document;ext=pdf";out="media:enc=utf8;ext=txt;text=prose"`
+	other := buildCap(otherUrn, "other", []string{"media:document;ext=pdf"}, "media:enc=utf8;ext=txt;text=prose")
 	otherCanonical := other.UrnString()
 	reg.AddCapsToCache([]*cap.Cap{other})
 	notation := "[pdf2text " + otherUrn + "]\n[doc -> pdf2text -> txt]"
@@ -104,7 +104,7 @@ func Test1884_LocalHeaderShadowsCapAlias(t *testing.T) {
 
 // Test1885: a cap-position alias that resolves to a MEDIA URN is a hard error.
 func Test1885_CapPositionAliasToMediaIsError(t *testing.T) {
-	c := buildCap(`cap:extract;in="media:document;ext=pdf";out="media:enc=utf8;ext=txt;plain-text"`, "extract", []string{"media:document;ext=pdf"}, "media:enc=utf8;ext=txt;plain-text")
+	c := buildCap(`cap:extract;in="media:document;ext=pdf";out="media:enc=utf8;ext=txt;text=prose"`, "extract", []string{"media:document;ext=pdf"}, "media:enc=utf8;ext=txt;text=prose")
 	reg := fabric.NewForTest()
 	reg.AddCapsToCache([]*cap.Cap{c})
 	if err := reg.InsertCachedAliasForTest(media.StoredAlias{Name: "jsondoc", Target: "media:enc=utf8;fmt=json;record", Version: 1}); err != nil {
@@ -179,8 +179,8 @@ func Test1196_AliasedSerializationUsesAliasAndRoundTrips(t *testing.T) {
 // ----- machine notation cap aliases (1883-1886) -----
 
 func extractWithAliasRegistry() (*fabric.FabricRegistry, string) {
-	extractUrn := `cap:extract;in="media:document;ext=pdf";out="media:enc=utf8;ext=txt;plain-text"`
-	c := buildCap(extractUrn, "extract", []string{"media:document;ext=pdf"}, "media:enc=utf8;ext=txt;plain-text")
+	extractUrn := `cap:extract;in="media:document;ext=pdf";out="media:enc=utf8;ext=txt;text=prose"`
+	c := buildCap(extractUrn, "extract", []string{"media:document;ext=pdf"}, "media:enc=utf8;ext=txt;text=prose")
 	canonical := c.UrnString()
 	reg := fabric.NewForTest()
 	reg.AddCapsToCache([]*cap.Cap{c})

@@ -281,17 +281,19 @@ func Test073_extension_helpers(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "pdf", ext)
 
-	// A UTF-8 text file carries enc=utf8 + ext, and a prose type is plain text besides
+	// A UTF-8 text file carries enc=utf8 + ext, and a prose type is prose besides
 	md, err := NewMediaUrnFromString(TextMediaUrnForExt("md"))
 	require.NoError(t, err)
 	mdEnc, ok := md.ExactValue("enc")
 	assert.True(t, ok)
 	assert.Equal(t, "utf8", mdEnc)
-	assert.True(t, md.HasTag("plain-text"), "Markdown is plain text")
+	mdText, ok := md.ExactValue("text")
+	assert.True(t, ok)
+	assert.Equal(t, "prose", mdText, "Markdown is prose")
 	assert.Equal(t, standard.MediaMarkdown, TextMediaUrnForExt("md"), "the helper spells the published Markdown URN")
 	html, err := NewMediaUrnFromString(TextMediaUrnForExt("html"))
 	require.NoError(t, err)
-	assert.False(t, html.HasTag("plain-text"), "HTML is markup, not plain text")
+	assert.False(t, html.HasTag("text"), "HTML is markup, not a text")
 	assert.Equal(t, standard.MediaHTML, TextMediaUrnForExt("html"))
 }
 
@@ -306,8 +308,8 @@ func Test1973_plain_text_and_utf8_strings(t *testing.T) {
 	str := parse(standard.MediaString)
 	for _, u := range []string{
 		standard.MediaTXT, standard.MediaMarkdown, standard.MediaRST, standard.MediaLog, standard.MediaTextablePage,
-		"media:digitized;enc=utf8;ext=txt;plain-text",
-		"media:enc=utf8;ext=txt;image-description;plain-text",
+		"media:enc=utf8;text=prose;text-kind=digitized",
+		"media:enc=utf8;text=prose;text-kind=image-description",
 	} {
 		assert.True(t, parse(u).ConformsTo(plain), "%s is plain text", u)
 	}
@@ -404,7 +406,7 @@ func Test304_media_availability_output_constant(t *testing.T) {
 	enc, ok := urn.ExactValue("enc")
 	assert.True(t, ok)
 	assert.Equal(t, "utf8", enc, "a JSON record is UTF-8")
-	assert.False(t, urn.HasTag("plain-text"), "a JSON record is not plain text")
+	assert.False(t, urn.HasTag("text"), "a JSON record is not a text")
 	assert.True(t, urn.IsRecord())
 }
 
@@ -416,7 +418,7 @@ func Test305_media_path_output_constant(t *testing.T) {
 	enc, ok := urn.ExactValue("enc")
 	assert.True(t, ok)
 	assert.Equal(t, "utf8", enc, "a JSON record is UTF-8")
-	assert.False(t, urn.HasTag("plain-text"), "a JSON record is not plain text")
+	assert.False(t, urn.HasTag("text"), "a JSON record is not a text")
 	assert.True(t, urn.IsRecord())
 }
 

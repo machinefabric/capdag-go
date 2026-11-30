@@ -357,7 +357,7 @@ func Test1160_InputOutputAnchors(t *testing.T) {
 		t.Errorf("expected input anchor to contain 'pdf', got %v", inputAnchors)
 	}
 
-	// Output anchor URN must be media:enc=utf8;ext=txt;plain-text (the to_spec).
+	// Output anchor URN must be media:enc=utf8;ext=txt;text=prose (the to_spec).
 	outputAnchors := strand.OutputAnchors()
 	if len(outputAnchors) != 1 || !containsStr(outputAnchors[0].String(), "txt") {
 		t.Errorf("expected output anchor to contain 'txt', got %v", outputAnchors)
@@ -489,15 +489,15 @@ func Test1164_ParseTwoDisconnectedStrandsYieldsTwoMachineStrands(t *testing.T) {
 		"media:enc=utf8;fmt=csv",
 	)
 	convertB := buildCap(
-		"cap:in=\"media:ext=html\";convert-b;out=\"media:ext=txt;plain-text\"",
+		"cap:in=\"media:ext=html\";convert-b;out=\"media:ext=txt;text=prose\"",
 		"convert_b",
 		[]string{"media:ext=html"},
-		"media:ext=txt;plain-text",
+		"media:ext=txt;text=prose",
 	)
 	registry := registryWith([]*cap.Cap{convertA, convertB})
 
 	notation := `[ca cap:in="media:enc=utf8;fmt=json";convert-a;out="media:enc=utf8;fmt=csv"]` +
-		`[cb cap:in="media:ext=html";convert-b;out="media:ext=txt;plain-text"]` +
+		`[cb cap:in="media:ext=html";convert-b;out="media:ext=txt;text=prose"]` +
 		`[input_a -> ca -> output_a]` +
 		`[input_b -> cb -> output_b]`
 
@@ -755,19 +755,19 @@ func Test1189_StrandEquivalenceWithDifferentNodeAllocationOrders(t *testing.T) {
 
 // TEST1187: Strand resolution fails when a referenced cap is not found in the registry.
 func Test1187_StrandNonEquivalenceDifferentCap(t *testing.T) {
-	cap1 := buildCap("cap:in=\"media:document;ext=pdf\";extract;out=\"media:ext=txt;plain-text\"", "extract", []string{"media:document;ext=pdf"}, "media:ext=txt;plain-text")
-	cap2 := buildCap("cap:in=\"media:document;ext=pdf\";convert;out=\"media:ext=txt;plain-text\"", "convert", []string{"media:document;ext=pdf"}, "media:ext=txt;plain-text")
+	cap1 := buildCap("cap:in=\"media:document;ext=pdf\";extract;out=\"media:ext=txt;text=prose\"", "extract", []string{"media:document;ext=pdf"}, "media:ext=txt;text=prose")
+	cap2 := buildCap("cap:in=\"media:document;ext=pdf\";convert;out=\"media:ext=txt;text=prose\"", "convert", []string{"media:document;ext=pdf"}, "media:ext=txt;text=prose")
 	reg1 := registryWith([]*cap.Cap{cap1})
 	reg2 := registryWith([]*cap.Cap{cap2})
 
 	s1, err1 := FromStrand(
 		strandFromSteps([]*planner.StrandStep{
-			capStep("cap:in=\"media:document;ext=pdf\";extract;out=\"media:ext=txt;plain-text\"", "extract", "media:document;ext=pdf", "media:ext=txt;plain-text"),
+			capStep("cap:in=\"media:document;ext=pdf\";extract;out=\"media:ext=txt;text=prose\"", "extract", "media:document;ext=pdf", "media:ext=txt;text=prose"),
 		}, "s1"), reg1,
 	)
 	s2, err2 := FromStrand(
 		strandFromSteps([]*planner.StrandStep{
-			capStep("cap:in=\"media:document;ext=pdf\";convert;out=\"media:ext=txt;plain-text\"", "convert", "media:document;ext=pdf", "media:ext=txt;plain-text"),
+			capStep("cap:in=\"media:document;ext=pdf\";convert;out=\"media:ext=txt;text=prose\"", "convert", "media:document;ext=pdf", "media:ext=txt;text=prose"),
 		}, "s2"), reg2,
 	)
 	if err1 != nil || err2 != nil {
@@ -1506,13 +1506,13 @@ func Test1177_render_payload_for_empty_machine_has_empty_strands_array(t *testin
 
 // TEST1308: A wiring set that feeds a cap's output back into an ancestor forms a cycle and must fail hard with CyclicMachineStrand carrying the strand index. Cycle: node 0 → cap A → node 1 → cap B → node 0.
 func Test1308_CyclicStrandFailsHard(t *testing.T) {
-	urnA := `cap:in="media:document;ext=pdf";op-a;out="media:enc=utf8;ext=txt;plain-text"`
-	urnB := `cap:in="media:enc=utf8;ext=txt;plain-text";op-b;out="media:document;ext=pdf"`
-	capA := buildCap(urnA, "op_a", []string{"media:document;ext=pdf"}, "media:enc=utf8;ext=txt;plain-text")
-	capB := buildCap(urnB, "op_b", []string{"media:enc=utf8;ext=txt;plain-text"}, "media:document;ext=pdf")
+	urnA := `cap:in="media:document;ext=pdf";op-a;out="media:enc=utf8;ext=txt;text=prose"`
+	urnB := `cap:in="media:enc=utf8;ext=txt;text=prose";op-b;out="media:document;ext=pdf"`
+	capA := buildCap(urnA, "op_a", []string{"media:document;ext=pdf"}, "media:enc=utf8;ext=txt;text=prose")
+	capB := buildCap(urnB, "op_b", []string{"media:enc=utf8;ext=txt;text=prose"}, "media:document;ext=pdf")
 	registry := registryWith([]*cap.Cap{capA, capB})
 
-	nodes := []*urn.MediaUrn{mediaUrn("media:document;ext=pdf"), mediaUrn("media:enc=utf8;ext=txt;plain-text")}
+	nodes := []*urn.MediaUrn{mediaUrn("media:document;ext=pdf"), mediaUrn("media:enc=utf8;ext=txt;text=prose")}
 	// node 0 -> cap_a -> node 1  and  node 1 -> cap_b -> node 0 (cycle)
 	wirings := []preInternedWiring{
 		{
@@ -1830,10 +1830,10 @@ func Test7279_a_strand_input_is_what_its_source_is_labelled(t *testing.T) {
 // definition declares, whoever built the wiring: a member or a target naming
 // what the cap does not declare is refused by name, with what it does declare.
 func Test12837_the_resolver_refuses_names_a_definition_does_not_declare(t *testing.T) {
-	const capUrnStr = `cap:in="media:document;ext=pdf";extract;out="media:enc=utf8;ext=txt;plain-text"`
-	registry := registryWith([]*cap.Cap{buildCap(capUrnStr, "extract", []string{"media:document;ext=pdf"}, "media:enc=utf8;ext=txt;plain-text")})
+	const capUrnStr = `cap:in="media:document;ext=pdf";extract;out="media:enc=utf8;ext=txt;text=prose"`
+	registry := registryWith([]*cap.Cap{buildCap(capUrnStr, "extract", []string{"media:document;ext=pdf"}, "media:enc=utf8;ext=txt;text=prose")})
 	nodes := func() []*urn.MediaUrn {
-		return []*urn.MediaUrn{mediaUrn("media:document;ext=pdf"), mediaUrn("media:enc=utf8;ext=txt;plain-text")}
+		return []*urn.MediaUrn{mediaUrn("media:document;ext=pdf"), mediaUrn("media:enc=utf8;ext=txt;text=prose")}
 	}
 	wiring := func(arg string, target wiringTarget) []preInternedWiring {
 		return []preInternedWiring{{
@@ -1918,7 +1918,7 @@ func mainTarget(t *testing.T, edge *MachineEdge) NodeId {
 // declare as another output — an unknown URN, or the main one — is refused,
 // naming the outputs it could take.
 func Test12848_a_strand_through_another_output_knits_into_a_machine(t *testing.T) {
-	split := buildCap(`cap:in="media:enc=utf8;ext=txt;plain-text";split;out="media:enc=utf8;head"`, "split", []string{"media:enc=utf8;ext=txt;plain-text"}, "media:enc=utf8;head")
+	split := buildCap(`cap:in="media:enc=utf8;ext=txt;text=prose";split;out="media:enc=utf8;head"`, "split", []string{"media:enc=utf8;ext=txt;text=prose"}, "media:enc=utf8;head")
 	split.Outputs[0].Name = "head"
 	split.AddOutput(*cap.NewCapOutput("media:enc=utf8;rest", "rest", "the rest"))
 	parts := cap.NewCapOutput("media:enc=utf8;part", "parts", "the parts")
@@ -1928,7 +1928,7 @@ func Test12848_a_strand_through_another_output_knits_into_a_machine(t *testing.T
 	count := buildCap(`cap:in="media:enc=utf8;rest";count;out="media:integer;numeric"`, "count", []string{"media:enc=utf8;rest"}, "media:integer;numeric")
 	registry := registryWith([]*cap.Cap{split, count})
 
-	first := capStep(split.Urn.String(), "split", "media:enc=utf8;ext=txt;plain-text", "media:enc=utf8;rest")
+	first := capStep(split.Urn.String(), "split", "media:enc=utf8;ext=txt;text=prose", "media:enc=utf8;rest")
 	first.OutputUrn = mediaUrn("media:enc=utf8;rest")
 	second := capStep(count.Urn.String(), "count", "media:enc=utf8;rest", "media:integer;numeric")
 	m, err := FromStrand(strandFromSteps([]*planner.StrandStep{first, second}, "split then count"), registry)
@@ -1949,7 +1949,7 @@ func Test12848_a_strand_through_another_output_knits_into_a_machine(t *testing.T
 	assert.True(t, reread.IsEquivalent(m), notation)
 
 	for _, wrong := range []string{"media:enc=utf8;nowhere", "media:enc=utf8;head"} {
-		step := capStep(split.Urn.String(), "split", "media:enc=utf8;ext=txt;plain-text", wrong)
+		step := capStep(split.Urn.String(), "split", "media:enc=utf8;ext=txt;text=prose", wrong)
 		step.OutputUrn = mediaUrn(wrong)
 		_, err := FromStrand(strandFromSteps([]*planner.StrandStep{step}, "wrong"), registry)
 		require.NotNil(t, err, wrong)

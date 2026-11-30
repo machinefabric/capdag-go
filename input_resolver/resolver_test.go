@@ -49,7 +49,7 @@ func createTestFabricRegistry(t *testing.T) *fabric.FabricRegistry {
 
 	// Plain text.
 	if err := registry.AddSpec(media.StoredMediaDef{
-		Urn:        "media:enc=utf8;ext=txt;list;plain-text",
+		Urn:        "media:enc=utf8;ext=txt;list;text=prose",
 		MediaType:  "text/plain",
 		Title:      "Text",
 		Extensions: []string{"txt"},

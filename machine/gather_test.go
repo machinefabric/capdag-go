@@ -80,23 +80,23 @@ func gatherFixture(t *testing.T, firstProducesSequence bool) (*MachineStrand, *M
 	t.Helper()
 	const (
 		urnA      = `cap:in="media:document;ext=pdf";op-a;out="media:enc=utf8;page"`
-		urnB      = `cap:in="media:ext=md;plain-text";op-b;out="media:enc=utf8;page"`
-		urnConcat = `cap:in="media:enc=utf8";concat;out="media:enc=utf8;ext=txt;plain-text"`
+		urnB      = `cap:in="media:ext=md;text=prose";op-b;out="media:enc=utf8;page"`
+		urnConcat = `cap:in="media:enc=utf8";concat;out="media:enc=utf8;ext=txt;text=prose"`
 	)
 	capA := buildCap(urnA, "op_a", []string{"media:document;ext=pdf"}, "media:enc=utf8;page")
 	capA.Outputs[0].IsSequence = firstProducesSequence
-	capB := buildCap(urnB, "op_b", []string{"media:ext=md;plain-text"}, "media:enc=utf8;page")
-	concat := buildCap(urnConcat, "concat", []string{"media:enc=utf8"}, "media:enc=utf8;ext=txt;plain-text")
+	capB := buildCap(urnB, "op_b", []string{"media:ext=md;text=prose"}, "media:enc=utf8;page")
+	concat := buildCap(urnConcat, "concat", []string{"media:enc=utf8"}, "media:enc=utf8;ext=txt;text=prose")
 	concat.Args[0].IsSequence = true
 	registry := registryWith([]*cap.Cap{capA, capB, concat})
 
 	// nodes: 0=pdf, 1=md, 2=page(from a), 3=page(from b), 4=txt
 	nodes := []*urn.MediaUrn{
 		mediaUrn("media:document;ext=pdf"),
-		mediaUrn("media:ext=md;plain-text"),
+		mediaUrn("media:ext=md;text=prose"),
 		mediaUrn("media:enc=utf8;page"),
 		mediaUrn("media:enc=utf8;page"),
-		mediaUrn("media:enc=utf8;ext=txt;plain-text"),
+		mediaUrn("media:enc=utf8;ext=txt;text=prose"),
 	}
 	wirings := []preInternedWiring{
 		{tokenId: mustStepToken(t, "tok-a"), capUrn: capUrnVal(urnA), sourceNodeIds: []NodeId{0}, targets: []wiringTarget{{node: 2}}},

@@ -44,10 +44,10 @@ const (
 	MediaPdf  = "media:document;ext=pdf"
 	MediaEpub = "media:document;ext=epub"
 	// Text format types (PRIMARY naming - type IS the format)
-	MediaMd         = "media:enc=utf8;ext=md;plain-text"
-	MediaTxt        = "media:enc=utf8;ext=txt;plain-text"
-	MediaRst        = "media:enc=utf8;ext=rst;plain-text"
-	MediaLog        = "media:enc=utf8;ext=log;plain-text"
+	MediaMd         = "media:enc=utf8;ext=md;text=prose"
+	MediaTxt        = "media:enc=utf8;ext=txt;text=prose"
+	MediaRst        = "media:enc=utf8;ext=rst;text=prose"
+	MediaLog        = "media:enc=utf8;ext=log;text=prose"
 	MediaHtml       = "media:enc=utf8;ext=html"
 	MediaXml        = "media:enc=utf8;ext=xml"
 	MediaJson       = "media:enc=utf8;fmt=json;record"
@@ -61,10 +61,10 @@ const (
 	// Semantic output types
 	MediaModelDim     = "media:integer;model-dim;numeric"
 	MediaDecision     = "media:decision;enc=utf8;fmt=json;record"
-	MediaTextablePage = "media:enc=utf8;ext=txt;page;plain-text"
-	// MediaPlainText is plain text — UTF-8 text written to be read; what the
+	MediaTextablePage = "media:enc=utf8;page;text=prose"
+	// MediaPlainText is prose — UTF-8 text written to be read; what the
 	// caps that read text as language take.
-	MediaPlainText = "media:enc=utf8;plain-text"
+	MediaPlainText = "media:enc=utf8;text=prose"
 	// Semantic output types for model operations
 	MediaAvailabilityOutput = "media:enc=utf8;fmt=json;model-availability;record"
 	MediaPathOutput         = "media:enc=utf8;fmt=json;model-path;record"

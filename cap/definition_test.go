@@ -1202,11 +1202,11 @@ func Test12713_built_in_definitions_pass_the_definition_rules(t *testing.T) {
 func Test1983_TheDefaultModelIsTheModelSpecArgumentsDefault(t *testing.T) {
 	parse := func(args string, extra string) *Cap {
 		var c Cap
-		body := `{"urn":"cap:in=\"media:enc=utf8;plain-text\";generate;out=\"media:enc=utf8;ext=txt;plain-text\"","title":"Generate","aliases":["generate"],"args":` + args + extra + `}`
+		body := `{"urn":"cap:in=\"media:enc=utf8;text=prose\";generate;out=\"media:enc=utf8;ext=txt;text=prose\"","title":"Generate","aliases":["generate"],"args":` + args + extra + `}`
 		require.NoError(t, json.Unmarshal([]byte(body), &c))
 		return &c
 	}
-	prompt := `{"media_urn":"media:enc=utf8;plain-text","name":"prompt","required":true,"sources":[{"stdin":"media:enc=utf8;plain-text"}]}`
+	prompt := `{"media_urn":"media:enc=utf8;text=prose","name":"prompt","required":true,"sources":[{"stdin":"media:enc=utf8;text=prose"}]}`
 	model := func(name, defaultValue string) string {
 		arg := `{"media_urn":"media:candle;enc=utf8;llm;model-spec","name":"` + name + `","required":false,"sources":[{"cli_flag":"--` + name + `"}]`
 		if defaultValue != "" {

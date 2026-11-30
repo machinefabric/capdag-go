@@ -156,9 +156,9 @@ func Test579_rule2_empty_sources(t *testing.T) {
 // TEST580: RULE3 - multiple stdin sources with different URNs rejected
 func Test580_rule3_different_stdin_urns(t *testing.T) {
 	cap := makeTestCapWithUrnAndArgs(t,
-		`cap:in="media:enc=utf8;ext=txt;plain-text";test-cap;out="media:void";type=test`,
+		`cap:in="media:enc=utf8;ext=txt;text=prose";test-cap;out="media:void";type=test`,
 		[]CapArg{
-			NewCapArg(standard.MediaString, "arg", true, []ArgSource{stdinSource("media:enc=utf8;ext=txt;plain-text")}),
+			NewCapArg(standard.MediaString, "arg", true, []ArgSource{stdinSource("media:enc=utf8;ext=txt;text=prose")}),
 			NewCapArg(standard.MediaInteger, "arg2", true, []ArgSource{stdinSource("media:")}),
 		},
 	)
@@ -174,10 +174,10 @@ func Test580_rule3_different_stdin_urns(t *testing.T) {
 // that both claim it leave nothing to say which of them a piped value is.
 func Test581_rule3_identical_stdin_urns_are_still_two_main_inputs(t *testing.T) {
 	cap := makeTestCapWithUrnAndArgs(t,
-		`cap:in="media:enc=utf8;ext=txt;plain-text";test-cap;out="media:void";type=test`,
+		`cap:in="media:enc=utf8;ext=txt;text=prose";test-cap;out="media:void";type=test`,
 		[]CapArg{
-			NewCapArg(standard.MediaString, "input", true, []ArgSource{stdinSource("media:enc=utf8;ext=txt;plain-text")}),
-			NewCapArg(standard.MediaInteger, "other", true, []ArgSource{stdinSource("media:enc=utf8;ext=txt;plain-text")}),
+			NewCapArg(standard.MediaString, "input", true, []ArgSource{stdinSource("media:enc=utf8;ext=txt;text=prose")}),
+			NewCapArg(standard.MediaInteger, "other", true, []ArgSource{stdinSource("media:enc=utf8;ext=txt;text=prose")}),
 		},
 	)
 	err := ValidateCapArgs(cap)
@@ -271,11 +271,11 @@ func Test588_rule10_reserved_cli_flags(t *testing.T) {
 // TEST589: valid cap args with mixed sources pass all rules
 func Test589_all_rules_pass(t *testing.T) {
 	cap := makeTestCapWithUrnAndArgs(t,
-		`cap:in="media:enc=utf8;ext=txt;plain-text";test-cap;out="media:void";type=test`,
+		`cap:in="media:enc=utf8;ext=txt;text=prose";test-cap;out="media:void";type=test`,
 		[]CapArg{
 			NewCapArg(standard.MediaString, "arg", true, []ArgSource{
 				positionSource(0),
-				stdinSource("media:enc=utf8;ext=txt;plain-text"),
+				stdinSource("media:enc=utf8;ext=txt;text=prose"),
 			}),
 			NewCapArg(standard.MediaInteger, "arg2", false, []ArgSource{
 				positionSource(1),
@@ -305,7 +305,7 @@ func Test1294_rule15_void_input_with_stdin_rejected(t *testing.T) {
 	cap := makeTestCapWithUrnAndArgs(t,
 		`cap:in="media:void";test;out="media:enc=utf8;fmt=json;record"`,
 		[]CapArg{
-			NewCapArg(standard.MediaString, "input", true, []ArgSource{stdinSource("media:enc=utf8;ext=txt;plain-text")}),
+			NewCapArg(standard.MediaString, "input", true, []ArgSource{stdinSource("media:enc=utf8;ext=txt;text=prose")}),
 		},
 	)
 	err := ValidateCapArgs(cap)
@@ -316,7 +316,7 @@ func Test1294_rule15_void_input_with_stdin_rejected(t *testing.T) {
 // TEST1295: RULE15 - non-void-input cap without stdin source rejected
 func Test1295_rule15_non_void_input_without_stdin_rejected(t *testing.T) {
 	cap := makeTestCapWithUrnAndArgs(t,
-		`cap:in="media:document;ext=pdf";extract;out="media:enc=utf8;ext=txt;plain-text"`,
+		`cap:in="media:document;ext=pdf";extract;out="media:enc=utf8;ext=txt;text=prose"`,
 		[]CapArg{
 			NewCapArg(standard.MediaString, "input", true, []ArgSource{positionSource(0)}),
 		},
@@ -346,7 +346,7 @@ func Test1953_rule14_streaming_only_on_main_input(t *testing.T) {
 	main := NewCapArg("media:document;ext=pdf", "arg", true, []ArgSource{stdinSource("media:document;ext=pdf")})
 	main.Streaming = true
 	ok := makeTestCapWithUrnAndArgs(t,
-		`cap:in="media:document;ext=pdf";extract;out="media:enc=utf8;ext=txt;plain-text"`,
+		`cap:in="media:document;ext=pdf";extract;out="media:enc=utf8;ext=txt;text=prose"`,
 		[]CapArg{main},
 	)
 	require.NoError(t, ValidateCapArgs(ok), "streaming main input must pass")
@@ -358,7 +358,7 @@ func Test1953_rule14_streaming_only_on_main_input(t *testing.T) {
 	side := NewCapArg(standard.MediaString, "arg2", false, []ArgSource{cliFlagSource("--lang")})
 	side.Streaming = true
 	bad := makeTestCapWithUrnAndArgs(t,
-		`cap:in="media:document;ext=pdf";extract;out="media:enc=utf8;ext=txt;plain-text"`,
+		`cap:in="media:document;ext=pdf";extract;out="media:enc=utf8;ext=txt;text=prose"`,
 		[]CapArg{main, side},
 	)
 	err := ValidateCapArgs(bad)
@@ -370,7 +370,7 @@ func Test1953_rule14_streaming_only_on_main_input(t *testing.T) {
 // TEST1297: RULE15 - non-void-input cap with stdin source passes
 func Test1297_rule15_non_void_input_with_stdin_ok(t *testing.T) {
 	cap := makeTestCapWithUrnAndArgs(t,
-		`cap:in="media:document;ext=pdf";extract;out="media:enc=utf8;ext=txt;plain-text"`,
+		`cap:in="media:document;ext=pdf";extract;out="media:enc=utf8;ext=txt;text=prose"`,
 		[]CapArg{
 			NewCapArg(standard.MediaString, "arg", true, []ArgSource{stdinSource("media:document;ext=pdf")}),
 		},

@@ -533,7 +533,7 @@ func Test1899_MediaDefResolvesToVersionedObjectPathUnderManifest(t *testing.T) {
 	// 1. Object-path rule: the charter's definition location, at the defver.
 	locations := layoutLocations("https://fabric.example.test")
 	cacheDir := "/tmp/capdag-test-cache-0144"
-	mediaUrn := "media:enc=utf8;ext=md;plain-text"
+	mediaUrn := "media:enc=utf8;ext=md;text=prose"
 	hash := sha256.Sum256([]byte(mediaUrn))
 	hexHash := fmt.Sprintf("%x", hash)
 
@@ -1086,7 +1086,7 @@ func Test12816_a_caps_media_footprint_covers_every_output_and_accepted_type(t *t
 	}
 	got, err := collectReferencedMediaURNs(c)
 	require.NoError(t, err)
-	assert.ElementsMatch(t, expected, got, "each once, the universal type included")
+	assert.ElementsMatch(t, expected, shapesOf(got), "each once, the universal type included")
 
 	c.AddOutput(*cap.NewCapOutput("not a urn", "broken", "broken"))
 	_, err = collectReferencedMediaURNs(c)
