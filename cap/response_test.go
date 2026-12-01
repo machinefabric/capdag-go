@@ -358,8 +358,8 @@ func Test603_as_bool_edge_cases(t *testing.T) {
 	assert.True(t, val)
 }
 
-// TEST8504: a response is held to an output whose type names a set of values by the definition of each shape: text matches prose or pip requirements content, and binary data, which neither definition's value is, is refused naming the media type of each.
-func Test8504_AResponseIsHeldToEachShapeOfItsOutput(t *testing.T) {
+// TEST8514: a response is held to an output whose type names a set of values by the definition of each shape: text matches prose or pip requirements content, and binary data, which neither definition's value is, is refused naming the media type of each.
+func Test8514_AResponseIsHeldToEachShapeOfItsOutput(t *testing.T) {
 	const content = "media:enc=utf8;text=prose|pip-requirements"
 	registry := newTestMediaDefSource()
 	for _, def := range []media.StoredMediaDef{

@@ -210,8 +210,8 @@ func Test7351_AShapeTheManifestLacksIsRefusedByName(t *testing.T) {
 	require.Error(t, err, "the cap is not held")
 }
 
-// TEST8501: a media URN naming a set of values resolves, from the cache, to the definition of each shape of its base, in the shapes' order, and is titled by each joined with " or ", as the publisher titles a cap side; a URN naming one kind is titled by its one definition, and a URN with a shape the registry holds no definition of has no title.
-func Test8501_ASetOfValuesIsTitledByEachShape(t *testing.T) {
+// TEST8511: a media URN naming a set of values resolves, from the cache, to the definition of each shape of its base, in the shapes' order, and is titled by each joined with " or ", as the publisher titles a cap side; a URN naming one kind is titled by its one definition, and a URN with a shape the registry holds no definition of has no title.
+func Test8511_ASetOfValuesIsTitledByEachShape(t *testing.T) {
 	r, capKey, _, _ := setProbeRegistry(t, referenceProse, referencePipRequirements, referenceJSON)
 	_, err := r.GetCap(capKey)
 	require.NoError(t, err)

@@ -1346,6 +1346,41 @@ func collectReferencedMediaURNs(c *cap.Cap) ([]referencedShape, error) {
 	return seen, nil
 }
 
+// unpublishedShapeLine says that the cap capURN references a shape the
+// manifest at manifestVersion holds no definition of.
+func unpublishedShapeLine(capURN string, ref referencedShape, manifestVersion uint32) string {
+	return fmt.Sprintf("cap '%s' references media URN '%s', whose shape '%s' is not in manifest v%d",
+		capURN, ref.reference, ref.shape, manifestVersion)
+}
+
+// UnpublishedShapes says why c cannot be held under the pinned manifest: one
+// line for each shape of a media URN it names that the manifest holds no
+// definition of, "cap '<c>' references media URN '<m>', whose shape '<s>' is
+// not in manifest v<N>", as fetching the cap from the registry refuses it.
+// Empty when every shape is published. A cap a cartridge declares itself (a
+// development cartridge's) names the fabric's types, so it is held to this
+// before it is used.
+func (r *FabricRegistry) UnpublishedShapes(c *cap.Cap) ([]string, error) {
+	referenced, err := collectReferencedMediaURNs(c)
+	if err != nil {
+		return nil, err
+	}
+	capURN := c.Urn.String()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var lines []string
+	for _, ref := range referenced {
+		if _, cached := r.cachedSpecs[ref.shape]; cached {
+			continue
+		}
+		if _, listed := r.manifest.Media[ref.shape]; listed {
+			continue
+		}
+		lines = append(lines, unpublishedShapeLine(capURN, ref, r.manifestVersion))
+	}
+	return lines, nil
+}
+
 // fetchCapAtomic fetches a cap and every media URN it references.
 //
 // On any failure — the cap itself or any referenced media spec — the cap is NOT
@@ -1388,8 +1423,7 @@ func (r *FabricRegistry) fetchCapAndFootprint(capURN, normalized string, defver 
 			continue
 		}
 		if !listed {
-			return nil, errf(ErrNotFound, "cap '%s' references media URN '%s', whose shape '%s' is not in manifest v%d",
-				normalized, ref.reference, mediaURN, r.manifestVersion)
+			return nil, errf(ErrNotFound, "%s", unpublishedShapeLine(normalized, ref, r.manifestVersion))
 		}
 		if _, err := r.fetchAndCacheMediaDef(mediaURN, mediaDefver); err != nil {
 			return nil, err

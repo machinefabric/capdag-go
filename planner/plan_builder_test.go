@@ -104,8 +104,8 @@ func Test766_shape_validations_with_constraints(t *testing.T) {
 	assert.Nil(t, validations[0].Schema)
 }
 
-// TEST8502: an argument whose type names a set of values carries the rules of each shape, each named by its definition, the schema among them; when one shape's definition declares no rules, that shape takes every value and the argument carries none
-func Test8502_shape_validations_of_a_set_of_values(t *testing.T) {
+// TEST8512: an argument whose type names a set of values carries the rules of each shape, each named by its definition, the schema among them; when one shape's definition declares no rules, that shape takes every value and the argument carries none
+func Test8512_shape_validations_of_a_set_of_values(t *testing.T) {
 	maxLength := 3
 	small := shape("media:enc=utf8;size=small", &media.MediaValidation{MaxLength: &maxLength}, nil)
 	large := shape("media:enc=utf8;size=large", nil, map[string]any{"type": "string", "minLength": 10})

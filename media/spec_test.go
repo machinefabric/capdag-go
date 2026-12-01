@@ -721,8 +721,8 @@ func (s failingMediaDefSource) GetCachedMediaDef(urnOrAlias string) (*StoredMedi
 	return s.GetMediaDef(urnOrAlias)
 }
 
-// TEST8503: ResolveMediaUrn gives the definition of each shape of a URN's base, in the shapes' order, each carrying its definition's URN; a shape the registry holds no definition of is MediaDefUnresolvable naming the URN and the shape, a definition that could not be asked for is MediaDefUnavailable, and a URN that does not parse is MediaDefMalformed.
-func Test8503_resolution_gives_each_shapes_definition(t *testing.T) {
+// TEST8513: ResolveMediaUrn gives the definition of each shape of a URN's base, in the shapes' order, each carrying its definition's URN; a shape the registry holds no definition of is MediaDefUnresolvable naming the URN and the shape, a definition that could not be asked for is MediaDefUnavailable, and a URN that does not parse is MediaDefMalformed.
+func Test8513_resolution_gives_each_shapes_definition(t *testing.T) {
 	registry := newTestMediaDefSource()
 	for _, def := range []StoredMediaDef{
 		{Urn: "media:enc=utf8;text=prose", MediaType: "text/plain", Title: "Prose"},
