@@ -684,7 +684,7 @@ func checkConstant(
 	// reported as what kept it. The argument's URN resolves to the definition
 	// of each shape of its base, and the constant is bound when it is a value
 	// of some one of them.
-	definitions, err := registry.GetCachedMediaDefs(arg.MediaUrn)
+	definitions, err := registry.GetCachedShapeDefs(arg.MediaUrn)
 	if err != nil {
 		return definitionLookupError(arg.MediaUrn, err, func() *MachineAbstractionError {
 			return refused(fmt.Sprintf(

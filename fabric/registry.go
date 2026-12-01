@@ -1751,12 +1751,12 @@ func (r *FabricRegistry) GetCachedMediaDefs() []media.StoredMediaDef {
 	return out
 }
 
-// GetCachedMediaDefs returns the cached definitions a media URN resolves to:
+// GetCachedShapeDefs returns the cached definitions a media URN resolves to:
 // the definition of each shape of its base, in the shapes' order. A URN naming
 // one kind gives one; `media:enc=utf8;text=prose|pip-requirements;!ext` gives
 // the prose definition and the pip requirements definition. A shape not at
 // hand is what GetCachedMediaDef says of it.
-func (r *FabricRegistry) GetCachedMediaDefs(urnStr string) ([]*media.StoredMediaDef, error) {
+func (r *FabricRegistry) GetCachedShapeDefs(urnStr string) ([]*media.StoredMediaDef, error) {
 	parsed, err := urn.NewMediaUrnFromString(urnStr)
 	if err != nil {
 		return nil, &Error{Kind: ErrParse, Message: fmt.Sprintf("malformed media URN '%s'", urnStr), Err: err}
@@ -1775,7 +1775,7 @@ func (r *FabricRegistry) GetCachedMediaDefs(urnStr string) ([]*media.StoredMedia
 // GetCachedMediaTitle returns the title of a media URN, as a cap side is
 // titled: the title of each definition it resolves to, joined by " or ".
 func (r *FabricRegistry) GetCachedMediaTitle(urnStr string) (string, error) {
-	defs, err := r.GetCachedMediaDefs(urnStr)
+	defs, err := r.GetCachedShapeDefs(urnStr)
 	if err != nil {
 		return "", err
 	}
