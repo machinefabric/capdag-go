@@ -6,7 +6,7 @@ package input_resolver
 // A registry fixture serves, at its `definition` location, every media
 // definition of fabric manifest 13 that carries the `ext=` file-type tag, and
 // the JSON records that list an extension without one, as published
-// (testdata/fabric13_file_media.json). The registry's manifest names them all;
+// (testdata/fabric17_file_media.json). The registry's manifest names them all;
 // what its cache holds is up to each test.
 
 import (
@@ -33,10 +33,10 @@ import (
 	"github.com/machinefabric/capdag-go/urn"
 )
 
-//go:embed testdata/fabric13_file_media.json
+//go:embed testdata/fabric17_file_media.json
 var fileMediaFixture []byte
 
-const fileMediaManifestVersion = 13
+const fileMediaManifestVersion = 17
 
 // fixtureDefinition is one definition of the fixture: as parsed, and its body
 // as published.
@@ -140,17 +140,17 @@ func Test7177_ExtensionsNameTheManifestsFileTypesOnAColdCache(t *testing.T) {
 	assert.Equal(t, yaml, fileMediaURNs(t, registry, "YML"))
 	assert.Equal(t, []string{
 		"media:enc=utf8;ext=json;fmt=json",
+		"media:enc=utf8;ext=json;fmt=json;json-schema;record",
 		"media:enc=utf8;ext=json;fmt=json;list",
 		"media:enc=utf8;ext=json;fmt=json;list;record",
 		"media:enc=utf8;ext=json;fmt=json;record",
 	}, fileMediaURNs(t, registry, "json"))
 	assert.Equal(t, []string{
-		"media:digitized;enc=utf8;ext=txt;plain-text",
-		"media:enc=utf8;ext=requirements",
-		"media:enc=utf8;ext=txt;image-description;plain-text",
-		"media:enc=utf8;ext=txt;page;plain-text",
-		"media:enc=utf8;ext=txt;plain-text",
+		"media:enc=utf8;ext=txt;text=pip-requirements",
+		"media:enc=utf8;ext=txt;text=prose",
 	}, fileMediaURNs(t, registry, "txt"))
+	assert.Equal(t, []string{"media:code;enc=utf8;ext=typescript;typescript", "media:ext=ts;video"}, fileMediaURNs(t, registry, "ts"))
+	assert.Equal(t, []string{"media:document;ext=keynote", "media:enc=utf8;ext=pem"}, fileMediaURNs(t, registry, "key"))
 
 	fileTypes := 0
 	for key := range defs {
@@ -158,7 +158,7 @@ func Test7177_ExtensionsNameTheManifestsFileTypesOnAColdCache(t *testing.T) {
 			fileTypes++
 		}
 	}
-	assert.Equal(t, 156, fileTypes, "manifest 13 has 156 file media types")
+	assert.Equal(t, 202, fileTypes, "manifest 17 has 202 file media types")
 	assert.Equal(t, int64(fileTypes), served.Load(), "every file media type is fetched once, and nothing else")
 }
 
@@ -175,7 +175,7 @@ func Test7178_FileMediaTypesLoadLazilyAndOnce(t *testing.T) {
 
 	fileMediaURNs(t, registry, "pdf")
 	afterFirst := served.Load()
-	assert.Equal(t, int64(1+156), afterFirst)
+	assert.Equal(t, int64(1+202), afterFirst)
 	fileMediaURNs(t, registry, "csv")
 	fileMediaURNs(t, registry, "md")
 	assert.Equal(t, afterFirst, served.Load(), "the index is loaded once")
@@ -200,7 +200,7 @@ func Test7179_CachedFileMediaTypesAreNotFetched(t *testing.T) {
 // never answers from the part of the fabric that is cached
 func Test7180_OfflineOnAColdCacheFailsNamingWhatItCouldNotLoad(t *testing.T) {
 	anchor, served := serveFixture(t, fixtureDefinitions(t))
-	registry := fixtureRegistry(t, anchor, "media:enc=utf8;ext=txt;plain-text", "media:document;ext=pdf")
+	registry := fixtureRegistry(t, anchor, "media:enc=utf8;ext=txt;text=prose", "media:document;ext=pdf")
 	registry.SetOffline(true)
 
 	_, err := registry.FileMediaForExtension("txt")
@@ -209,9 +209,9 @@ func Test7180_OfflineOnAColdCacheFailsNamingWhatItCouldNotLoad(t *testing.T) {
 	require.True(t, errors.As(err, &registryErr), "%v", err)
 	assert.Equal(t, fabric.ErrFileTypes, registryErr.Kind, "%v", err)
 	message := err.Error()
-	assert.True(t, strings.HasPrefix(message, "154 of the 156 file media types of manifest v13 could not be loaded"), message)
+	assert.True(t, strings.HasPrefix(message, "200 of the 202 file media types of manifest v17 could not be loaded"), message)
 	assert.Contains(t, message, "media:enc=utf8;ext=csv;fmt=csv;list;record: network access blocked while offline")
-	assert.NotContains(t, message, "media:enc=utf8;ext=txt;plain-text:", "a cached type is not reported")
+	assert.NotContains(t, message, "media:enc=utf8;ext=txt;text=prose:", "a cached type is not reported")
 	assert.Equal(t, int64(0), served.Load())
 
 	registry.SetOffline(false)
@@ -230,35 +230,27 @@ func writeFile(t *testing.T, dir, name, content string) string {
 }
 
 // warmMachineRegistry is a registry over the fixture whose cache holds what a
-// machine that has run a model download and an OCR cap holds.
+// machine that has run a model download holds.
 func warmMachineRegistry(t *testing.T) *fabric.FabricRegistry {
 	t.Helper()
 	anchor, _ := serveFixture(t, fixtureDefinitions(t))
-	return fixtureRegistry(t, anchor,
-		"media:download-result;enc=utf8;fmt=json;record",
-		"media:digitized;enc=utf8;ext=txt;plain-text",
-	)
+	return fixtureRegistry(t, anchor, "media:download-result;enc=utf8;fmt=json;record")
 }
 
 func detectWithoutAdapters(path string, registry *fabric.FabricRegistry) (*FileMedia, error) {
 	return DetectFileMedia(context.Background(), path, registry, NoAdapters{}, NoInvoker{}, NewValueAdapterRegistry())
 }
 
-// noAdapterTable is one file of each common kind, its content, and the media a
-// host with no cartridge to ask takes it as.
+// noAdapterTable is one file of each common kind, its content, and the one kind
+// a host with no cartridge to ask takes it as.
 var noAdapterTable = []struct{ name, content, expected string }{
-	{"notes.txt", "A line of text.\n", "media:enc=utf8;ext=txt;plain-text"},
+	{"notes.txt", "A line of text.\n", "media:enc=utf8;ext=txt;text=prose"},
+	{"requirements.txt", "requests>=2.31\nflask==3.0  # web\n", "media:enc=utf8;ext=txt;text=pip-requirements"},
 	{"people.csv", "name,age\nann,30\n", "media:enc=utf8;ext=csv;fmt=csv;list;record"},
 	{"rows.tsv", "name\tage\nann\t30\n", "media:enc=utf8;ext=tsv;fmt=tsv;list;record"},
-	{"config.yaml", "name: ann\nage: 30\n", "media:enc=utf8;ext=yaml;fmt=yaml"},
-	{"config.yml", "name: ann\n", "media:enc=utf8;ext=yaml;fmt=yaml"},
-	{"a.json", "{\"name\": \"ann\"}", "media:enc=utf8;ext=json;fmt=json"},
-	{"events.ndjson", "{\"a\":1}\n{\"a\":2}\n", "media:enc=utf8;ext=ndjson;fmt=ndjson"},
-	{"events.jsonl", "{\"a\":1}\n", "media:enc=utf8;ext=ndjson;fmt=ndjson"},
-	{"data.xml", "<a><b/></a>", "media:enc=utf8;ext=xml;fmt=xml"},
 	{"config.toml", "a = 1\n", "media:enc=utf8;ext=toml"},
-	{"README.md", "# Title\n", "media:enc=utf8;ext=md;plain-text"},
-	{"run.log", "started\n", "media:enc=utf8;ext=log;plain-text"},
+	{"README.md", "# Title\n", "media:enc=utf8;ext=md;text=prose"},
+	{"run.log", "started\n", "media:enc=utf8;ext=log;text=prose"},
 	{"page.html", "<html></html>", "media:enc=utf8;ext=html"},
 	{"notebook.ipynb", "{\"cells\": []}", "media:enc=utf8;ext=jupyter;record"},
 	{"report.pdf", "%PDF-1.4\n", "media:document;ext=pdf"},
@@ -269,14 +261,28 @@ var noAdapterTable = []struct{ name, content, expected string }{
 	{"song.mp3", "ID3", "media:audio;ext=mp3"},
 	{"clip.mp4", "ftyp", "media:ext=mp4;video"},
 	{"bundle.zip", "PK", "media:archive;ext=zip"},
+	{"app.ts", "const answer: number = 42;\n", "media:code;enc=utf8;ext=typescript;typescript"},
+	{"server.key", "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n", "media:enc=utf8;ext=pem"},
+	{"talk.key", "PK", "media:document;ext=keynote"},
+}
+
+// refusedWithoutAdapters is files whose kinds only the data cartridge tells
+// apart, and the first two kinds a host with no cartridge to ask refuses them
+// naming.
+var refusedWithoutAdapters = []struct{ name, content, first, second string }{
+	{"a.json", "{\"name\": \"ann\"}", "media:enc=utf8;ext=json;fmt=json", "media:enc=utf8;ext=json;fmt=json;json-schema;record"},
+	{"config.yaml", "name: ann\n", "media:enc=utf8;ext=yaml;fmt=yaml", "media:enc=utf8;ext=yaml;fmt=yaml;list"},
+	{"events.jsonl", "{\"a\":1}\n", "media:enc=utf8;ext=ndjson;fmt=ndjson", "media:enc=utf8;ext=ndjson;fmt=ndjson;list"},
+	{"data.xml", "<a><b/></a>", "media:enc=utf8;ext=xml;fmt=xml", "media:enc=utf8;ext=xml;fmt=xml;list"},
 }
 
 // TEST7181: with no cartridge to ask (the capdag CLI, a host before its
-// cartridges attach), each common extension is the file type the fabric
-// declares for it: a .txt is plain text, not digitized text; a .json is JSON,
-// not a model download result; .csv, .tsv, .yaml and .yml are known; a
-// refinement nothing proves (a JSON record, digitized text, a filing document)
-// is never claimed
+// cartridges attach), a file is the one kind its content leaves standing: a
+// .txt is prose unless its lines are pip requirements; a .ts is TypeScript
+// unless its bytes are transport-stream packets; a .key is a Keynote document
+// unless it opens as PEM. The shapes of JSON, YAML, NDJSON and XML are kinds no
+// file is two of, which only the data cartridge tells apart, so without it such
+// a file is refused, naming the first two of them
 func Test7181_CommonExtensionsAreTheirFileTypesWithoutAdapters(t *testing.T) {
 	registry := warmMachineRegistry(t)
 	dir := t.TempDir()
@@ -296,9 +302,25 @@ func Test7181_CommonExtensionsAreTheirFileTypesWithoutAdapters(t *testing.T) {
 	}
 	assert.Empty(t, wrong, "wrongly identified:\n  %s", strings.Join(wrong, "\n  "))
 
-	unknown := writeFile(t, dir, "thing.zzzz", "x")
-	_, err := detectWithoutAdapters(unknown, registry)
+	packet := make([]byte, 188)
+	packet[0] = 0x47
+	stream := writeFile(t, dir, "broadcast.ts", string(packet)+string(packet))
+	found, err := detectWithoutAdapters(stream, registry)
+	require.NoError(t, err)
+	assert.Equal(t, "media:ext=ts;video", found.Primary())
+
 	var resolverErr *InputResolverError
+	for _, row := range refusedWithoutAdapters {
+		path := writeFile(t, dir, row.name, row.content)
+		_, err := detectWithoutAdapters(path, registry)
+		require.True(t, errors.As(err, &resolverErr), "%s: %v", row.name, err)
+		assert.Equal(t, InputErrTwoKinds, resolverErr.Kind, "%s: %v", row.name, err)
+		assert.Equal(t, []any{path, row.first, row.second, false},
+			[]any{resolverErr.Path, resolverErr.First, resolverErr.Second, resolverErr.Proven}, row.name)
+	}
+
+	unknown := writeFile(t, dir, "thing.zzzz", "x")
+	_, err = detectWithoutAdapters(unknown, registry)
 	require.True(t, errors.As(err, &resolverErr), "%v", err)
 	assert.Equal(t, InputErrUnknownExtension, resolverErr.Kind, "%v", err)
 	assert.Equal(t, "zzzz", resolverErr.Extension)
@@ -309,55 +331,44 @@ func Test7181_CommonExtensionsAreTheirFileTypesWithoutAdapters(t *testing.T) {
 	assert.Equal(t, InputErrNoExtension, resolverErr.Kind, "%v", err)
 }
 
-// bundledAdapters is what datacartridge and txtcartridge claim the files of
-// TEST7182 are (their adapters' answers for that content).
+// bundledAdapters is the one kind the data cartridge claims each file of
+// TEST7182 is (its adapter's answer for that content).
 type bundledAdapters struct {
 	t *testing.T
 }
 
 func (b bundledAdapters) InvokeAdapterSelection(_ context.Context, cartridgeID, filePath string) ([]string, error) {
 	name := filepath.Base(filePath)
-	switch {
-	case cartridgeID == "datacartridge" && name == "record.json":
-		return []string{"media:enc=utf8;ext=json;fmt=json;record", "media:enc=utf8;ext=json;fmt=json"}, nil
-	case cartridgeID == "datacartridge" && name == "rows.json":
-		return []string{
-			"media:enc=utf8;ext=json;fmt=json;list;record",
-			"media:enc=utf8;ext=json;fmt=json;list",
-			"media:enc=utf8;ext=json;fmt=json",
-		}, nil
-	case cartridgeID == "datacartridge" && name == "people.csv":
-		return []string{"media:enc=utf8;ext=csv;fmt=csv;list;record"}, nil
-	case cartridgeID == "txtcartridge" && name == "notes.txt":
-		return []string{"media:enc=utf8;ext=txt;plain-text"}, nil
+	claims := map[string]string{
+		"record.json": "media:enc=utf8;ext=json;fmt=json;record",
+		"rows.json":   "media:enc=utf8;ext=json;fmt=json;list;record",
+		"schema.json": "media:enc=utf8;ext=json;fmt=json;json-schema;record",
+	}
+	if claim, ok := claims[name]; ok && cartridgeID == "datacartridge" {
+		return []string{claim}, nil
 	}
 	b.t.Errorf("%s was not expected to be asked about %s", cartridgeID, name)
 	return nil, fmt.Errorf("%s was not expected to be asked about %s", cartridgeID, name)
 }
 
-// bundledAdapterRegistry is the adapter URNs datacartridge and txtcartridge
-// declare.
+// bundledAdapterRegistry is the adapter URNs the data cartridge declares.
 func bundledAdapterRegistry(t *testing.T, registry *fabric.FabricRegistry) *MediaAdapterRegistry {
 	t.Helper()
 	adapters := NewMediaAdapterRegistry(registry)
 	require.NoError(t, adapters.RegisterCapGroup("data-formats", []string{
 		"media:enc=utf8;fmt=json",
 		"media:enc=utf8;fmt=ndjson",
-		"media:enc=utf8;fmt=csv",
-		"media:ext=tsv",
-		"media:ext=psv",
 		"media:enc=utf8;fmt=yaml",
 		"media:ext=xml",
-		"media:ext=toml",
 	}, "datacartridge"))
-	require.NoError(t, adapters.RegisterCapGroup("text-formats", []string{"media:plain-text", "media:ext=html"}, "txtcartridge"))
 	return adapters
 }
 
 // TEST7182: with the bundled cartridges' adapters (a desktop client), what a
-// cartridge claims proves a refinement: a JSON object is a JSON record, an
-// array of objects a list of records, and a .txt the cartridge reads as plain
-// text is plain text, never digitized text
+// cartridge claims proves the one kind a file is: a JSON object is a JSON
+// record, an array of objects a list of records, an object naming "$schema" a
+// JSON Schema document; no cartridge is asked about a .csv or a .txt, and a
+// .txt is prose or pip requirements by its own content
 func Test7182_CartridgeClaimsProveRefinements(t *testing.T) {
 	registry := warmMachineRegistry(t)
 	adapters := bundledAdapterRegistry(t, registry)
@@ -374,33 +385,42 @@ func Test7182_CartridgeClaimsProveRefinements(t *testing.T) {
 	found = detect(writeFile(t, dir, "rows.json", "[{\"name\": \"ann\"}]"))
 	assert.Equal(t, []string{"media:enc=utf8;ext=json;fmt=json;list;record"}, found.Media)
 
+	found = detect(writeFile(t, dir, "schema.json", "{\"$schema\": \"https://json-schema.org/draft/2020-12/schema\"}"))
+	assert.Equal(t, []string{"media:enc=utf8;ext=json;fmt=json;json-schema;record"}, found.Media)
+
 	found = detect(writeFile(t, dir, "people.csv", "name\nann\n"))
 	assert.Equal(t, []string{"media:enc=utf8;ext=csv;fmt=csv;list;record"}, found.Media)
 
-	// pip's requirements files claim .txt too, and no cartridge speaks for
-	// them, so a .txt is offered as either; a host that cannot ask takes the
-	// plain text, the more specific.
 	found = detect(writeFile(t, dir, "notes.txt", "A line of text.\n"))
-	assert.Equal(t, []string{"media:enc=utf8;ext=requirements", "media:enc=utf8;ext=txt;plain-text"}, found.Media)
-	assert.Equal(t, "media:enc=utf8;ext=txt;plain-text", found.Primary())
+	assert.Equal(t, []string{"media:enc=utf8;ext=txt;text=prose"}, found.Media)
+
+	found = detect(writeFile(t, dir, "requirements.txt", "numpy>=1.26\n"))
+	assert.Equal(t, []string{"media:enc=utf8;ext=txt;text=pip-requirements"}, found.Media)
 }
 
-// TEST7183: what a file is from its name alone is its extension's base types,
-// never a refinement
-func Test7183_AFilesMediaByNameAloneIsItsExtensionsBaseTypes(t *testing.T) {
+// TEST7183: from its name alone, before its content is read, a file may be any
+// kind its extension names, and every one is listed: a .json may be any of
+// JSON's shapes, a .txt prose or pip requirements
+func Test7183_AFilesMediaByNameAloneIsEveryKindItsExtensionNames(t *testing.T) {
 	registry := warmMachineRegistry(t)
 
 	jsonMedia, err := ExtensionMedia("json", registry)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"media:enc=utf8;ext=json;fmt=json"}, jsonMedia)
+	assert.Equal(t, []string{
+		"media:enc=utf8;ext=json;fmt=json",
+		"media:enc=utf8;ext=json;fmt=json;json-schema;record",
+		"media:enc=utf8;ext=json;fmt=json;list",
+		"media:enc=utf8;ext=json;fmt=json;list;record",
+		"media:enc=utf8;ext=json;fmt=json;record",
+	}, jsonMedia)
 
 	txt, err := ExtensionMedia("TXT", registry)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"media:enc=utf8;ext=requirements", "media:enc=utf8;ext=txt;plain-text"}, txt)
-	primary, ok, err := PrimaryMedia(txt)
+	assert.Equal(t, []string{"media:enc=utf8;ext=txt;text=pip-requirements", "media:enc=utf8;ext=txt;text=prose"}, txt)
+
+	ts, err := ExtensionMedia("ts", registry)
 	require.NoError(t, err)
-	require.True(t, ok)
-	assert.Equal(t, "media:enc=utf8;ext=txt;plain-text", primary)
+	assert.Equal(t, []string{"media:code;enc=utf8;ext=typescript;typescript", "media:ext=ts;video"}, ts)
 
 	_, err = ExtensionMedia("zzzz", registry)
 	var resolverErr *InputResolverError
@@ -425,14 +445,14 @@ func Test7184_ValidationRulesProveOrDisproveARefinement(t *testing.T) {
 		require.NoError(t, err)
 		return definition(string(body))
 	}
-	base := definition(`{"urn": "media:enc=utf8;ext=txt;plain-text", "version": 1, "media_type": "text/plain",
-		"title": "Plain Text", "extensions": ["txt"]}`)
+	base := definition(`{"urn": "media:enc=utf8;ext=txt;text=prose", "version": 1, "media_type": "text/plain",
+		"title": "Prose", "extensions": ["txt"]}`)
 
 	registry := fabric.NewForTest()
 	if err := registry.AddSpec(base); err != nil {
 		panic(err)
 	}
-	if err := registry.AddSpec(script("media:enc=utf8;ext=txt;plain-text;shebang", "^#!")); err != nil {
+	if err := registry.AddSpec(script("media:enc=utf8;ext=txt;shebang;text=prose", "^#!")); err != nil {
 		panic(err)
 	}
 	dir := t.TempDir()
@@ -441,16 +461,16 @@ func Test7184_ValidationRulesProveOrDisproveARefinement(t *testing.T) {
 		require.NoError(t, err, name)
 		return found.Media
 	}
-	assert.Equal(t, []string{"media:enc=utf8;ext=txt;plain-text;shebang"}, mediaOf("run.txt", "#!/bin/sh\n"))
-	assert.Equal(t, []string{"media:enc=utf8;ext=txt;plain-text"}, mediaOf("prose.txt", "hello\n"))
+	assert.Equal(t, []string{"media:enc=utf8;ext=txt;shebang;text=prose"}, mediaOf("run.txt", "#!/bin/sh\n"))
+	assert.Equal(t, []string{"media:enc=utf8;ext=txt;text=prose"}, mediaOf("prose.txt", "hello\n"))
 
 	broken := fabric.NewForTest()
-	if err := broken.AddSpec(script("media:broken;enc=utf8;ext=txt;plain-text", "((")); err != nil {
+	if err := broken.AddSpec(script("media:broken;enc=utf8;ext=txt;text=prose", "((")); err != nil {
 		panic(err)
 	}
 	_, err := detectWithoutAdapters(writeFile(t, dir, "x.txt", "x"), broken)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "media:broken;enc=utf8;ext=txt;plain-text")
+	assert.Contains(t, err.Error(), "media:broken;enc=utf8;ext=txt;text=prose")
 }
 
 // refinesAnyText refines any text it is given, empty text included.
