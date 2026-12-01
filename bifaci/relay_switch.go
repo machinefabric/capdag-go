@@ -102,8 +102,9 @@ const (
 	// and offer the right recovery action.
 	CartridgeAttachmentErrorKindDisabled CartridgeAttachmentErrorKind = "disabled"
 	// CartridgeAttachmentErrorKindRegistryUnverified: the cartridge
-	// declares a non-null registry_url and that registry's verdict is not
-	// Verified, so its provenance claim is unconfirmed and it is held back.
+	// declares a non-null registry_url and that registry's verdict does not
+	// permit attaching (RegistryVerdictState.PermitsAttachment), so its
+	// provenance claim is unconfirmed and it is held back.
 	//
 	// WHY it is unconfirmed belongs to the REGISTRY, not to the cartridge:
 	// a RegistryVerdict is one fact per registry URL, shared by every

@@ -105,9 +105,9 @@ func TestTest8151UnreadableFormatIsUnverifiable(t *testing.T) {
 	}
 }
 
-// TEST8152: only a verified registry lets a cartridge attach — pending
-// included, which must never read as permission.
-func TestTest8152OnlyVerifiedPermitsAttachment(t *testing.T) {
+// TEST8152: a verified registry and a build that enforces no release roots let
+// a cartridge attach; every other state, pending included, holds it back.
+func TestTest8152VerifiedAndUnenforcedPermitAttachment(t *testing.T) {
 	for _, state := range RegistryVerdictStates {
 		want := state == RegistryVerdictStateVerified || state == RegistryVerdictStateUnenforced
 		if state.PermitsAttachment() != want {

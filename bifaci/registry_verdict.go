@@ -116,8 +116,8 @@ func (s RegistryVerdictState) Valid() bool {
 }
 
 // PermitsAttachment reports whether a cartridge claiming provenance from a
-// registry in this state may attach. True for Verified alone: every other
-// state, the hopeful ones included, means the claim is unconfirmed.
+// registry in this state may attach. True for Verified and Unenforced: every
+// other state, the hopeful ones included, holds the cartridge back.
 func (s RegistryVerdictState) PermitsAttachment() bool {
 	return s == RegistryVerdictStateVerified || s == RegistryVerdictStateUnenforced
 }
