@@ -216,6 +216,11 @@ func fetchObject(client *http.Client, url, what string, manifestVersion uint32) 
 
 func (e *Error) Unwrap() error { return e.Err }
 
+// HoldsNone says whether the failure is the registry's answer that it holds no
+// such definition (ErrNotFound), as media.HoldsNone asks of the error a
+// media.MediaDefSource gave.
+func (e *Error) HoldsNone() bool { return e.Kind == ErrNotFound }
+
 func errf(kind ErrorKind, format string, args ...any) *Error {
 	return &Error{Kind: kind, Message: fmt.Sprintf(format, args...)}
 }
@@ -259,12 +264,14 @@ func NormalizeCapURN(s string) (string, error) {
 	return parsed.String(), nil
 }
 
-// NormalizeMediaURN returns the key the registry holds the media definition s
-// resolves to under: the canonical string of its ReferenceBase. A URN that
-// refines a published type by an absence or an open key
-// (`media:enc=utf8;fmt=json;!ext`, `…;?list;?record`) names that published
-// definition, and a published definition writes no such tag, so it is its own
-// key. See NormalizeCapURN for the rationale on malformed input.
+// NormalizeMediaURN returns the key the registry holds a media definition
+// under: the canonical string of the URN's ReferenceBase. A published
+// definition writes no tag that lets its key be absent, so it is its own key.
+// A reference's base is what its shapes are cut from, not a definition: a
+// reference is looked up by each shape of its base (Splits), each its own key,
+// and a base naming a set of values (`media:enc=utf8;text=prose|pip-requirements`)
+// is the key of no definition. See NormalizeCapURN for the rationale on
+// malformed input.
 func NormalizeMediaURN(s string) (string, error) {
 	parsed, err := urn.NewMediaUrnFromString(s)
 	if err != nil {

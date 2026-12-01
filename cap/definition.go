@@ -371,27 +371,12 @@ func (a *CapArg) GetCliFlag() *string {
 	return nil
 }
 
-// Resolve resolves the argument's media URN through the FabricRegistry.
-func (a *CapArg) Resolve(registry media.MediaDefSource) (*media.ResolvedMediaDef, error) {
+// Resolve resolves the argument's media URN through the FabricRegistry to
+// the definitions it is held with: the definition of each shape of its base
+// (media.ResolveMediaUrn). A value of the argument is a value of some one of
+// them.
+func (a *CapArg) Resolve(registry media.MediaDefSource) ([]*media.ResolvedMediaDef, error) {
 	return media.ResolveMediaUrn(a.MediaUrn, registry)
-}
-
-// IsStructured checks if this argument expects structured data (map or list).
-func (a *CapArg) IsStructured(registry media.MediaDefSource) (bool, error) {
-	resolved, err := a.Resolve(registry)
-	if err != nil {
-		return false, fmt.Errorf("failed to resolve argument media_urn '%s': %w", a.MediaUrn, err)
-	}
-	return resolved.IsStructured(), nil
-}
-
-// GetMediaType returns the resolved media type for this argument.
-func (a *CapArg) GetMediaType(registry media.MediaDefSource) (string, error) {
-	resolved, err := a.Resolve(registry)
-	if err != nil {
-		return "", fmt.Errorf("failed to resolve argument media_urn '%s': %w", a.MediaUrn, err)
-	}
-	return resolved.MediaType, nil
 }
 
 // CapOutput represents the output definition for a cap
@@ -473,27 +458,10 @@ func (co *CapOutput) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Resolve resolves the output's media URN through the FabricRegistry.
-func (co *CapOutput) Resolve(registry media.MediaDefSource) (*media.ResolvedMediaDef, error) {
+// Resolve resolves the output's media URN through the FabricRegistry to the
+// definitions it is held with, as an argument's is (CapArg.Resolve).
+func (co *CapOutput) Resolve(registry media.MediaDefSource) ([]*media.ResolvedMediaDef, error) {
 	return media.ResolveMediaUrn(co.MediaUrn, registry)
-}
-
-// IsStructured checks if this output produces structured data (map or list).
-func (co *CapOutput) IsStructured(registry media.MediaDefSource) (bool, error) {
-	resolved, err := co.Resolve(registry)
-	if err != nil {
-		return false, fmt.Errorf("failed to resolve output media_urn '%s': %w", co.MediaUrn, err)
-	}
-	return resolved.IsStructured(), nil
-}
-
-// GetMediaType returns the resolved media type for this output.
-func (co *CapOutput) GetMediaType(registry media.MediaDefSource) (string, error) {
-	resolved, err := co.Resolve(registry)
-	if err != nil {
-		return "", fmt.Errorf("failed to resolve output media_urn '%s': %w", co.MediaUrn, err)
-	}
-	return resolved.MediaType, nil
 }
 
 // GetMetadata gets the metadata JSON for CapOutput
