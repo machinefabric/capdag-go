@@ -13,9 +13,10 @@ import (
 
 // TEST7124: what a file is, decided through the detection module as a host
 // runs it: which candidates stand, given what their rules say of the content,
-// the consulted adapters and what their cartridges claimed; which of those
-// each line of refinement keeps; and which of the kept a host that cannot ask
-// takes. The content is one byte, so a rule of at least one byte is met and a
+// the consulted adapters and what their cartridges claimed; which two standing
+// candidates no file is both refuse the file, and whether its bytes prove
+// them; which of those that stand each line of refinement keeps; and which of
+// the kept a host that cannot ask takes. The content is one byte, so a rule of at least one byte is met and a
 // rule of at least two is not. The rows are the model's
 // (../../formal/conformance.json, `lake exe conformance`), and the same table
 // runs in every mirror.
@@ -31,14 +32,16 @@ func Test7124_DetectionIsTheModels(t *testing.T) {
 			Owners       []string `json:"owners"`
 			Claims       []string `json:"claims"`
 			Stands       []bool   `json:"stands"`
+			Proven       []bool   `json:"proven"`
+			Refusal      []int    `json:"refusal"`
 			MostSpecific []bool   `json:"most_specific"`
 			Primary      *int     `json:"primary"`
 		} `json:"detect"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &table))
-	require.Len(t, table.Detect, (9+81)*2*4, "every rule, owner and claim set over both lists")
+	require.Len(t, table.Detect, (9+81+9)*2*4, "every rule, owner and claim set over the three lists")
 
-	content := []byte("x")
+	content := wholeContent([]byte("x"))
 	one, two := 1, 2
 	mediaOf := func(text string) *urn.MediaUrn {
 		u, err := urn.NewMediaUrnFromString(text)
@@ -70,8 +73,19 @@ func Test7124_DetectionIsTheModels(t *testing.T) {
 			candidates = append(candidates, fileMediaCandidate{urn: mediaOf(c.Urn), validation: validation})
 		}
 		verdict := adapterVerdict{owners: mediaList(r.Owners), claimed: mediaList(r.Claims)}
-		survivors, err := survivingCandidates(content, candidates, verdict)
+		survivors, two, err := survivingCandidates(content, candidates, verdict)
 		require.NoError(t, err)
+		switch {
+		case two != nil && r.Refusal != nil:
+			i, j := r.Refusal[0], r.Refusal[1]
+			if two.first != candidates[i].urn || two.second != candidates[j].urn || two.proven != r.Proven[i] {
+				wrong = append(wrong, fmt.Sprintf("%+v: refused %v or %v (proven %v)", r, two.first, two.second, two.proven))
+			}
+			continue
+		case two != nil || r.Refusal != nil:
+			wrong = append(wrong, fmt.Sprintf("%+v: refused %v", r, two))
+			continue
+		}
 		stands := make([]bool, len(candidates))
 		for i, c := range candidates {
 			for _, s := range survivors {

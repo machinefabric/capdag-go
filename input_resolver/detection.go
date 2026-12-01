@@ -5,27 +5,30 @@ package input_resolver
 //
 // A file's extension names the file media types the fabric declares for it
 // (its candidates: every definition in the pinned manifest that carries the
-// `ext=` file-type tag and lists the extension,
-// fabric.FabricRegistry.FileMediaForExtension). Its content decides between
-// them, by the proved model (capdag/formal/CapDAG/Detect.lean, generated into
-// package formal):
+// `ext=` file-type tag and lists the extension, in the structural order of
+// their URNs, fabric.FabricRegistry.FileMediaForExtension). Each candidate is
+// the kind a file may be, read complete: a key it does not name the file does
+// not have. Its content decides between them, by the proved model
+// (capdag/formal/CapDAG/Detect.lean, generated into package formal):
 //
 //   - a candidate whose definition declares validation rules the content fails
 //     never stands;
 //   - a candidate under a cartridge's content-inspection adapter stands only if
-//     a consulted cartridge claims the file as it or as something more specific
-//     (the adapter speaks for its whole domain);
+//     a consulted cartridge claims the file as it, or as a kind inside it (the
+//     adapter speaks for its whole domain);
 //   - any other candidate stands if the content met rules it declares, or if it
-//     is a base type of the extension: no other candidate is more general. A
-//     refinement (digitized text of a `.txt`, a JSON record of a `.json`) is a
-//     claim about the content, and an unproven claim is never made.
+//     is a base of the extension that no proven candidate is disjoint from: the
+//     extension presumes it, and what the bytes prove (rules met, or a
+//     cartridge's claim) outweighs that presumption.
 //
-// What stands is refined by the value adapters; each line of refinement then
-// keeps only its most specific member. A `list` tag stays: it says what the
-// content is (a CSV file is a list of records), never how many values are in
-// transit, which is the planner's IsSequence. What is left is what the file
-// is; more than one is a genuine alternative a host may offer. PrimaryMedia
-// picks the one a host that cannot ask uses.
+// A file two of whose standing candidates no file can be at once is refused,
+// naming both (InputErrTwoKinds): either nothing in its bytes proves either, or
+// its bytes prove both. What stands is refined by the value adapters; each line
+// of refinement then keeps only its most specific member. A `list` tag stays:
+// it says what the content is (a CSV file is a list of records), never how many
+// values are in transit, which is the planner's IsSequence. What is left is
+// what the file is; more than one is a genuine alternative a host may offer.
+// PrimaryMedia picks the one a host that cannot ask uses.
 //
 // What this file does itself is the I/O the model is handed: reading the
 // content, evaluating each definition's rules against it, and asking the
@@ -37,6 +40,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -135,13 +139,56 @@ func formalOf(urns []*urn.MediaUrn) []taggedformal.Wf {
 	return out
 }
 
+// content is what detection reads of a file: its first bytes, at most
+// MaxContentInspectionBytes, and whether they are the whole file rather than
+// the window read of a longer one.
+type content struct {
+	bytes []byte
+	whole bool
+}
+
+// wholeContent is content that is the whole of what it was read from.
+func wholeContent(bytes []byte) content {
+	return content{bytes: bytes, whole: true}
+}
+
+// text is the bytes as UTF-8 text, decoded as a stream: a character the window
+// of a longer file divides at its end is the window's, not the encoding's, and
+// is left out. ok is false when the bytes are no UTF-8.
+func (c content) text() (text string, ok bool) {
+	b := c.bytes
+	if !c.whole {
+		// Leave out a character the window cuts at its end: at most the last
+		// three bytes, when they begin a sequence that is not yet complete.
+		for back := 1; back <= 3 && back <= len(b); back++ {
+			lead := b[len(b)-back]
+			if utf8.RuneStart(lead) {
+				if !utf8.FullRune(b[len(b)-back:]) {
+					b = b[:len(b)-back]
+				}
+				break
+			}
+		}
+	}
+	if !utf8.Valid(b) {
+		return "", false
+	}
+	return string(b), true
+}
+
 // meets reports whether the content meets the rules. An invalid pattern is a
 // defect of the definition and an error naming it.
-func meets(content []byte, u *urn.MediaUrn, rules *media.MediaValidation) (bool, error) {
-	isText := utf8.Valid(content)
-	text := ""
-	if isText {
-		text = string(content)
+func meets(read content, u *urn.MediaUrn, rules *media.MediaValidation) (bool, error) {
+	text, isText := read.text()
+	data := read.bytes
+	if rules.Signature != nil {
+		held, err := rules.Signature.HeldBy(data)
+		if err != nil {
+			return false, fmt.Errorf("the media definition '%s' declares an invalid signature: %v", u.String(), err)
+		}
+		if !held {
+			return false, nil
+		}
 	}
 	if rules.Pattern != nil {
 		re, err := regexp.Compile(*rules.Pattern)
@@ -153,10 +200,10 @@ func meets(content []byte, u *urn.MediaUrn, rules *media.MediaValidation) (bool,
 			return false, nil
 		}
 	}
-	if rules.MinLength != nil && len(content) < *rules.MinLength {
+	if rules.MinLength != nil && len(data) < *rules.MinLength {
 		return false, nil
 	}
-	if rules.MaxLength != nil && len(content) > *rules.MaxLength {
+	if rules.MaxLength != nil && len(data) > *rules.MaxLength {
 		return false, nil
 	}
 	if rules.AllowedValues != nil {
@@ -197,16 +244,24 @@ func declaresRules(rules *media.MediaValidation) bool {
 		rules.MaxLength != nil ||
 		rules.AllowedValues != nil ||
 		rules.Min != nil ||
-		rules.Max != nil)
+		rules.Max != nil ||
+		rules.Signature != nil)
 }
 
 // rulesVerdict is what a candidate's rules say of the content, as the model
-// takes it.
-func rulesVerdict(content []byte, c fileMediaCandidate) (model.Rules, error) {
+// takes it. A kind that says its encoding is UTF-8 (enc=utf8) is refuted by
+// bytes that are no UTF-8, whatever rules it declares: what a kind says of its
+// encoding, its bytes show. That check refutes and never proves.
+func rulesVerdict(read content, c fileMediaCandidate) (model.Rules, error) {
+	if enc, ok := c.urn.ExactValue("enc"); ok && enc == "utf8" {
+		if _, isText := read.text(); !isText {
+			return model.RulesUnmet{}, nil
+		}
+	}
 	if !declaresRules(c.validation) {
 		return model.RulesUnruled{}, nil
 	}
-	met, err := meets(content, c.urn, c.validation)
+	met, err := meets(read, c.urn, c.validation)
 	if err != nil {
 		return nil, err
 	}
@@ -216,40 +271,80 @@ func rulesVerdict(content []byte, c fileMediaCandidate) (model.Rules, error) {
 	return model.RulesUnmet{}, nil
 }
 
+// twoKinds is two standing candidates no file is both, for which detection
+// refuses a file: both unproven, or both proven by its bytes.
+type twoKinds struct {
+	first, second *urn.MediaUrn
+	proven        bool
+}
+
 // survivingCandidates is the candidates that stand (the rule above, decided by
-// the model's Stands), in the candidates' order. An invalid validation pattern
-// is an error naming its definition.
-func survivingCandidates(content []byte, candidates []fileMediaCandidate, verdict adapterVerdict) ([]*urn.MediaUrn, error) {
+// the model's Stands), in the candidates' order, unless two of them are
+// disjoint (the model's Refusal), which it gives instead. An invalid validation
+// pattern is an error naming its definition.
+func survivingCandidates(read content, candidates []fileMediaCandidate, verdict adapterVerdict) ([]*urn.MediaUrn, *twoKinds, error) {
 	modelled := make([]model.Candidate, 0, len(candidates))
 	for _, c := range candidates {
-		rules, err := rulesVerdict(content, c)
+		rules, err := rulesVerdict(read, c)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		modelled = append(modelled, model.Candidate{Urn: c.urn.Formal(), Rules: rules})
 	}
 	owners := formalOf(verdict.owners)
 	claims := formalOf(verdict.claimed)
+	if refusal := decided(model.Refusal(modelled, owners, claims)); refusal.Valid {
+		i, j := position(refusal.Value.First, len(candidates)), position(refusal.Value.Second, len(candidates))
+		return nil, &twoKinds{
+			first:  candidates[i].urn,
+			second: candidates[j].urn,
+			proven: decided(model.Proven(owners, claims, modelled[i])),
+		}, nil
+	}
 	survivors := make([]*urn.MediaUrn, 0, len(candidates))
 	for i, c := range candidates {
 		if decided(model.Stands(modelled, owners, claims, modelled[i])) {
 			survivors = append(survivors, c.urn)
 		}
 	}
-	return survivors, nil
+	return survivors, nil, nil
+}
+
+// standingKinds is the candidates that stand with no rules read and no
+// cartridge asked: the kinds a file of the extension may be.
+func standingKinds(candidates []fileMediaCandidate) []*urn.MediaUrn {
+	modelled := make([]model.Candidate, 0, len(candidates))
+	for _, c := range candidates {
+		modelled = append(modelled, model.Candidate{Urn: c.urn.Formal(), Rules: model.RulesUnruled{}})
+	}
+	kinds := make([]*urn.MediaUrn, 0, len(candidates))
+	for i, c := range candidates {
+		if decided(model.Stands(modelled, nil, nil, modelled[i])) {
+			kinds = append(kinds, c.urn)
+		}
+	}
+	return kinds
+}
+
+// position is a position the model named in a list of n.
+func position(n *big.Int, length int) int {
+	if !n.IsUint64() || n.Uint64() >= uint64(length) {
+		panic(fmt.Sprintf("the model named position %s of a list of %d", n.String(), length))
+	}
+	return int(n.Uint64())
 }
 
 // settle refines what stands through the value adapters and keeps only the
 // most specific member of each line of refinement (the model's MostSpecific),
 // in order. Content that is not UTF-8 holds no text, so no value adapter is
 // asked of it.
-func settle(survivors []*urn.MediaUrn, valueAdapters *ValueAdapterRegistry, content []byte) ([]string, error) {
-	isText := utf8.Valid(content)
+func settle(survivors []*urn.MediaUrn, valueAdapters *ValueAdapterRegistry, read content) ([]string, error) {
+	text, isText := read.text()
 	refined := make([]*urn.MediaUrn, 0, len(survivors))
 	for _, survivor := range survivors {
 		u := survivor
 		if isText {
-			refinedUrn, err := valueAdapters.RefineMediaUrn(survivor, string(content))
+			refinedUrn, err := valueAdapters.RefineMediaUrn(survivor, text)
 			if err != nil {
 				return nil, err
 			}
@@ -417,21 +512,25 @@ func DetectFileMedia(
 	if err != nil {
 		return nil, err
 	}
-	sizeBytes, content, err := readPrefix(path)
+	sizeBytes, data, err := readPrefix(path)
 	if err != nil {
 		return nil, err
 	}
+	read := content{bytes: data, whole: uint64(len(data)) == sizeBytes}
 	verdict := consult(ctx, path, candidates, adapters, invoker)
-	survivors, err := survivingCandidates(content, candidates, verdict)
+	survivors, two, err := survivingCandidates(read, candidates, verdict)
 	if err != nil {
 		return nil, InspectionFailedError(path, err.Error())
+	}
+	if two != nil {
+		return nil, TwoKindsError(path, two.first.String(), two.second.String(), two.proven)
 	}
 	if len(survivors) == 0 {
 		return nil, InspectionFailedError(path, fmt.Sprintf(
 			"its content is none of the %d media types the fabric declares for .%s",
 			len(candidates), extension))
 	}
-	found, err := settle(survivors, valueAdapters, content)
+	found, err := settle(survivors, valueAdapters, read)
 	if err != nil {
 		return nil, InspectionFailedError(path, err.Error())
 	}
@@ -448,27 +547,21 @@ func DetectFileMedia(
 	}, nil
 }
 
-// ExtensionMedia is what a file with this extension is before its content is
-// read: the extension's base types (no candidate is more general), in the
-// candidates' order — the model's rule with no rules read and no cartridge
-// asked. Hosts that name a file's media from its name alone use this, and
-// PrimaryMedia when they need one.
+// ExtensionMedia is what a file with this extension may be before its content
+// is read: the kinds its extension names, in the candidates' order, each read
+// complete. With no rules read and no cartridge asked, the model's rule keeps
+// every base (bases_stand); a file of the extension is one of them, and their
+// join is what it is known to be by its name. Hosts that name a file's media
+// from its name alone use this, and PrimaryMedia when they need one.
 func ExtensionMedia(extension string, registry *fabric.FabricRegistry) ([]string, error) {
 	path := "*." + extension
 	candidates, err := candidatesFor(path, strings.ToLower(extension), registry)
 	if err != nil {
 		return nil, err
 	}
-	unread := make([]fileMediaCandidate, 0, len(candidates))
-	for _, c := range candidates {
-		unread = append(unread, fileMediaCandidate{urn: c.urn})
-	}
-	bases, err := survivingCandidates(nil, unread, adapterVerdict{})
-	if err != nil {
-		panic(fmt.Sprintf("candidates with no rules are decided without reading a pattern: %v", err))
-	}
-	out := make([]string, 0, len(bases))
-	for _, u := range bases {
+	kinds := standingKinds(candidates)
+	out := make([]string, 0, len(kinds))
+	for _, u := range kinds {
 		out = append(out, u.String())
 	}
 	return out, nil

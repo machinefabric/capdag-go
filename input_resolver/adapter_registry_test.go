@@ -232,9 +232,12 @@ func Test1318_AdaptersForCandidatesReturnsEveryOwningAdapter(t *testing.T) {
 	if invoker.calls != 1 {
 		t.Fatalf("the cartridge is asked once, was asked %d times", invoker.calls)
 	}
-	survivors, err := survivingCandidates([]byte(`{"a": 1}`), candidates, verdict)
+	survivors, two, err := survivingCandidates(wholeContent([]byte(`{"a": 1}`)), candidates, verdict)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if two != nil {
+		t.Fatalf("one candidate stands, so nothing refuses the file; refused %v or %v", two.first, two.second)
 	}
 	if len(survivors) != 1 || !survivors[0].IsEquivalent(recordUrn) {
 		t.Fatalf("the list candidate is owned and unclaimed, so only the claimed record stands; got %v", survivors)

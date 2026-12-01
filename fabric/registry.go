@@ -1825,7 +1825,8 @@ func (r *FabricRegistry) MediaDefExists(urnStr string) (bool, error) {
 // FileTypeBookends is the fabric's file types that are bookends: every media
 // definition the pinned manifest publishes with an `ext` tag that lists file
 // extensions (media.StoredMediaDef.IsBookend), the types a file is detected
-// as, in URN order. They are loaded as FileMediaForExtension loads them, so a
+// as, in the structural order of their URNs (urn.MediaUrn.StructuralCmp), each
+// once up to equivalence. They are loaded as FileMediaForExtension loads them, so a
 // definition that cannot be had fails the call, naming each one and why. A
 // definition that lists extensions and carries no `ext` tag is a bookend too,
 // and is not among them.
@@ -1835,7 +1836,7 @@ func (r *FabricRegistry) FileTypeBookends() ([]*urn.MediaUrn, error) {
 	if err != nil {
 		return nil, err
 	}
-	byUrn := make(map[string]*urn.MediaUrn)
+	var all []*urn.MediaUrn
 	for _, defs := range index {
 		for _, def := range defs {
 			mediaUrn, err := urn.NewMediaUrnFromString(def.Urn)
@@ -1843,17 +1844,16 @@ func (r *FabricRegistry) FileTypeBookends() ([]*urn.MediaUrn, error) {
 				return nil, &Error{Kind: ErrParse,
 					Message: fmt.Sprintf("the media definition '%s' is not a media URN", def.Urn), Err: err}
 			}
-			byUrn[mediaUrn.String()] = mediaUrn
+			all = append(all, mediaUrn)
 		}
 	}
-	keys := make([]string, 0, len(byUrn))
-	for key := range byUrn {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	bookends := make([]*urn.MediaUrn, 0, len(keys))
-	for _, key := range keys {
-		bookends = append(bookends, byUrn[key])
+	sort.SliceStable(all, func(i, j int) bool { return all[i].StructuralCmp(all[j]) < 0 })
+	bookends := make([]*urn.MediaUrn, 0, len(all))
+	for _, u := range all {
+		if len(bookends) > 0 && bookends[len(bookends)-1].IsEquivalent(u) {
+			continue
+		}
+		bookends = append(bookends, u)
 	}
 	return bookends, nil
 }
@@ -1912,8 +1912,9 @@ func (r *FabricRegistry) LiveSourceDefs() ([]LiveSourceDef, error) {
 
 // FileMediaForExtension is the file media types a file with this extension
 // can be: every definition in the pinned manifest whose URN carries the `ext=`
-// file-type tag and whose `extensions` list the extension (any case), in URN
-// order. Empty when the fabric declares no file type for it.
+// file-type tag and whose `extensions` list the extension (any case), in the
+// structural order of their URNs (urn.MediaUrn.StructuralCmp), each once up to
+// equivalence. Empty when the fabric declares no file type for it.
 //
 // The first call loads every file media definition the manifest names (those
 // not cached yet are fetched, fileMediaFetchesAtOnce at a time, and kept in
@@ -2025,13 +2026,9 @@ func (r *FabricRegistry) fileMediaIndex() (map[string][]media.StoredMediaDef, er
 		}
 	}
 	for ext, listed := range index {
-		sort.SliceStable(listed, func(i, j int) bool { return listed[i].Urn < listed[j].Urn })
-		kept := make([]media.StoredMediaDef, 0, len(listed))
-		for _, def := range listed {
-			if len(kept) > 0 && kept[len(kept)-1].Urn == def.Urn {
-				continue
-			}
-			kept = append(kept, def)
+		kept, err := inStructuralOrder(listed)
+		if err != nil {
+			return nil, err
 		}
 		index[ext] = kept
 	}
@@ -2646,4 +2643,36 @@ func (r *FabricRegistry) InsertCachedDimForTest(dim media.StoredDim) error {
 	r.cachedDims[dim.Name] = dim
 	r.manifest.Dims[dim.Name] = dim.Version
 	return nil
+}
+
+// inStructuralOrder is an extension's file media definitions in the structural
+// order of their URNs (urn.MediaUrn.StructuralCmp), each kept once up to
+// equivalence: the order a file's candidates are judged in, so which of two
+// equally specific types a host that cannot ask takes is decided by what their
+// URNs say, never by how they are spelled. A definition whose URN does not
+// parse is the error naming it.
+func inStructuralOrder(defs []media.StoredMediaDef) ([]media.StoredMediaDef, error) {
+	type parsed struct {
+		urn *urn.MediaUrn
+		def media.StoredMediaDef
+	}
+	listed := make([]parsed, 0, len(defs))
+	for _, def := range defs {
+		u, err := urn.NewMediaUrnFromString(def.Urn)
+		if err != nil {
+			return nil, errf(ErrParse, "the media definition '%s' is not a media URN: %v", def.Urn, err)
+		}
+		listed = append(listed, parsed{urn: u, def: def})
+	}
+	sort.SliceStable(listed, func(i, j int) bool { return listed[i].urn.StructuralCmp(listed[j].urn) < 0 })
+	kept := make([]media.StoredMediaDef, 0, len(listed))
+	var last *urn.MediaUrn
+	for _, p := range listed {
+		if last != nil && last.IsEquivalent(p.urn) {
+			continue
+		}
+		kept = append(kept, p.def)
+		last = p.urn
+	}
+	return kept, nil
 }

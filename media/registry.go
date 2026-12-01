@@ -2,6 +2,7 @@ package media
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -20,6 +21,81 @@ type MediaValidation struct {
 	MaxLength     *int     `json:"max_length,omitempty"`
 	Pattern       *string  `json:"pattern,omitempty"`
 	AllowedValues []string `json:"allowed_values,omitempty"`
+	// Signature is bytes a file of the type holds at a fixed place, judged on
+	// a file's raw bytes whatever their encoding.
+	Signature *ByteSignature `json:"signature,omitempty"`
+}
+
+// ByteSignature is bytes a file holds at Offset and, with a Stride, again at
+// every Offset + k·Stride (the MPEG transport stream's sync byte at every
+// 188-byte packet: Hex "47", Offset 0, Stride 188).
+// Matches Rust: ByteSignature
+type ByteSignature struct {
+	// Hex is the bytes, written as lower-case hexadecimal digits, two per byte.
+	Hex string `json:"hex"`
+	// Offset is where the first of them stands.
+	Offset int `json:"offset"`
+	// Stride is how far apart they repeat; nil, they stand once, at Offset.
+	Stride *int `json:"stride,omitempty"`
+}
+
+// Bytes is the signature's bytes, or an error naming the field and what is
+// wrong when Hex is no bytes (an even number of lower-case hexadecimal digits,
+// at least two), Offset is negative or Stride is no positive whole number: a
+// defect in the media definition.
+func (s *ByteSignature) Bytes() ([]byte, error) {
+	lowerHex := s.Hex != "" && len(s.Hex)%2 == 0
+	for _, c := range s.Hex {
+		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') {
+			lowerHex = false
+		}
+	}
+	if !lowerHex {
+		return nil, fmt.Errorf("signature.hex '%s' is no bytes: an even number of hex digits, lower case", s.Hex)
+	}
+	if s.Offset < 0 {
+		return nil, fmt.Errorf("signature.offset '%d' is no offset: a whole number, 0 or more", s.Offset)
+	}
+	if s.Stride != nil && *s.Stride < 1 {
+		return nil, fmt.Errorf("signature.stride '%d' is no stride: a positive whole number", *s.Stride)
+	}
+	data, err := hex.DecodeString(s.Hex)
+	if err != nil {
+		return nil, fmt.Errorf("signature.hex '%s' is no bytes: an even number of hex digits, lower case", s.Hex)
+	}
+	return data, nil
+}
+
+// HeldBy reports whether content, the bytes read of a file, holds the
+// signature: its bytes at Offset and, with a stride, at every Offset +
+// k·Stride whose whole signature content holds. Bytes shorter than Offset and
+// the signature do not hold it.
+// Matches Rust: ByteSignature::held_by
+func (s *ByteSignature) HeldBy(content []byte) (bool, error) {
+	data, err := s.Bytes()
+	if err != nil {
+		return false, err
+	}
+	if len(content) < s.Offset+len(data) {
+		return false, nil
+	}
+	if s.Stride == nil {
+		return bytes.Equal(content[s.Offset:s.Offset+len(data)], data), nil
+	}
+	for start := s.Offset; start+len(data) <= len(content); start += *s.Stride {
+		if !bytes.Equal(content[start:start+len(data)], data) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// describe is how the rule is named where a value breaks it.
+func (s *ByteSignature) describe() string {
+	if s.Stride == nil {
+		return fmt.Sprintf("signature '%s' at %d", s.Hex, s.Offset)
+	}
+	return fmt.Sprintf("signature '%s' at %d every %d", s.Hex, s.Offset, *s.Stride)
 }
 
 // Violation returns the first of these rules `value` breaks, described, or ""
@@ -29,7 +105,8 @@ type MediaValidation struct {
 //
 // A rule applies to the values it is about and passes the rest: Min and Max to
 // numbers, the length rules to strings and arrays, Pattern and AllowedValues
-// to strings. This is the one decision of whether a value satisfies a media
+// to strings. A Signature holds a string by its UTF-8 bytes, and no other
+// value bears one. This is the one decision of whether a value satisfies a media
 // definition's validation — what an argument value is held to at run time and
 // what a constant written in a machine is held to when the machine is
 // resolved.
@@ -81,6 +158,21 @@ func (v *MediaValidation) Violation(value any) (string, error) {
 		}
 		if !allowed {
 			return "allowed values: [" + strings.Join(quoted, ", ") + "]", nil
+		}
+	}
+	if v.Signature != nil {
+		held := false
+		if isText {
+			var err error
+			held, err = v.Signature.HeldBy([]byte(text))
+			if err != nil {
+				return "", err
+			}
+		} else if _, err := v.Signature.Bytes(); err != nil {
+			return "", err
+		}
+		if !held {
+			return v.Signature.describe(), nil
 		}
 	}
 	return "", nil

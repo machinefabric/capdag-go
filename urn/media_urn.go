@@ -246,6 +246,26 @@ func (m *MediaUrn) IsEquivalent(other *MediaUrn) bool {
 	return m.Accepts(other) && other.Accepts(m)
 }
 
+// StructuralCmp is the structural order of two media URNs, read from what they
+// say and never from their text: the scheme, then the tags in key order, each
+// by its key, then by its constraint's form in the truth table's order (`?k`,
+// `k?=…`, `k=…|!`, `k`, `k!=…`, `k=…`, `!k`), then by its values as a sorted
+// set; a URN whose tags are the beginning of another's stands first. It is -1,
+// 0 or 1, decided by the proved model (Detect.mediaOrder), whose mediaOrder_eq
+// says two URNs it puts in one place are equivalent. Where media types are
+// listed in a fixed order, they are put in this one.
+func (m *MediaUrn) StructuralCmp(other *MediaUrn) int {
+	m.comparable("StructuralCmp", other)
+	switch decided(capformal.MediaOrder(m.inner.Formal(), other.inner.Formal())).(type) {
+	case capformal.OrderingLt:
+		return -1
+	case capformal.OrderingEq:
+		return 0
+	default:
+		return 1
+	}
+}
+
 // Equals checks if two MediaUrns are semantically equal
 func (m *MediaUrn) Equals(other *MediaUrn) bool {
 	if m == nil || other == nil {

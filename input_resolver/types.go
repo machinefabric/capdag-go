@@ -162,6 +162,10 @@ const (
 	// InputErrFabricUnavailable: the fabric's file media types could not be
 	// loaded.
 	InputErrFabricUnavailable InputResolverErrorKind = iota
+	// InputErrTwoKinds: two of the file's standing candidates are kinds no
+	// file is at once: nothing in its bytes proves either, or its bytes prove
+	// both.
+	InputErrTwoKinds InputResolverErrorKind = iota
 )
 
 // InputResolverError is an error that can occur during input resolution.
@@ -172,6 +176,9 @@ type InputResolverError struct {
 	Reason    string // for InvalidGlob, InspectionFailed and FabricUnavailable
 	Extension string // for UnknownExtension
 	Cause     error  // for IoError — the underlying OS error
+	First     string // for TwoKinds: the first of the two kinds
+	Second    string // for TwoKinds: the second of the two kinds
+	Proven    bool   // for TwoKinds: whether the file's bytes prove both
 }
 
 // Error implements the error interface.
@@ -199,6 +206,12 @@ func (e *InputResolverError) Error() string {
 		return fmt.Sprintf("the fabric declares no file type for the extension .%s of %s", e.Extension, e.Path)
 	case InputErrFabricUnavailable:
 		return fmt.Sprintf("the type of %s cannot be told: %s", e.Path, e.Reason)
+	case InputErrTwoKinds:
+		why := "nothing in its bytes proves either"
+		if e.Proven {
+			why = "its bytes prove both"
+		}
+		return fmt.Sprintf("%s could be '%s' or '%s': %s, and no file is both", e.Path, e.First, e.Second, why)
 	default:
 		return fmt.Sprintf("InputResolverError(%d)", int(e.Kind))
 	}
@@ -260,6 +273,11 @@ func NoExtensionError(path string) *InputResolverError {
 // UnknownExtensionError creates an UnknownExtension InputResolverError.
 func UnknownExtensionError(path, extension string) *InputResolverError {
 	return &InputResolverError{Kind: InputErrUnknownExtension, Path: path, Extension: extension}
+}
+
+// TwoKindsError creates a TwoKinds InputResolverError.
+func TwoKindsError(path, first, second string, proven bool) *InputResolverError {
+	return &InputResolverError{Kind: InputErrTwoKinds, Path: path, First: first, Second: second, Proven: proven}
 }
 
 // FabricUnavailableError creates a FabricUnavailable InputResolverError.

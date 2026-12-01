@@ -472,7 +472,7 @@ func Test1984_SettleAsksNoValueAdapterOfBinaryContent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	binary, err := settle([]*urn.MediaUrn{survivor}, adapters, []byte{0xff, 0xfe, 0x00})
+	binary, err := settle([]*urn.MediaUrn{survivor}, adapters, wholeContent([]byte{0xff, 0xfe, 0x00}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -480,7 +480,7 @@ func Test1984_SettleAsksNoValueAdapterOfBinaryContent(t *testing.T) {
 		t.Fatalf("binary content must keep the survivor unrefined, got %v", binary)
 	}
 
-	text, err := settle([]*urn.MediaUrn{survivor}, adapters, []byte("x"))
+	text, err := settle([]*urn.MediaUrn{survivor}, adapters, wholeContent([]byte("x")))
 	if err != nil {
 		t.Fatal(err)
 	}

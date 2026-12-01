@@ -193,3 +193,35 @@ func Test7123_AdmissibilityIsTheModels(t *testing.T) {
 	require.Empty(t, wrong, "%d of %d row(s) differ from the model, e.g. %v",
 		len(wrong), len(table.Admissible), wrong[:min(len(wrong), 8)])
 }
+
+// TEST7330: media URNs are put in the model's structural order, read from what
+// they say and never from their text: every pair of the media space, and two
+// URNs whose text sorts the other way from their keys, compare as the model
+// orders them.
+func Test7330_StructuralOrderIsTheModels(t *testing.T) {
+	raw, err := os.ReadFile("../../formal/conformance.json")
+	require.NoError(t, err, "the model's table")
+	var table struct {
+		MediaOrder []struct {
+			A     string `json:"a"`
+			B     string `json:"b"`
+			Order string `json:"order"`
+		} `json:"media_order"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &table))
+	require.NotEmpty(t, table.MediaOrder, "the model's table has no media_order rows")
+
+	var wrong []string
+	for _, r := range table.MediaOrder {
+		a, err := NewMediaUrnFromString(r.A)
+		require.NoError(t, err)
+		b, err := NewMediaUrnFromString(r.B)
+		require.NoError(t, err)
+		got := map[int]string{-1: "lt", 0: "eq", 1: "gt"}[a.StructuralCmp(b)]
+		if got != r.Order {
+			wrong = append(wrong, fmt.Sprintf("%s vs %s: model %s, got %s", r.A, r.B, r.Order, got))
+		}
+	}
+	require.Empty(t, wrong, "%d of %d structural order row(s) differ from the model, e.g. %v",
+		len(wrong), len(table.MediaOrder), wrong[:min(len(wrong), 8)])
+}
