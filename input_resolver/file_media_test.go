@@ -4,7 +4,7 @@ package input_resolver
 // what a file is.
 //
 // A registry fixture serves, at its `definition` location, every media
-// definition of fabric manifest 13 that carries the `ext=` file-type tag, and
+// definition of fabric manifest 17 that carries the `ext=` file-type tag, and
 // the JSON records that list an extension without one, as published
 // (testdata/fabric17_file_media.json). The registry's manifest names them all;
 // what its cache holds is up to each test.
@@ -91,7 +91,7 @@ func serveFixture(t *testing.T, defs map[string]fixtureDefinition) (string, *ato
 	return server.URL, served
 }
 
-// fixtureRegistry is a registry pinned at manifest 13 whose manifest names
+// fixtureRegistry is a registry pinned at manifest 17 whose manifest names
 // every fixture definition, fetching from anchor; the definitions in cached
 // are in its cache already.
 func fixtureRegistry(t *testing.T, anchor string, cached ...string) *fabric.FabricRegistry {

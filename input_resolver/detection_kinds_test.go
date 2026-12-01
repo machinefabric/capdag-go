@@ -2,6 +2,7 @@ package input_resolver
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -255,6 +256,28 @@ func Test7341_ACharacterTheWindowDividesIsTheWindows(t *testing.T) {
 	require.Equal(t, InputErrInspectionFailed, refused.Kind)
 }
 
+// TEST7343: only a valid sequence the window cuts short is the window's: a
+// lead byte that begins a sequence, followed by fewer bytes than it needs, each
+// in its lead's range. A window ending in a byte that begins no sequence (FF,
+// F5, C0) or in a lead followed by a byte outside its range (E0 80, ED A0,
+// F0 80, F4 90) is no UTF-8, and a kind saying enc=utf8 does not stand on it.
+func Test7343_OnlyAValidSequenceTheWindowCutsIsTheWindows(t *testing.T) {
+	textAlone := []fileMediaCandidate{unruledKind(t, kindDatText)}
+	standing := func(tail []byte) int {
+		window := append([]byte("caf"), tail...)
+		survivors, refused, err := survivingCandidates(content{bytes: window, whole: false}, textAlone, adapterVerdict{})
+		require.NoError(t, err)
+		require.Nil(t, refused)
+		return len(survivors)
+	}
+	for _, tail := range [][]byte{{0xc3}, {0xe0, 0xa0}, {0xed, 0x9f}, {0xf0, 0x90, 0x80}, {0xf4, 0x8f, 0xbf}} {
+		require.Equal(t, 1, standing(tail), "% x begins a character the window divides", tail)
+	}
+	for _, tail := range [][]byte{{0xff}, {0xf5}, {0xc0}, {0xe0, 0x80}, {0xed, 0xa0}, {0xf0, 0x80}, {0xf4, 0x90}} {
+		require.Equal(t, 0, standing(tail), "% x begins no character, so the window is no UTF-8", tail)
+	}
+}
+
 const (
 	kindTSSource = "media:code;enc=utf8;ext=typescript;typescript"
 	kindTSStream = "media:ext=ts;video"
@@ -326,4 +349,36 @@ func Test7342_AByteSignatureTellsATransportStreamFromTypescript(t *testing.T) {
 	violation, err = held.Violation(3)
 	require.NoError(t, err)
 	require.Equal(t, "signature '4d5a' at 0", violation, "no other value bears one")
+}
+
+// TEST7344: a byte signature is read as a definition declares it: a stride of
+// null is no stride, so the signature stands once, at its offset, and a value
+// breaking it is told so without a stride; a field a signature does not have,
+// and a signature without its hex or offset, are refused, naming the field.
+func Test7344_AByteSignatureIsReadStrictly(t *testing.T) {
+	read := func(signature string) (*media.MediaValidation, error) {
+		var validation media.MediaValidation
+		err := json.Unmarshal([]byte(`{"signature": `+signature+`}`), &validation)
+		return &validation, err
+	}
+	once, err := read(`{"hex": "47", "offset": 0, "stride": null}`)
+	require.NoError(t, err, "a stride of null is no stride")
+	stream := fileMediaCandidate{urn: kindOf(t, kindTSStream), validation: once}
+	require.Equal(t, []string{kindTSStream}, standingTexts(t, []byte{0x47, 0xff, 0xff}, []fileMediaCandidate{stream}, adapterVerdict{}),
+		"the signature stands once, at its offset")
+	violation, err := once.Violation("G")
+	require.NoError(t, err)
+	require.Equal(t, "", violation)
+	violation, err = once.Violation("x")
+	require.NoError(t, err)
+	require.Equal(t, "signature '47' at 0", violation)
+	for _, c := range []struct{ signature, field string }{
+		{`{"hex": "47", "offset": 0, "strides": 188}`, "strides"},
+		{`{"hex": "47"}`, "offset"},
+		{`{"offset": 0}`, "hex"},
+	} {
+		_, err := read(c.signature)
+		require.Error(t, err, c.field)
+		require.Contains(t, err.Error(), c.field)
+	}
 }

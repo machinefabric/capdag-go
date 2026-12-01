@@ -39,6 +39,29 @@ type ByteSignature struct {
 	Stride *int `json:"stride,omitempty"`
 }
 
+// UnmarshalJSON parses a ByteSignature as a media definition declares it:
+// hex and offset are required, a field a signature does not have is refused,
+// naming it, and a stride of null is no stride.
+// Matches Rust: ByteSignature (deny_unknown_fields, offset required)
+func (s *ByteSignature) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Hex    *string `json:"hex"`
+		Offset *int    `json:"offset"`
+		Stride *int    `json:"stride"`
+	}
+	if err := decodeStrict(data, &wire); err != nil {
+		return err
+	}
+	if wire.Hex == nil {
+		return missingField("hex")
+	}
+	if wire.Offset == nil {
+		return missingField("offset")
+	}
+	s.Hex, s.Offset, s.Stride = *wire.Hex, *wire.Offset, wire.Stride
+	return nil
+}
+
 // Bytes is the signature's bytes, or an error naming the field and what is
 // wrong when Hex is no bytes (an even number of lower-case hexadecimal digits,
 // at least two), Offset is negative or Stride is no positive whole number: a
