@@ -4032,7 +4032,10 @@ func Test541_output_stream_chunks_large_data(t *testing.T) {
 // TEST542: OutputStream empty stream sends STREAM_START and STREAM_END only
 func Test542_output_stream_empty(t *testing.T) {
 	frames := outputEmitterCapture(t, "stream-1", "media:void", 256000, func(e *threadSafeEmitter) {
-		// Emit nothing.
+		// Open the stream and emit nothing.
+		if err := e.startDeclared(false); err != nil {
+			t.Fatalf("start must succeed: %v", err)
+		}
 	})
 
 	sawStart, sawEnd := false, false
