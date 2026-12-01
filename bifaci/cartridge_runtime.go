@@ -69,8 +69,10 @@ type StreamEmitter interface {
 	// EmitLog emits a log message at the given level.
 	// Sends a LOG frame (side-channel, does not affect response stream).
 	EmitLog(level string, class AttributionClass, message string, argUrn *string)
-	// Progress emits a progress update (0.0-1.0) with a human-readable status message.
-	Progress(progress float32, message string)
+	// Progress emits a progress update with a human-readable status message,
+	// which may be empty. The value is clamped to [0, 1]; NaN is refused with
+	// an error naming it, and nothing is sent.
+	Progress(progress float32, message string) error
 	// Finish declares the request's terminal status (final progress + message),
 	// delivered in the END frame's terminal metadata when the handler completes
 	// successfully (protocol v4, L3/L5). Optional — without a call, a successful
@@ -146,39 +148,17 @@ func (pr *PeerResponse) CollectBytesForwarding(output StreamEmitter, progressBas
 	var result []byte
 	for item := range pr.ch {
 		if item.LogFrame != nil {
-			frame := item.LogFrame
-			level := frame.LogLevel()
-			if level == "" {
-				return nil, errors.New("peer LOG missing required text level")
+			record, err := item.LogFrame.LogRecord()
+			if err != nil {
+				return nil, fmt.Errorf("the peer sent %w", err)
 			}
-			message := frame.LogMessage()
-			if message == "" {
-				return nil, errors.New("peer LOG missing required text message")
-			}
-			if level == "progress" {
-				progress, ok := frame.LogProgress()
-				if !ok {
-					return nil, fmt.Errorf(
-						"peer progress LOG has no numeric progress — the `progress` slot is %s "+
-							"(level is \"progress\", so a number is required)",
-						frame.LogProgressSlotDescription())
+			if record.IsProgress {
+				// LogRecord holds the value within [0, 1].
+				if err := output.Progress(progressBase+record.Progress*progressWeight, record.Message); err != nil {
+					return nil, err
 				}
-				if progress < 0 {
-					progress = 0
-				} else if progress > 1 {
-					progress = 1
-				}
-				output.Progress(progressBase+progress*progressWeight, message)
 			} else {
-				class, err := frame.AttributionClass()
-				if err != nil {
-					return nil, err
-				}
-				argUrn, err := frame.AttributionArgUrn()
-				if err != nil {
-					return nil, err
-				}
-				output.EmitLog(level, class, message, argUrn)
+				output.EmitLog(record.Level, record.Class, record.Message, record.ArgUrn)
 			}
 			continue
 		}
@@ -449,11 +429,35 @@ type ProgressSender struct {
 	routingId *MessageId
 }
 
-// Progress emits a progress update (0.0–1.0) with a human-readable status message.
-func (ps *ProgressSender) Progress(progress float32, message string) {
-	frame := NewProgress(ps.requestID, progress, message)
+// Progress emits a progress update with a human-readable status message,
+// which may be empty. The value is clamped to [0, 1]; NaN is refused with an
+// error naming it, and nothing is sent.
+func (ps *ProgressSender) Progress(progress float32, message string) error {
+	value, err := wireProgress(progress)
+	if err != nil {
+		return err
+	}
+	frame := NewProgress(ps.requestID, value, message)
 	frame.RoutingId = ps.routingId
 	ps.writer.WriteFrame(frame)
+	return nil
+}
+
+// wireProgress is the progress value a sender puts on a progress LOG:
+// progress clamped to [0, 1], as a handler's own arithmetic can land a hair
+// outside it. NaN is refused: it is no amount of progress, and a receiver
+// refuses it. Mirrors the reference's `wire_progress`.
+func wireProgress(progress float32) (float32, error) {
+	if progress != progress {
+		return 0, errors.New("the handler reported a progress of NaN: progress is a number within [0, 1]")
+	}
+	if progress < 0 {
+		return 0, nil
+	}
+	if progress > 1 {
+		return 1, nil
+	}
+	return progress, nil
 }
 
 // Log emits a log message.
@@ -3884,12 +3888,17 @@ func (e *threadSafeEmitter) EmitLog(level string, class AttributionClass, messag
 	}
 }
 
-func (e *threadSafeEmitter) Progress(progress float32, message string) {
-	frame := NewProgress(e.requestID, progress, message)
+func (e *threadSafeEmitter) Progress(progress float32, message string) error {
+	value, err := wireProgress(progress)
+	if err != nil {
+		return err
+	}
+	frame := NewProgress(e.requestID, value, message)
 	frame.RoutingId = e.routingId
 	if err := e.writer.WriteFrame(frame); err != nil {
 		slog.Error(fmt.Sprintf("Failed to write progress: %v", err))
 	}
+	return nil
 }
 
 // Finish declares this request's terminal status (final progress + message).
@@ -4004,8 +4013,13 @@ func (e *cliStreamEmitter) EmitLog(level string, _ AttributionClass, message str
 	fmt.Fprintf(os.Stderr, "[%s] %s\n", level, message)
 }
 
-func (e *cliStreamEmitter) Progress(progress float32, message string) {
-	fmt.Fprintf(os.Stderr, "[PROGRESS %.0f%%] %s\n", progress*100, message)
+func (e *cliStreamEmitter) Progress(progress float32, message string) error {
+	value, err := wireProgress(progress)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "[PROGRESS %.0f%%] %s\n", value*100, message)
+	return nil
 }
 
 // Finish is a no-op in CLI mode: there is no END frame to carry terminal

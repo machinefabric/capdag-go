@@ -68,8 +68,9 @@ func (m *mockStreamEmitter) EmitLog(level string, class AttributionClass, messag
 	// No-op for tests
 }
 
-func (m *mockStreamEmitter) Progress(progress float32, message string) {
+func (m *mockStreamEmitter) Progress(progress float32, message string) error {
 	// No-op for tests
+	return nil
 }
 
 func (m *mockStreamEmitter) Finish(progress float32, message string) {
@@ -5267,8 +5268,9 @@ func (e *recordingEmitter) Finish(progress float32, message string) {
 func (e *recordingEmitter) EmitLog(level string, class AttributionClass, message string, argUrn *string) {
 	e.logs = append(e.logs, recordedLog{level: level, class: class, message: message, argUrn: argUrn})
 }
-func (e *recordingEmitter) Progress(progress float32, message string) {
+func (e *recordingEmitter) Progress(progress float32, message string) error {
 	e.progress = append(e.progress, recordedProgress{value: progress, message: message})
+	return nil
 }
 
 // TEST7118: finite peer collection preserves source diagnostics instead of

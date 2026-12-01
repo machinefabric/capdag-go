@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -1160,9 +1161,97 @@ func (f *Frame) LogProgress() (float32, bool) {
 		return float32(v), true
 	case int64:
 		return float32(v), true
+	case uint64:
+		return float32(v), true
 	default:
 		return 0, false
 	}
+}
+
+// LogRecord is what a LOG frame says, read by its wire contract: a progress
+// LOG (IsProgress, with Progress and Message), or an attributed diagnostic
+// (Level, Message, Class and ArgUrn). Every receiver reads a LOG through
+// Frame.LogRecord, so each holds a LOG to the same contract. Mirrors the
+// reference's `LogRecord`.
+type LogRecord struct {
+	IsProgress bool
+	// Progress is a progress LOG's value, within [0, 1].
+	Progress float32
+	// Level is "progress" for a progress LOG.
+	Level string
+	// Message is empty for a progress LOG that carries none.
+	Message string
+	Class   AttributionClass
+	ArgUrn  *string
+}
+
+// LogRecord reads this LOG frame by its wire contract. A progress LOG carries
+// a numeric `progress` value within [0, 1] and no attribution, and its message
+// may be empty or absent (read as empty). Any other LOG carries a non-empty
+// level and message, the attribution AttributionClass and AttributionArgUrn
+// read, and no `progress` value. A frame that breaks the contract is refused,
+// and the error names the field, as "a ... LOG ...", for the receiver to name
+// who sent it. Mirrors the reference's `Frame::log_record`.
+func (f *Frame) LogRecord() (LogRecord, error) {
+	if f.FrameType != FrameTypeLog {
+		return LogRecord{}, fmt.Errorf("a %s frame, which is not a LOG", f.FrameType)
+	}
+	level, ok := f.Meta["level"].(string)
+	if !ok {
+		return LogRecord{}, errors.New("a LOG frame with no text level")
+	}
+	if level == "" {
+		return LogRecord{}, errors.New("a LOG frame whose level is empty")
+	}
+	message, messagePresent := f.Meta["message"]
+	if level == "progress" {
+		progress, ok := f.LogProgress()
+		if !ok {
+			return LogRecord{}, fmt.Errorf(
+				"a progress LOG whose `progress` value is %s — level is \"progress\", "+
+					"so a numeric value is required",
+				f.LogProgressSlotDescription())
+		}
+		if !(progress >= 0 && progress <= 1) {
+			return LogRecord{}, fmt.Errorf(
+				"a progress LOG whose `progress` value is %s, outside [0, 1]",
+				strconv.FormatFloat(float64(progress), 'g', -1, 32))
+		}
+		for _, key := range []string{"attribution_class", "arg_urn"} {
+			if _, present := f.Meta[key]; present {
+				return LogRecord{}, fmt.Errorf(
+					"a progress LOG that carries `%s`: progress is never attributed", key)
+			}
+		}
+		text := ""
+		if messagePresent {
+			if text, ok = message.(string); !ok {
+				return LogRecord{}, errors.New(
+					"a progress LOG whose message is not text: a progress LOG's message is text, or absent")
+			}
+		}
+		return LogRecord{IsProgress: true, Progress: progress, Level: level, Message: text}, nil
+	}
+	text, ok := message.(string)
+	if !ok {
+		return LogRecord{}, fmt.Errorf("a LOG at level '%s' with no text message", level)
+	}
+	if text == "" {
+		return LogRecord{}, fmt.Errorf("a LOG at level '%s' whose message is empty", level)
+	}
+	if _, present := f.Meta["progress"]; present {
+		return LogRecord{}, fmt.Errorf(
+			"a LOG at level '%s' that carries a `progress` value: only a progress LOG does", level)
+	}
+	class, err := f.AttributionClass()
+	if err != nil {
+		return LogRecord{}, fmt.Errorf("a LOG at level '%s' with no valid attribution: %w", level, err)
+	}
+	argUrn, err := f.AttributionArgUrn()
+	if err != nil {
+		return LogRecord{}, fmt.Errorf("a LOG at level '%s' with no valid attribution: %w", level, err)
+	}
+	return LogRecord{Level: level, Message: text, Class: class, ArgUrn: argUrn}, nil
 }
 
 // RelayNotifyManifest is the manifest a RelayNotify carries. Every RelayNotify

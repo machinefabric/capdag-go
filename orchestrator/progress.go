@@ -1,5 +1,10 @@
 package orchestrator
 
+import (
+	"fmt"
+	"strconv"
+)
+
 // Progress mapping — ported from Rust's orchestrator/executor.rs.
 //
 // This is the single progress-mapping computation used everywhere progress is
@@ -63,14 +68,46 @@ func (m *ProgressMapper) AsCapProgressFn() CapProgressFn {
 	}
 }
 
-// SubMapper creates a sub-mapper that maps a child range within this mapper's
-// range. For example, if this mapper maps to [0.2, 0.8] (base=0.2, weight=0.6),
-// a sub-mapper with subBase=0.5, subWeight=0.5 maps to [0.5, 0.8] in the
-// parent's coordinate space. Mirrors Rust's ProgressMapper::sub_mapper.
-func (m *ProgressMapper) SubMapper(subBase, subWeight float32) *ProgressMapper {
+// SubMapper creates a sub-mapper over a part of this mapper's range: the part
+// from subBase of it, subWeight long, each a fraction of this range.
+//
+// subBase is clamped to [0, 1], and subWeight to [0, 1] and then to what
+// remains after subBase, so the part always lies within this mapper's range
+// and never reports into a sibling's share. For example, of a mapper over
+// [0.2, 0.8] (base=0.2, weight=0.6), SubMapper(0.5, 0.5) maps to [0.5, 0.8]
+// and SubMapper(0.8, 0.5) to [0.68, 0.8]. A NaN subBase or subWeight is
+// refused with a *ProgressRangeError naming it. Mirrors Rust's
+// ProgressMapper::sub_mapper.
+func (m *ProgressMapper) SubMapper(subBase, subWeight float32) (*ProgressMapper, error) {
+	for _, argument := range []struct {
+		name  string
+		value float32
+	}{{"sub_base", subBase}, {"sub_weight", subWeight}} {
+		if argument.value != argument.value {
+			return nil, &ProgressRangeError{Argument: argument.name, Value: argument.value}
+		}
+	}
+	subBase = clampUnit(subBase)
+	subWeight = clampUnit(subWeight)
+	if remaining := 1 - subBase; subWeight > remaining {
+		subWeight = remaining
+	}
 	return &ProgressMapper{
-		base:   m.base + subBase*m.weight,
+		base:   MapProgress(subBase, m.base, m.weight),
 		weight: subWeight * m.weight,
 		parent: m.parent,
-	}
+	}, nil
+}
+
+// ProgressRangeError is a part of a progress range that names no part of it:
+// the argument of SubMapper that is not a number. Mirrors Rust's
+// ProgressRangeError.
+type ProgressRangeError struct {
+	Argument string
+	Value    float32
+}
+
+func (e *ProgressRangeError) Error() string {
+	return fmt.Sprintf("a progress sub-range's %s is %s, which is not a number",
+		e.Argument, strconv.FormatFloat(float64(e.Value), 'g', -1, 32))
 }

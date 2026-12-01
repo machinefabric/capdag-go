@@ -1,6 +1,8 @@
 package orchestrator
 
 import (
+	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -131,7 +133,10 @@ func Test914_progress_mapper_sub_mapper(t *testing.T) {
 
 	// Sub-mapper maps [0, 1] to the second half of parent's range
 	// sub_base=0.5, sub_weight=0.5 → [0.2 + 0.5*0.6, 0.2 + (0.5+0.5)*0.6] = [0.5, 0.8]
-	sub := mapper.SubMapper(0.5, 0.5)
+	sub, err := mapper.SubMapper(0.5, 0.5)
+	if err != nil {
+		t.Fatal(err)
+	}
 	sub.Report(0.0, "", "sub_start")
 	sub.Report(1.0, "", "sub_end")
 
@@ -143,6 +148,59 @@ func Test914_progress_mapper_sub_mapper(t *testing.T) {
 	}
 	if absF32(reported[1]-0.8) >= 0.001 {
 		t.Errorf("sub 100%% maps to 0.8, got %v", reported[1])
+	}
+}
+
+// TEST7395: a sub-mapper's part is clamped to its parent's range: its start
+// and length each to [0, 1], and its length to what remains after its start,
+// so no part reports outside its parent; a NaN start or length is refused,
+// naming it.
+func Test7395_progress_sub_range_lies_within_its_parent(t *testing.T) {
+	var reported []float32
+	parent := CapProgressFn(func(p float32, _capUrn string, _msg string) {
+		reported = append(reported, p)
+	})
+	// Over [0.2, 0.8].
+	mapper := NewProgressMapper(parent, 0.2, 0.6)
+	inf := float32(math.Inf(1))
+	for _, c := range []struct{ subBase, subWeight, child, expected float32 }{
+		{1.5, 2.0, 0.0, 0.8},
+		{1.5, 2.0, 1.0, 0.8},
+		{-0.5, 0.5, 0.0, 0.2},
+		{-0.5, 0.5, 1.0, 0.5},
+		{0.8, 0.5, 0.0, 0.68},
+		{0.8, 0.5, 1.0, 0.8},
+		{0.5, inf, 1.0, 0.8},
+		{-inf, 0.25, 1.0, 0.35},
+	} {
+		reported = nil
+		sub, err := mapper.SubMapper(c.subBase, c.subWeight)
+		if err != nil {
+			t.Fatalf("SubMapper(%v, %v) refused: %v", c.subBase, c.subWeight, err)
+		}
+		sub.Report(c.child, "", "")
+		got := reported[0]
+		if absF32(got-c.expected) >= 1e-6 {
+			t.Fatalf("SubMapper(%v, %v) maps %v to %v, not %v", c.subBase, c.subWeight, c.child, got, c.expected)
+		}
+		if got < 0.2-1e-6 || got > 0.8+1e-6 {
+			t.Fatalf("%v lies within the parent's [0.2, 0.8]", got)
+		}
+	}
+	nan := float32(math.NaN())
+	for _, c := range []struct {
+		subBase, subWeight float32
+		argument           string
+	}{{nan, 0.5, "sub_base"}, {0.5, nan, "sub_weight"}} {
+		_, err := mapper.SubMapper(c.subBase, c.subWeight)
+		var rangeErr *ProgressRangeError
+		if !errors.As(err, &rangeErr) || rangeErr.Argument != c.argument {
+			t.Fatalf("a NaN %s must be refused, naming it: %v", c.argument, err)
+		}
+		expected := "a progress sub-range's " + c.argument + " is NaN, which is not a number"
+		if err.Error() != expected {
+			t.Fatalf("expected %q, got %q", expected, err.Error())
+		}
 	}
 }
 
