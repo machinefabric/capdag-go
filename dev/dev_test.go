@@ -13,6 +13,8 @@ import (
 
 	"github.com/machinefabric/capdag-go/bifaci"
 	"github.com/machinefabric/capdag-go/cap"
+	"github.com/machinefabric/capdag-go/fabric"
+	"github.com/machinefabric/capdag-go/media"
 	"github.com/machinefabric/capdag-go/urn"
 )
 
@@ -98,14 +100,58 @@ func Test7154_scaffold_writes_a_runnable_project_in_every_language(t *testing.T)
 			t.Fatalf("%s: the entry path was not rendered", language.ID)
 		}
 
-		// The project name reaches the cap it declares, in every language.
-		want := fmt.Sprintf("media:enc=utf8;%s-input", name)
-		if !strings.Contains(sources.String(), want) {
-			t.Fatalf("%s: input media URN is not seeded from the project name", language.ID)
+		// The project name reaches the cap it declares, and the types the cap
+		// names are the fabric's, in every language: prose in, a label set
+		// out, and no type of the project's own.
+		if !strings.Contains(sources.String(), name) {
+			t.Fatalf("%s: the project name does not reach the cap", language.ID)
+		}
+		for _, published := range []string{"media:enc=utf8;text=prose", "media:enc=utf8;label-set"} {
+			if !strings.Contains(sources.String(), published) {
+				t.Fatalf("%s: the cap does not name %s", language.ID, published)
+			}
+		}
+		if strings.Contains(sources.String(), name+"-input") || strings.Contains(sources.String(), name+"-tag") {
+			t.Fatalf("%s: the cap names a media type of the project's own", language.ID)
 		}
 		if strings.Contains(sources.String(), "command=") {
 			t.Fatalf("%s: carries the removed `command=` field", language.ID)
 		}
+	}
+}
+
+// TEST7357: a dev cap names the fabric's types: one naming a media type the
+// host's fabric publishes no definition of is refused, one line for each such
+// shape naming the cap, the URN and the shape; one naming only published types
+// passes.
+func Test7357_a_dev_cap_naming_an_unpublished_type_is_refused(t *testing.T) {
+	registry := fabric.NewForTest()
+	for _, u := range []string{"media:enc=utf8;text=prose", "media:enc=utf8;label-set"} {
+		if err := registry.AddSpec(media.StoredMediaDef{Urn: u, Version: 1, MediaType: "text/plain", Title: u}); err != nil {
+			t.Fatalf("the registry cache holds the test media def %s: %v", u, err)
+		}
+	}
+	capOf := func(text string) *cap.Cap {
+		parsed, err := urn.NewCapUrnFromString(text)
+		if err != nil {
+			t.Fatalf("parsing %s: %v", text, err)
+		}
+		return cap.NewCap(parsed, "Tag", []string{"tag"})
+	}
+	if err := CheckMediaPublished(registry, capOf(`cap:in="media:enc=utf8;text=prose";out="media:enc=utf8;label-set";tag`)); err != nil {
+		t.Fatalf("a cap naming published types passes, got %v", err)
+	}
+
+	nowhere := capOf(`cap:in="media:enc=utf8;nowhere-kind";out="media:enc=utf8;label-set";tag`)
+	var unpublished *UnpublishedMediaError
+	if err := CheckMediaPublished(registry, nowhere); !errors.As(err, &unpublished) {
+		t.Fatalf("a cap naming an unpublished type is refused, got %v", err)
+	}
+	want := fmt.Sprintf(
+		"cap '%s' references media URN 'media:enc=utf8;nowhere-kind', whose shape 'media:enc=utf8;nowhere-kind' is not in manifest v%d",
+		nowhere.Urn.String(), registry.ManifestVersion())
+	if len(unpublished.Lines) != 1 || unpublished.Lines[0] != want {
+		t.Fatalf("the refusal names the cap, the URN and the shape once:\n got %q\nwant [%q]", unpublished.Lines, want)
 	}
 }
 

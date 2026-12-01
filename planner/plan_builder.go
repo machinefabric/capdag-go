@@ -88,7 +88,25 @@ type ArgumentInfo struct {
 	// declares a Stdin source whose URN is tagged-URN-equivalent to the cap
 	// URN's in= spec. Mirrors Rust planner::plan_builder::ArgumentInfo::is_main_input.
 	IsMainInput bool `json:"is_main_input"`
-	Validation  any  `json:"validation,omitempty"`
+	// Validations are the rules a value of the argument meets, one entry per
+	// shape of its media URN: a value is the argument's when it meets some one
+	// entry's. An argument of one kind has one entry. Empty when the
+	// definition of some shape declares neither rules nor a schema: that shape
+	// takes every value, so the argument is unrestricted.
+	Validations []ShapeValidation `json:"validations"`
+}
+
+// ShapeValidation is the rules of one shape of an argument's type: its
+// definition's URN, its validation keys and its JSON schema, each when it
+// declares them.
+type ShapeValidation struct {
+	// MediaUrn is the URN of the shape's media definition.
+	MediaUrn string `json:"media_urn"`
+	// Validation is the definition's validation keys (min, max, min_length,
+	// max_length, pattern, allowed_values, signature), when it declares any.
+	Validation json.RawMessage `json:"validation"`
+	// Schema is the definition's JSON schema, when it declares one.
+	Schema any `json:"schema"`
 }
 
 // StepArgumentRequirements holds argument info for one step of a plan.
@@ -125,19 +143,28 @@ type PlanArgumentRequirements struct {
 	CanExecuteWithoutInput bool `json:"can_execute_without_input"`
 }
 
-// ValidationToJSON converts a MediaValidation to a JSON object, or nil if the
-// validation has no constraints. Mirrors Rust's MachinePlanBuilder::validation_to_json.
-func ValidationToJSON(v *media.MediaValidation) json.RawMessage {
-	if v == nil {
-		return nil
+// ShapeValidations is the rules of each of definitions, the shapes of one
+// argument's type (media.ResolveMediaUrn): none when one of them declares
+// neither rules nor a schema, since that shape takes every value.
+func ShapeValidations(definitions []*media.ResolvedMediaDef) ([]ShapeValidation, error) {
+	validations := make([]ShapeValidation, 0, len(definitions))
+	for _, definition := range definitions {
+		var rules json.RawMessage
+		if definition.Validation != nil && !definition.Validation.IsEmpty() {
+			data, err := json.Marshal(definition.Validation)
+			if err != nil {
+				return nil, fmt.Errorf("the rules of media def '%s' do not serialize: %w", definition.SpecID, err)
+			}
+			rules = data
+		}
+		if rules == nil && definition.Schema == nil {
+			return []ShapeValidation{}, nil
+		}
+		validations = append(validations, ShapeValidation{
+			MediaUrn:   definition.SpecID,
+			Validation: rules,
+			Schema:     definition.Schema,
+		})
 	}
-	if v.Min == nil && v.Max == nil && v.MinLength == nil && v.MaxLength == nil &&
-		v.Pattern == nil && len(v.AllowedValues) == 0 {
-		return nil
-	}
-	data, err := json.Marshal(v)
-	if err != nil {
-		panic("ValidationToJSON: failed to marshal MediaValidation: " + err.Error())
-	}
-	return data
+	return validations, nil
 }

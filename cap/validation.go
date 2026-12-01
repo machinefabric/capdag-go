@@ -2,6 +2,7 @@ package cap
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -20,7 +21,19 @@ type ValidationError struct {
 	ActualType   string
 	ActualValue  interface{}
 	Rule         string
-	Message      string
+	// MediaUrn is the media URN a reference error is about
+	// (UnresolvableMediaUrn, MediaUrnUnavailable).
+	MediaUrn string
+	// Shape is the shape of MediaUrn's base the registry holds no definition
+	// of (UnresolvableMediaUrn).
+	Shape string
+	// Location is where the cap names MediaUrn: "in tag", "out tag",
+	// "argument 'name'", "what argument 'name' accepts", "output 'name'".
+	Location string
+	// Refusals holds each definition's refusal of ActualValue, one for every
+	// shape of the media URN (InvalidArgumentType, InvalidOutputType).
+	Refusals []MediaDefRefusal
+	Message  string
 }
 
 func (e *ValidationError) Error() string {
@@ -56,44 +69,116 @@ func NewUnknownArgumentError(capUrn, argumentName string) *ValidationError {
 	}
 }
 
-// NewInvalidArgumentTypeErrorFromMediaUrn creates an error for invalid argument types using media URNs
-func NewInvalidArgumentTypeErrorFromMediaUrn(capUrn, argumentName, mediaUrn, expectedType, actualType string, actualValue interface{}) *ValidationError {
+// MediaDefRefusalKind says what in a media definition refused a value.
+type MediaDefRefusalKind string
+
+const (
+	// RefusedBySchema: the value does not match the definition's JSON schema
+	// (its own, or its profile's).
+	RefusedBySchema MediaDefRefusalKind = "schema"
+	// RefusedByRule: the value breaks one of the definition's validation
+	// rules.
+	RefusedByRule MediaDefRefusalKind = "rule"
+)
+
+// MediaDefRefusal is why one media definition refuses a value: the
+// definition, and the schema errors or the validation rule the value broke.
+type MediaDefRefusal struct {
+	Kind MediaDefRefusalKind
+	// MediaUrn is the URN of the definition that refused the value.
+	MediaUrn string
+	// SchemaErrors are the schema's errors, for RefusedBySchema.
+	SchemaErrors []string
+	// ValidationRule is the rule the value broke, for RefusedByRule.
+	ValidationRule string
+}
+
+func (r MediaDefRefusal) String() string {
+	switch r.Kind {
+	case RefusedBySchema:
+		return fmt.Sprintf("media def '%s' schema: %s", r.MediaUrn, strings.Join(r.SchemaErrors, ", "))
+	case RefusedByRule:
+		return fmt.Sprintf("media def '%s' rule '%s'", r.MediaUrn, r.ValidationRule)
+	}
+	panic(fmt.Sprintf("MediaDefRefusal of media def '%s' has no kind ('%s')", r.MediaUrn, r.Kind))
+}
+
+func joinRefusals(refusals []MediaDefRefusal) string {
+	texts := make([]string, 0, len(refusals))
+	for _, refusal := range refusals {
+		texts = append(texts, refusal.String())
+	}
+	return strings.Join(texts, "; ")
+}
+
+// NewInvalidArgumentTypeError is the error for a value given an argument that
+// is no value of its type: no definition of a shape of the argument's media
+// URN takes it. refusals holds each definition's refusal, one for every shape.
+func NewInvalidArgumentTypeError(capUrn, argumentName, expectedMediaDef string, actualValue interface{}, refusals []MediaDefRefusal) *ValidationError {
 	return &ValidationError{
 		Type:         "InvalidArgumentType",
 		CapUrn:       capUrn,
 		ArgumentName: argumentName,
-		ExpectedType: expectedType,
-		ActualType:   actualType,
+		ExpectedType: expectedMediaDef,
 		ActualValue:  actualValue,
-		Message:      fmt.Sprintf("Cap '%s' argument '%s' (media URN: %s) expects type '%s' but received '%s' with value: %v", capUrn, argumentName, mediaUrn, expectedType, actualType, actualValue),
+		Refusals:     refusals,
+		Message: fmt.Sprintf("Cap '%s' argument '%s' expects media '%s', and the value %v is a value of none of its definitions: %s",
+			capUrn, argumentName, expectedMediaDef, actualValue, joinRefusals(refusals)),
 	}
 }
 
-// NewInvalidArgumentTypeSchemaError creates an InvalidArgumentType error from
-// schema validation failures (local schema or profile). Mirrors Rust's
-// ValidationError::InvalidArgumentType { schema_errors }.
-func NewInvalidArgumentTypeSchemaError(capUrn, mediaUrn string, actualValue interface{}, schemaErrors []string) *ValidationError {
-	return &ValidationError{
-		Type:         "InvalidArgumentType",
-		CapUrn:       capUrn,
-		ArgumentName: mediaUrn,
-		ExpectedType: mediaUrn,
-		ActualValue:  actualValue,
-		Message: fmt.Sprintf("Cap '%s' argument '%s' failed schema validation: %s with value: %v",
-			capUrn, mediaUrn, strings.Join(schemaErrors, "; "), actualValue),
-	}
-}
-
-// NewInvalidOutputTypeSchemaError creates an InvalidOutputType error from schema
-// validation failures. Mirrors Rust's ValidationError::InvalidOutputType { schema_errors }.
-func NewInvalidOutputTypeSchemaError(capUrn, mediaUrn string, actualValue interface{}, schemaErrors []string) *ValidationError {
+// NewInvalidOutputTypeError is the error for a cap's output that is no value
+// of its type: no definition of a shape of the output's media URN takes it.
+// refusals holds each definition's refusal, one for every shape.
+func NewInvalidOutputTypeError(capUrn, expectedMediaDef string, actualValue interface{}, refusals []MediaDefRefusal) *ValidationError {
 	return &ValidationError{
 		Type:         "InvalidOutputType",
 		CapUrn:       capUrn,
-		ExpectedType: mediaUrn,
+		ExpectedType: expectedMediaDef,
 		ActualValue:  actualValue,
-		Message: fmt.Sprintf("Cap '%s' output '%s' failed schema validation: %s with value: %v",
-			capUrn, mediaUrn, strings.Join(schemaErrors, "; "), actualValue),
+		Refusals:     refusals,
+		Message: fmt.Sprintf("Cap '%s' output expects media '%s', and the value %v is a value of none of its definitions: %s",
+			capUrn, expectedMediaDef, actualValue, joinRefusals(refusals)),
+	}
+}
+
+// NewInvalidMediaDefError is the error for a media URN of the cap, at
+// fieldName, whose definitions could not be had; cause is why
+// (a *media.MediaDefError).
+func NewInvalidMediaDefError(capUrn, fieldName string, cause error) *ValidationError {
+	return &ValidationError{
+		Type:         "InvalidMediaDef",
+		CapUrn:       capUrn,
+		ArgumentName: fieldName,
+		Message:      fmt.Sprintf("Cap '%s' has invalid media_def for '%s': %v", capUrn, fieldName, cause),
+	}
+}
+
+// NewUnresolvableMediaUrnError is the error for a media URN the cap names at
+// location with a shape the registry holds no definition of (XV3).
+func NewUnresolvableMediaUrnError(capUrn, mediaUrn, shape, location string) *ValidationError {
+	return &ValidationError{
+		Type:     "UnresolvableMediaUrn",
+		CapUrn:   capUrn,
+		MediaUrn: mediaUrn,
+		Shape:    shape,
+		Location: location,
+		Message: fmt.Sprintf("Cap '%s' references unresolvable media URN '%s' in %s: no definition is its shape '%s'",
+			capUrn, mediaUrn, location, shape),
+	}
+}
+
+// NewMediaUrnUnavailableError is the error for a media URN the cap names at
+// location whose definition the registry holds and could not give: its fetch
+// was refused or got no answer. cause is the registry's account.
+func NewMediaUrnUnavailableError(capUrn, mediaUrn, location string, cause error) *ValidationError {
+	return &ValidationError{
+		Type:     "MediaUrnUnavailable",
+		CapUrn:   capUrn,
+		MediaUrn: mediaUrn,
+		Location: location,
+		Message: fmt.Sprintf("Cap '%s' references media URN '%s' in %s, whose definition could not be had from the registry: %v",
+			capUrn, mediaUrn, location, cause),
 	}
 }
 
@@ -129,19 +214,6 @@ func SchemaViolations(schema interface{}, value interface{}) []string {
 	return errs
 }
 
-// NewUnresolvableMediaUrnErrorForValidation creates an error for a media URN
-// whose definition could not be resolved in validation. cause is the
-// registry's own account — absent, or a fetch it refused or did not answer —
-// and the message carries it rather than reading every failure as "not found".
-func NewUnresolvableMediaUrnErrorForValidation(capUrn, argumentName, mediaUrn string, cause error) *ValidationError {
-	return &ValidationError{
-		Type:         "UnresolvableMediaUrn",
-		CapUrn:       capUrn,
-		ArgumentName: argumentName,
-		Message:      fmt.Sprintf("Cap '%s' argument '%s' has unresolvable media URN '%s': %v", capUrn, argumentName, mediaUrn, cause),
-	}
-}
-
 // NewMediaValidationFailedError creates an error for media validation failures
 func NewMediaValidationFailedError(capUrn, argumentName, rule string, actualValue interface{}) *ValidationError {
 	return &ValidationError{
@@ -151,30 +223,6 @@ func NewMediaValidationFailedError(capUrn, argumentName, rule string, actualValu
 		Rule:         rule,
 		ActualValue:  actualValue,
 		Message:      fmt.Sprintf("Cap '%s' argument '%s' failed validation rule '%s' with value: %v", capUrn, argumentName, rule, actualValue),
-	}
-}
-
-// NewMediaDefValidationFailedError creates an error for media def validation failures (inherent to semantic type)
-func NewMediaDefValidationFailedError(capUrn, argumentName, mediaUrn, rule string, actualValue interface{}) *ValidationError {
-	return &ValidationError{
-		Type:         "MediaDefValidationFailed",
-		CapUrn:       capUrn,
-		ArgumentName: argumentName,
-		Rule:         rule,
-		ActualValue:  actualValue,
-		Message:      fmt.Sprintf("Cap '%s' argument '%s' failed media def '%s' validation rule '%s' with value: %v", capUrn, argumentName, mediaUrn, rule, actualValue),
-	}
-}
-
-// NewInvalidOutputTypeErrorFromMediaUrn creates an error for invalid output types using media URNs
-func NewInvalidOutputTypeErrorFromMediaUrn(capUrn, mediaUrn, expectedType, actualType string, actualValue interface{}) *ValidationError {
-	return &ValidationError{
-		Type:         "InvalidOutputType",
-		CapUrn:       capUrn,
-		ExpectedType: expectedType,
-		ActualType:   actualType,
-		ActualValue:  actualValue,
-		Message:      fmt.Sprintf("Cap '%s' output (media URN: %s) expects type '%s' but received '%s' with value: %v", capUrn, mediaUrn, expectedType, actualType, actualValue),
 	}
 }
 
@@ -189,17 +237,6 @@ func NewOutputValidationFailedError(capUrn, rule string, actualValue interface{}
 	}
 }
 
-// NewOutputMediaDefValidationFailedError creates an error for output media def validation failures
-func NewOutputMediaDefValidationFailedError(capUrn, mediaUrn, rule string, actualValue interface{}) *ValidationError {
-	return &ValidationError{
-		Type:        "OutputMediaDefValidationFailed",
-		CapUrn:      capUrn,
-		Rule:        rule,
-		ActualValue: actualValue,
-		Message:     fmt.Sprintf("Cap '%s' output failed media def '%s' validation rule '%s' with value: %v", capUrn, mediaUrn, rule, actualValue),
-	}
-}
-
 // NewSchemaValidationFailedError creates an error for schema validation failures
 func NewSchemaValidationFailedError(capUrn, argumentName, details string, actualValue interface{}) *ValidationError {
 	return &ValidationError{
@@ -211,46 +248,22 @@ func NewSchemaValidationFailedError(capUrn, argumentName, details string, actual
 	}
 }
 
-// InputValidator validates arguments against cap input schemas.
-// It mirrors Rust's InputValidator, holding a ProfileSchemaRegistry for
-// profile-URI-based JSON Schema validation.
+// InputValidator validates arguments against cap input schemas: a value is
+// held to the media definitions its URN resolves to, each definition's own
+// JSON schema and its validation keys. A definition's profile URI names where
+// its type is described; it is no rule, and nothing is fetched from it.
 type InputValidator struct {
 	schemaValidator *SchemaValidator
-	schemaRegistry  *media.ProfileSchemaRegistry
 }
 
-// newProfileRegistryOrPanic constructs a ProfileSchemaRegistry, mirroring how
-// Rust's call sites obtain one via ProfileSchemaRegistry::new(). Construction
-// only fails if the cache directory cannot be created, which is an environment
-// fault the reference also surfaces by failing hard.
-func newProfileRegistryOrPanic() *media.ProfileSchemaRegistry {
-	registry, err := media.NewProfileSchemaRegistry()
-	if err != nil {
-		panic(fmt.Sprintf("failed to create profile schema registry: %v", err))
-	}
-	return registry
-}
-
-// NewInputValidator creates a new input validator with a default profile registry.
+// NewInputValidator creates a new input validator.
 func NewInputValidator() *InputValidator {
-	return NewInputValidatorWithRegistry(newProfileRegistryOrPanic())
-}
-
-// NewInputValidatorWithRegistry creates a new input validator with the given
-// profile schema registry (mirrors Rust's InputValidator::new schema_registry param).
-func NewInputValidatorWithRegistry(schemaRegistry *media.ProfileSchemaRegistry) *InputValidator {
-	return &InputValidator{
-		schemaValidator: NewSchemaValidator(),
-		schemaRegistry:  schemaRegistry,
-	}
+	return &InputValidator{schemaValidator: NewSchemaValidator()}
 }
 
 // NewInputValidatorWithSchemaResolver creates a new input validator with schema resolver
 func NewInputValidatorWithSchemaResolver(resolver SchemaResolver) *InputValidator {
-	return &InputValidator{
-		schemaValidator: NewSchemaValidatorWithResolver(resolver),
-		schemaRegistry:  newProfileRegistryOrPanic(),
-	}
+	return &InputValidator{schemaValidator: NewSchemaValidatorWithResolver(resolver)}
 }
 
 // ValidateArguments validates arguments against a cap's input schema
@@ -350,107 +363,96 @@ func (iv *InputValidator) ValidateNamedArguments(cap *Cap, namedArgs []map[strin
 	return nil
 }
 
+// validateSingleArgument holds value to the argument's media URN: the URN
+// resolves to the definition of each shape of its base, and the value is the
+// argument's when some one of them takes it (definitionRefusal). A value none
+// takes is refused once, with each definition's refusal.
 func (iv *InputValidator) validateSingleArgument(cap *Cap, argDef *CapArg, value interface{}, registry media.MediaDefSource) error {
-	// Resolve the media URN. Mirrors Rust's validate_argument_type:
-	// resolve -> local-schema-if-present -> else profile-uri-if-present -> rules.
-	resolved, err := argDef.Resolve(registry)
+	capUrn := cap.UrnString()
+	definitions, err := argDef.Resolve(registry)
 	if err != nil {
-		return NewUnresolvableMediaUrnErrorForValidation(cap.UrnString(), argDef.MediaUrn, argDef.MediaUrn, err)
+		return NewInvalidMediaDefError(capUrn, argDef.MediaUrn, err)
 	}
-
-	// Schema/profile type validation.
-	if err := iv.validateArgumentType(cap, argDef, resolved, value); err != nil {
-		return err
+	refusals, taken, verr := refusalsOfEveryDefinition(capUrn, definitions, value)
+	if verr != nil {
+		return verr
 	}
-
-	// Media def validation rules (inherent to the semantic type).
-	if resolved.Validation != nil {
-		if err := iv.validateMediaDefRules(cap, argDef, resolved, value); err != nil {
-			return err
-		}
+	if taken {
+		return nil
 	}
-
-	return nil
+	return NewInvalidArgumentTypeError(capUrn, argDef.MediaUrn, argDef.MediaUrn, value, refusals)
 }
 
-// validateMediaDefRules validates value against media def's inherent validation rules (first pass)
-func (iv *InputValidator) validateMediaDefRules(cap *Cap, argDef *CapArg, resolved *media.ResolvedMediaDef, value interface{}) error {
-	capUrn := cap.UrnString()
-	mediaUrn := resolved.SpecID
-	rule, err := resolved.Validation.Violation(value)
+// refusalsOfEveryDefinition is each definition's refusal of value, and
+// whether one of definitions takes it. Every definition is judged, so a
+// definition whose rules are malformed is the cap's error (InvalidCapSchema,
+// naming it) whichever definition takes the value.
+func refusalsOfEveryDefinition(capUrn string, definitions []*media.ResolvedMediaDef, value interface{}) ([]MediaDefRefusal, bool, *ValidationError) {
+	var refusals []MediaDefRefusal
+	taken := false
+	for _, definition := range definitions {
+		refusal, verr := definitionRefusal(capUrn, definition, value)
+		if verr != nil {
+			return nil, false, verr
+		}
+		if refusal == nil {
+			taken = true
+			continue
+		}
+		refusals = append(refusals, *refusal)
+	}
+	return refusals, taken, nil
+}
+
+// definitionRefusal is why definition refuses value: nil when it takes it.
+// The value is held to the definition's own JSON schema, then to its
+// validation rules; a definition with neither takes every value. Its profile
+// URI is no rule, and nothing is fetched from it.
+func definitionRefusal(capUrn string, definition *media.ResolvedMediaDef, value interface{}) (*MediaDefRefusal, *ValidationError) {
+	var schemaErrors []string
+	if definition.Schema != nil {
+		schemaErrors = SchemaViolations(definition.Schema, value)
+	}
+	if len(schemaErrors) > 0 {
+		return &MediaDefRefusal{Kind: RefusedBySchema, MediaUrn: definition.SpecID, SchemaErrors: schemaErrors}, nil
+	}
+	if definition.Validation == nil {
+		return nil, nil
+	}
+	// The decision is the media definition's (MediaValidation.Violation).
+	rule, err := definition.Validation.Violation(value)
 	if err != nil {
-		return &ValidationError{
+		return nil, &ValidationError{
 			Type:    "InvalidCapSchema",
 			CapUrn:  capUrn,
-			Message: fmt.Sprintf("%v in media def '%s'", err, mediaUrn),
+			Message: fmt.Sprintf("Cap '%s' has invalid schema: %v in media def '%s'", capUrn, err, definition.SpecID),
 		}
 	}
 	if rule != "" {
-		return NewMediaDefValidationFailedError(capUrn, argDef.MediaUrn, mediaUrn, rule, value)
+		return &MediaDefRefusal{Kind: RefusedByRule, MediaUrn: definition.SpecID, ValidationRule: rule}, nil
 	}
-	return nil
+	return nil, nil
 }
 
-// validateArgumentType mirrors Rust's validate_argument_type: it validates the
-// value against the resolved media def's local schema if present, otherwise
-// against its profile URI via the ProfileSchemaRegistry. A media def with
-// neither a local schema nor a profile URI accepts any JSON value. There is no
-// type-string inference.
-func (iv *InputValidator) validateArgumentType(cap *Cap, argDef *CapArg, resolved *media.ResolvedMediaDef, value interface{}) error {
-	capUrn := cap.UrnString()
-
-	// First, try the local schema from the resolved spec.
-	if resolved.Schema != nil {
-		if errs := SchemaViolations(resolved.Schema, value); len(errs) > 0 {
-			return NewInvalidArgumentTypeSchemaError(capUrn, argDef.MediaUrn, value, errs)
-		}
-		return nil
-	}
-
-	// Otherwise validate against the profile schema via the registry.
-	if resolved.ProfileURI != "" {
-		if errs := iv.schemaRegistry.Validate(resolved.ProfileURI, value); len(errs) > 0 {
-			return NewInvalidArgumentTypeSchemaError(capUrn, argDef.MediaUrn, value, errs)
-		}
-	}
-
-	// No profile or schema means any JSON value is valid for that media type.
-	return nil
-}
-
-// OutputValidator validates output against cap output schemas.
-// Mirrors Rust's OutputValidator, holding a ProfileSchemaRegistry.
+// OutputValidator validates output against cap output schemas, as
+// InputValidator validates an argument's value.
 type OutputValidator struct {
 	schemaValidator *SchemaValidator
-	schemaRegistry  *media.ProfileSchemaRegistry
 }
 
-// NewOutputValidator creates a new output validator with a default profile registry.
+// NewOutputValidator creates a new output validator.
 func NewOutputValidator() *OutputValidator {
-	return NewOutputValidatorWithRegistry(newProfileRegistryOrPanic())
-}
-
-// NewOutputValidatorWithRegistry creates a new output validator with the given
-// profile schema registry (mirrors Rust's OutputValidator::new schema_registry param).
-func NewOutputValidatorWithRegistry(schemaRegistry *media.ProfileSchemaRegistry) *OutputValidator {
-	return &OutputValidator{
-		schemaValidator: NewSchemaValidator(),
-		schemaRegistry:  schemaRegistry,
-	}
+	return &OutputValidator{schemaValidator: NewSchemaValidator()}
 }
 
 // NewOutputValidatorWithSchemaResolver creates a new output validator with schema resolver
 func NewOutputValidatorWithSchemaResolver(resolver SchemaResolver) *OutputValidator {
-	return &OutputValidator{
-		schemaValidator: NewSchemaValidatorWithResolver(resolver),
-		schemaRegistry:  newProfileRegistryOrPanic(),
-	}
+	return &OutputValidator{schemaValidator: NewSchemaValidatorWithResolver(resolver)}
 }
 
-// ValidateOutput validates output against a cap's output schema
-// Two-pass validation:
-// 1. Type validation + media def validation rules (inherent to semantic type)
-// 2. Output-level validation rules (context-specific)
+// ValidateOutput holds output to the cap's main output's media URN, as an
+// argument's value is held to its URN: it is the output's when the definition
+// of some shape of the URN's base takes it.
 func (ov *OutputValidator) ValidateOutput(cap *Cap, output interface{}, registry media.MediaDefSource) error {
 	capUrn := cap.UrnString()
 
@@ -463,70 +465,18 @@ func (ov *OutputValidator) ValidateOutput(cap *Cap, output interface{}, registry
 			Message: fmt.Sprintf("Cap '%s' has no output definition specified", capUrn),
 		}
 	}
-
-	// Resolve the media URN
-	resolved, err := outputDef.Resolve(registry)
+	definitions, err := outputDef.Resolve(registry)
 	if err != nil {
-		return &ValidationError{
-			Type:    "UnresolvableMediaUrn",
-			CapUrn:  capUrn,
-			Message: fmt.Sprintf("Cap '%s' output has unresolvable media URN '%s'", capUrn, outputDef.MediaUrn),
-		}
+		return NewInvalidMediaDefError(capUrn, "output", err)
 	}
-
-	// Type validation (local schema or profile via registry)
-	if err := ov.validateOutputType(cap, outputDef, resolved, output); err != nil {
-		return err
+	refusals, taken, verr := refusalsOfEveryDefinition(capUrn, definitions, output)
+	if verr != nil {
+		return verr
 	}
-
-	// Media def validation rules (inherent to the semantic type)
-	if resolved.Validation != nil {
-		if err := ov.validateOutputMediaDefRules(cap, resolved, output); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// validateOutputMediaDefRules validates output against media def's inherent validation rules (first pass)
-func (ov *OutputValidator) validateOutputMediaDefRules(cap *Cap, resolved *media.ResolvedMediaDef, value interface{}) error {
-	capUrn := cap.UrnString()
-	mediaUrn := resolved.SpecID
-	rule, err := resolved.Validation.Violation(value)
-	if err != nil {
-		return &ValidationError{
-			Type:    "InvalidCapSchema",
-			CapUrn:  capUrn,
-			Message: fmt.Sprintf("%v in media def '%s'", err, mediaUrn),
-		}
-	}
-	if rule != "" {
-		return NewOutputMediaDefValidationFailedError(capUrn, mediaUrn, rule, value)
-	}
-	return nil
-}
-
-// validateOutputType mirrors Rust's validate_output_type: local schema if
-// present, otherwise profile URI via the ProfileSchemaRegistry; a media def with
-// neither accepts any JSON value.
-func (ov *OutputValidator) validateOutputType(cap *Cap, outputDef *CapOutput, resolved *media.ResolvedMediaDef, value interface{}) error {
-	capUrn := cap.UrnString()
-
-	if resolved.Schema != nil {
-		if errs := SchemaViolations(resolved.Schema, value); len(errs) > 0 {
-			return NewInvalidOutputTypeSchemaError(capUrn, outputDef.MediaUrn, value, errs)
-		}
+	if taken {
 		return nil
 	}
-
-	if resolved.ProfileURI != "" {
-		if errs := ov.schemaRegistry.Validate(resolved.ProfileURI, value); len(errs) > 0 {
-			return NewInvalidOutputTypeSchemaError(capUrn, outputDef.MediaUrn, value, errs)
-		}
-	}
-
-	return nil
+	return NewInvalidOutputTypeError(capUrn, outputDef.MediaUrn, output, refusals)
 }
 
 // CapValidationCoordinator provides centralized validation coordination
@@ -536,15 +486,12 @@ type CapValidationCoordinator struct {
 	outputValidator *OutputValidator
 }
 
-// NewCapValidationCoordinator creates a new validation coordinator. Both the
-// input and output validators share a single profile schema registry, mirroring
-// Rust where one Arc<ProfileSchemaRegistry> is threaded into both.
+// NewCapValidationCoordinator creates a new validation coordinator.
 func NewCapValidationCoordinator() *CapValidationCoordinator {
-	registry := newProfileRegistryOrPanic()
 	return &CapValidationCoordinator{
 		caps:            make(map[string]*Cap),
-		inputValidator:  NewInputValidatorWithRegistry(registry),
-		outputValidator: NewOutputValidatorWithRegistry(registry),
+		inputValidator:  NewInputValidator(),
+		outputValidator: NewOutputValidator(),
 	}
 }
 
@@ -596,11 +543,7 @@ func (cvc *CapValidationCoordinator) ValidateCapSchema(cap *Cap, registry media.
 		// Validate output media URN if present
 		for i := range cap.Outputs {
 			if _, err := cap.Outputs[i].Resolve(registry); err != nil {
-				return &ValidationError{
-					Type:    "InvalidCapSchema",
-					CapUrn:  capUrn,
-					Message: fmt.Sprintf("Cap '%s' output has unresolvable media URN '%s'", capUrn, cap.Outputs[i].MediaUrn),
-				}
+				return NewInvalidMediaDefError(capUrn, fmt.Sprintf("output '%s'", cap.Outputs[i].Name), err)
 			}
 		}
 		return nil
@@ -617,30 +560,19 @@ func (cvc *CapValidationCoordinator) ValidateCapSchema(cap *Cap, registry media.
 		}
 	}
 
-	// Validate that all argument media URNs can be resolved
+	// Every argument's media URN resolves to the definition of each shape of
+	// its base.
 	for _, arg := range args {
 		if _, err := arg.Resolve(registry); err != nil {
-			argType := "optional"
-			if arg.Required {
-				argType = "required"
-			}
-			return &ValidationError{
-				Type:         "InvalidCapSchema",
-				CapUrn:       capUrn,
-				ArgumentName: arg.MediaUrn,
-				Message:      fmt.Sprintf("Cap '%s' %s argument '%s' has unresolvable media URN", capUrn, argType, arg.MediaUrn),
-			}
+			return NewInvalidMediaDefError(capUrn, arg.MediaUrn, err)
 		}
 	}
 
-	// Validate every output's media URN
+	// Every output's media URN resolves to the definition of each shape of its
+	// base.
 	for i := range cap.Outputs {
 		if _, err := cap.Outputs[i].Resolve(registry); err != nil {
-			return &ValidationError{
-				Type:    "InvalidCapSchema",
-				CapUrn:  capUrn,
-				Message: fmt.Sprintf("Cap '%s' output has unresolvable media URN '%s'", capUrn, cap.Outputs[i].MediaUrn),
-			}
+			return NewInvalidMediaDefError(capUrn, fmt.Sprintf("output '%s'", cap.Outputs[i].Name), err)
 		}
 	}
 
@@ -1122,5 +1054,53 @@ func capArgRuleBroken(cap *Cap) *ValidationError {
 		flagSet[fe.flag] = fe.mediaUrn
 	}
 
+	return nil
+}
+
+// ValidateMediaUrnReferences is XV3: every media URN a cap names resolves: its
+// in and out tags, every argument's media URN and the URN it accepts, and every
+// output's media URN. A URN resolves to the definition of each shape of its
+// base (media.ResolveMediaUrn); one with a shape the registry holds no
+// definition of is UnresolvableMediaUrn, naming the shape, and one whose
+// definition the registry holds and could not give is MediaUrnUnavailable.
+//
+// The definitions come from the registry's in-memory and disk cache, or are
+// fetched from the registry (blocked by its offline flag if set).
+func ValidateMediaUrnReferences(cap *Cap, registry media.MediaDefSource) error {
+	capUrn := cap.UrnString()
+	type reference struct{ location, mediaUrn string }
+	references := []reference{
+		{"in tag", cap.Urn.InSpec()},
+		{"out tag", cap.Urn.OutSpec()},
+	}
+	for _, arg := range cap.GetArgs() {
+		references = append(references, reference{fmt.Sprintf("argument '%s'", arg.Name), arg.MediaUrn})
+		if accepted := arg.AcceptedUrn(); accepted != arg.MediaUrn {
+			references = append(references, reference{fmt.Sprintf("what argument '%s' accepts", arg.Name), accepted})
+		}
+	}
+	for _, output := range cap.GetOutputs() {
+		references = append(references, reference{fmt.Sprintf("output '%s'", output.Name), output.MediaUrn})
+	}
+
+	// Each media URN resolves to the definition of each shape of its base.
+	for _, ref := range references {
+		_, err := media.ResolveMediaUrn(ref.mediaUrn, registry)
+		if err == nil {
+			continue
+		}
+		var defErr *media.MediaDefError
+		if !errors.As(err, &defErr) {
+			panic(fmt.Sprintf("media.ResolveMediaUrn('%s') failed with %T, not a *media.MediaDefError: %v", ref.mediaUrn, err, err))
+		}
+		switch defErr.Kind {
+		case media.MediaDefUnresolvable:
+			return NewUnresolvableMediaUrnError(capUrn, ref.mediaUrn, defErr.Shape, ref.location)
+		case media.MediaDefUnavailable:
+			return NewMediaUrnUnavailableError(capUrn, ref.mediaUrn, ref.location, defErr.Err)
+		default:
+			return NewInvalidMediaDefError(capUrn, ref.location, err)
+		}
+	}
 	return nil
 }

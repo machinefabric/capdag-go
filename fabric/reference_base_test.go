@@ -209,3 +209,25 @@ func Test7351_AShapeTheManifestLacksIsRefusedByName(t *testing.T) {
 	_, err = r.GetCachedCap(capKey)
 	require.Error(t, err, "the cap is not held")
 }
+
+// TEST8511: a media URN naming a set of values resolves, from the cache, to the definition of each shape of its base, in the shapes' order, and is titled by each joined with " or ", as the publisher titles a cap side; a URN naming one kind is titled by its one definition, and a URN with a shape the registry holds no definition of has no title.
+func Test8511_ASetOfValuesIsTitledByEachShape(t *testing.T) {
+	r, capKey, _, _ := setProbeRegistry(t, referenceProse, referencePipRequirements, referenceJSON)
+	_, err := r.GetCap(capKey)
+	require.NoError(t, err)
+	defs, err := r.GetCachedShapeDefs(referenceTextContent)
+	require.NoError(t, err)
+	urns := make([]string, 0, len(defs))
+	for _, def := range defs {
+		urns = append(urns, def.Urn)
+	}
+	assert.Equal(t, []string{referencePipRequirements, referenceProse}, urns)
+	title, err := r.GetCachedMediaTitle(referenceTextContent)
+	require.NoError(t, err)
+	assert.Equal(t, "Pip Requirements or Prose", title)
+	title, err = r.GetCachedMediaTitle(referenceProse)
+	require.NoError(t, err)
+	assert.Equal(t, "Prose", title)
+	_, err = r.GetCachedMediaTitle("media:enc=utf8;text=prose|absent-kind")
+	assert.Error(t, err, "a shape with no definition has no title")
+}

@@ -23,6 +23,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -267,7 +268,8 @@ func cmdDevInstall(args []string, g globals) error {
 		return failed("the cartridge's manifest could not be read", err.Error())
 	}
 	// A dev cartridge may declare caps the fabric does not know, but none of
-	// its aliases may mean another cap upstream.
+	// its aliases may mean another cap upstream, and the types its caps name
+	// are the fabric's: each must be published there before it is installed.
 	r, err := registry()
 	if err != nil {
 		return err
@@ -279,6 +281,9 @@ func cmdDevInstall(args []string, g globals) error {
 				return failed("the cartridge's caps conflict with the fabric", err.Error())
 			}
 		}
+	}
+	if err := checkDevMediaPublished(r, manifest); err != nil {
+		return err
 	}
 	root, err := userCartridgeDir()
 	if err != nil {
@@ -305,6 +310,31 @@ func cmdDevInstall(args []string, g globals) error {
 	}
 	fmt.Println(versionDir)
 	return nil
+}
+
+// checkDevMediaPublished refuses dev caps that name media the host's fabric
+// publishes no definition of, one line for each such shape of every cap,
+// before anything is installed.
+func checkDevMediaPublished(r *fabric.FabricRegistry, manifest *bifaci.CapManifest) error {
+	var lines []string
+	for _, group := range manifest.CapGroups {
+		for i := range group.Caps {
+			err := dev.CheckMediaPublished(r, &group.Caps[i])
+			var unpublished *dev.UnpublishedMediaError
+			switch {
+			case err == nil:
+			case errors.As(err, &unpublished):
+				lines = append(lines, unpublished.Lines...)
+			default:
+				return failed(err.Error())
+			}
+		}
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	return &cliError{problem: strings.Join(lines, "\n"),
+		hint: "a type a cartridge names is published in the fabric first; name a published type", exit: 1}
 }
 
 func cmdInfo(args []string, g globals) error {

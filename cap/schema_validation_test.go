@@ -668,23 +668,19 @@ func Test6317_MediaUrnResolutionWithRegistry(t *testing.T) {
 		}
 	}
 
-	resolved, err := media.ResolveMediaUrn(media.MediaString, registry)
-	require.NoError(t, err)
+	resolved := oneDefinition(t)(media.ResolveMediaUrn(media.MediaString, registry))
 	assert.Equal(t, "text/plain", resolved.MediaType)
 	assert.Equal(t, media.ProfileStr, resolved.ProfileURI)
 
-	resolved, err = media.ResolveMediaUrn(media.MediaInteger, registry)
-	require.NoError(t, err)
+	resolved = oneDefinition(t)(media.ResolveMediaUrn(media.MediaInteger, registry))
 	assert.Equal(t, "text/plain", resolved.MediaType)
 	assert.Equal(t, media.ProfileInt, resolved.ProfileURI)
 
-	resolved, err = media.ResolveMediaUrn(standard.MediaJSON, registry)
-	require.NoError(t, err)
+	resolved = oneDefinition(t)(media.ResolveMediaUrn(standard.MediaJSON, registry))
 	assert.Equal(t, "application/json", resolved.MediaType)
 	assert.Equal(t, media.ProfileObj, resolved.ProfileURI)
 
-	resolved, err = media.ResolveMediaUrn(media.MediaIdentity, registry)
-	require.NoError(t, err)
+	resolved = oneDefinition(t)(media.ResolveMediaUrn(media.MediaIdentity, registry))
 	assert.Equal(t, "application/octet-stream", resolved.MediaType)
 	assert.False(t, resolved.HasEncoding(), "media: identity carries no enc= tag")
 }
@@ -708,19 +704,17 @@ func Test6320_CustomMediaUrnResolution(t *testing.T) {
 	}
 
 	// Resolution
-	resolved, err := media.ResolveMediaUrn("media:custom;enc=utf8", registry)
-	require.NoError(t, err)
+	resolved := oneDefinition(t)(media.ResolveMediaUrn("media:custom;enc=utf8", registry))
 	assert.Equal(t, "text/html", resolved.MediaType)
 	assert.Equal(t, "https://example.com/schema/html", resolved.ProfileURI)
 
 	// Object form resolution with schema
-	resolved, err = media.ResolveMediaUrn("media:complex;enc=utf8;record", registry)
-	require.NoError(t, err)
+	resolved = oneDefinition(t)(media.ResolveMediaUrn("media:complex;enc=utf8;record", registry))
 	assert.Equal(t, "application/json", resolved.MediaType)
 	assert.NotNil(t, resolved.Schema)
 
 	// Unknown media URN should fail
-	_, err = media.ResolveMediaUrn("media:unknown", registry)
+	_, err := media.ResolveMediaUrn("media:unknown", registry)
 	assert.Error(t, err)
 }
 

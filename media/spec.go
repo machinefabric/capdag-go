@@ -190,8 +190,10 @@ func NewMediaDefWithSchema(urn, mediaType, profileURI string, schema interface{}
 	}
 }
 
-// ResolvedMediaDef represents a fully resolved media def with all fields populated
+// ResolvedMediaDef is a published media definition, as a lookup of a media
+// URN gives it (ResolveMediaUrn gives one for each shape of the URN's base).
 type ResolvedMediaDef struct {
+	// SpecID is the URN of the definition: the shape it was resolved for.
 	SpecID      string
 	MediaType   string
 	ProfileURI  string
@@ -344,11 +346,37 @@ func (r *ResolvedMediaDef) String() string {
 	return r.MediaType
 }
 
-// MediaDefError represents an error in media def operations
+// MediaDefErrorKind says what kind of failure a MediaDefError is.
+type MediaDefErrorKind string
+
+const (
+	// MediaDefUnresolvable: the registry holds no definition of Shape, a
+	// shape of the base of MediaUrn; Err is the registry's account.
+	MediaDefUnresolvable MediaDefErrorKind = "unresolvable_media_urn"
+	// MediaDefMalformed: MediaUrn does not parse; Err says why.
+	MediaDefMalformed MediaDefErrorKind = "malformed_media_urn"
+	// MediaDefUnavailable: the registry holds the definition and it could not
+	// be had from it: its fetch was refused or got no answer. Err is the
+	// registry's account.
+	MediaDefUnavailable MediaDefErrorKind = "unavailable"
+	// MediaDefDuplicate: MediaUrn appears more than once in a media_defs array.
+	MediaDefDuplicate MediaDefErrorKind = "duplicate_media_urn"
+	// MediaDefAliasName: an alias name is not one (Message says why).
+	MediaDefAliasName MediaDefErrorKind = "alias_name"
+)
+
+// MediaDefError is a failure of a media def operation: Kind says which.
 type MediaDefError struct {
+	Kind MediaDefErrorKind
+	// MediaUrn is the media URN the failure is about, as it was given.
+	MediaUrn string
+	// Shape is the shape of MediaUrn's base the registry holds no definition
+	// of, for MediaDefUnresolvable.
+	Shape   string
 	Message string
-	// Err is the registry's own account, when it gave none: absent, or a
-	// fetch it refused or did not answer — the caller tells which from it.
+	// Err is the account of the failure: the registry's, for
+	// MediaDefUnresolvable and MediaDefUnavailable; the parser's, for
+	// MediaDefMalformed.
 	Err error
 }
 
@@ -356,26 +384,31 @@ func (e *MediaDefError) Error() string {
 	return e.Message
 }
 
-// Unwrap is the registry's account of why it gave no definition.
+// Unwrap is the account of the failure.
 func (e *MediaDefError) Unwrap() error { return e.Err }
 
-var (
-	ErrUnresolvableMediaUrn = &MediaDefError{Message: "media URN cannot be resolved"}
-	ErrInvalidMediaUrn      = &MediaDefError{Message: "invalid media URN - must start with 'media:'"}
-	ErrDuplicateMediaUrn    = &MediaDefError{Message: "duplicate media URN in media_defs array"}
-)
+// Absence is implemented by an error a MediaDefSource gives that can say
+// whether it is the source's answer that it holds no definition of what was
+// asked (HoldsNone), rather than a failure to ask it: a refused fetch, or one
+// that got no answer.
+type Absence interface {
+	HoldsNone() bool
+}
 
-// NewUnresolvableMediaUrnError creates an error for unresolvable media URNs
-func NewUnresolvableMediaUrnError(mediaUrn string) error {
-	return &MediaDefError{
-		Message: fmt.Sprintf("media URN '%s' cannot be resolved - not found in registry", mediaUrn),
-	}
+// HoldsNone reports whether err, an error a MediaDefSource gave, is its answer
+// that it holds no such definition: the first error in err's chain that is an
+// Absence says so. An error with no Absence in its chain is not that answer.
+func HoldsNone(err error) bool {
+	var absence Absence
+	return errors.As(err, &absence) && absence.HoldsNone()
 }
 
 // NewDuplicateMediaUrnError creates an error for duplicate URNs in media_defs
 func NewDuplicateMediaUrnError(mediaUrn string) error {
 	return &MediaDefError{
-		Message: fmt.Sprintf("duplicate media URN '%s' in media_defs array", mediaUrn),
+		Kind:     MediaDefDuplicate,
+		MediaUrn: mediaUrn,
+		Message:  fmt.Sprintf("duplicate media URN '%s' in media_defs array", mediaUrn),
 	}
 }
 
@@ -391,59 +424,79 @@ func ValidateNoMediaDefDuplicates(mediaDefs []MediaDef) error {
 	return nil
 }
 
-// ResolveMediaUrn resolves a media URN to a ResolvedMediaDef via the registry.
+// ResolveMediaUrn resolves a media URN a cap names to the definitions it is
+// held with: the definition of each shape of its base, in the shapes' order.
 //
-// This is the SINGLE resolution path for all media URN lookups.
+// This is the single resolution path for every lookup of a cap's media URN.
+// The base sets aside every tag that lets its key be absent (`!k`, `?k`,
+// `k=a|b|!`), and a base naming a set of values at a key names one kind for
+// each value, so `media:enc=utf8;text=prose|pip-requirements;!ext` resolves to
+// the prose definition and the pip requirements definition, and a URN naming
+// one kind to its one definition. Each ResolvedMediaDef carries its
+// definition's URN. A value of the URN is a value of some one of them.
 //
-// Arguments:
-//   - mediaUrn: The media URN to resolve (e.g., "media:enc=utf8")
-//   - registry: The FabricRegistry for spec lookups
+// The definitions come from the registry's in-memory and disk cache, or are
+// fetched from the registry (blocked by its offline flag if set).
 //
-// Returns:
-//   - ResolvedMediaDef if found
-//   - Error if media URN cannot be resolved
-func ResolveMediaUrn(mediaUrn string, registry MediaDefSource) (*ResolvedMediaDef, error) {
-	if !strings.HasPrefix(mediaUrn, "media:") {
-		return nil, ErrInvalidMediaUrn
-	}
-
+// Errors: a *MediaDefError whose Kind is MediaDefUnresolvable names the shape
+// the registry holds no definition of, MediaDefUnavailable says why a
+// definition it holds could not be fetched, and MediaDefMalformed that the URN
+// does not parse.
+func ResolveMediaUrn(mediaUrn string, registry MediaDefSource) ([]*ResolvedMediaDef, error) {
 	if registry == nil {
-		return nil, &MediaDefError{
-			Message: fmt.Sprintf("cannot resolve media URN '%s' - no registry provided", mediaUrn),
-		}
+		panic(fmt.Sprintf("ResolveMediaUrn('%s') was given no registry", mediaUrn))
 	}
-
-	// The registry's own error says whether it holds no such definition or
-	// could not be asked (a refused fetch, one that got no answer); it is
-	// carried as it is, never read as "not found".
-	storedSpec, err := registry.GetMediaDef(mediaUrn)
+	parsed, err := urn.NewMediaUrnFromString(mediaUrn)
 	if err != nil {
 		return nil, &MediaDefError{
-			Message: fmt.Sprintf("cannot resolve media URN '%s' via the registry: %v", mediaUrn, err),
-			Err:     err,
+			Kind:     MediaDefMalformed,
+			MediaUrn: mediaUrn,
+			Message:  fmt.Sprintf("media URN '%s' does not parse: %v", mediaUrn, err),
+			Err:      err,
 		}
 	}
-	return &ResolvedMediaDef{
-		SpecID:        mediaUrn,
-		MediaType:     storedSpec.MediaType,
-		ProfileURI:    storedSpec.ProfileURI,
-		Schema:        storedSpec.Schema,
-		Title:         storedSpec.Title,
-		Description:   storedSpec.Description,
-		Documentation: storedSpec.Documentation,
-		Dims:          storedSpec.Dims,
-		Validation:    storedSpec.Validation,
-		Metadata:      storedSpec.Metadata,
-		Extensions:    storedSpec.Extensions,
-	}, nil
+	var definitions []*ResolvedMediaDef
+	for _, shape := range parsed.ReferenceBase().Splits() {
+		shapeText := shape.String()
+		// The registry's own error says whether it holds no such definition
+		// or could not be asked (a refused fetch, one that got no answer); it
+		// is carried as it is, never read as "not found".
+		stored, err := registry.GetMediaDef(shapeText)
+		if err != nil {
+			if HoldsNone(err) {
+				return nil, &MediaDefError{
+					Kind:     MediaDefUnresolvable,
+					MediaUrn: mediaUrn,
+					Shape:    shapeText,
+					Message:  fmt.Sprintf("media URN '%s' has no definition of its shape '%s': %v", mediaUrn, shapeText, err),
+					Err:      err,
+				}
+			}
+			return nil, &MediaDefError{
+				Kind:     MediaDefUnavailable,
+				MediaUrn: mediaUrn,
+				Message:  fmt.Sprintf("media URN '%s' could not be had from the registry: %v", mediaUrn, err),
+				Err:      err,
+			}
+		}
+		definitions = append(definitions, stored.Resolved())
+	}
+	return definitions, nil
 }
 
-// GetMediaDefFromCapUrn extracts media def from a CapUrn using the 'out' tag
-// The 'out' tag contains a media URN
-func GetMediaDefFromCapUrn(urn *urn.CapUrn, registry MediaDefSource) (*ResolvedMediaDef, error) {
-	outUrn := urn.OutSpec()
-	if outUrn == "" {
-		return nil, errors.New("no 'out' tag found in cap URN")
+// Resolved is the definition as a lookup of a media URN gives it.
+func (s *StoredMediaDef) Resolved() *ResolvedMediaDef {
+	return &ResolvedMediaDef{
+		SpecID:        s.Urn,
+		MediaType:     s.MediaType,
+		ProfileURI:    s.ProfileURI,
+		Schema:        s.Schema,
+		Title:         s.Title,
+		Description:   s.Description,
+		Documentation: s.Documentation,
+		Dims:          s.Dims,
+		Validation:    s.Validation,
+		Metadata:      s.Metadata,
+		Extensions:    s.Extensions,
 	}
-	return ResolveMediaUrn(outUrn, registry)
 }

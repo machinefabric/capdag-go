@@ -453,6 +453,43 @@ func Test12738_a_constant_is_bound_and_validated(t *testing.T) {
 	assert.False(t, equivalentNotation(t, "[(path, window=20) -> compare -> r]", "[path -> compare -> r]"))
 }
 
+// TEST7354: a constant for an arg whose type names a set of values is held to the definition of each shape: it is bound when one of them takes it, and refused, naming each definition, when none does.
+func Test7354_a_constant_of_a_set_of_values_is_held_to_a_shapes_definition(t *testing.T) {
+	const (
+		sizeMedia  = "media:enc=utf8;size=large|small"
+		smallMedia = "media:enc=utf8;size=small"
+		largeMedia = "media:enc=utf8;size=large"
+	)
+	measure := definition(
+		fmt.Sprintf(`cap:in="%s";measure;out="%s"`, seriesMedia, noteMedia),
+		"measure",
+		[]cap.CapArg{stdinArg(seriesMedia, "series"), flagArg(sizeMedia, "size")},
+		[]cap.CapOutput{outputOf(noteMedia, "note", "A note")},
+	)
+	registry := fabric.NewForTest()
+	registry.AddCapsToCache([]*cap.Cap{measure})
+	maxLength, minLength := 3, 10
+	require.NoError(t, registry.AddSpec(mediaDef(smallMedia, &media.MediaValidation{MaxLength: &maxLength}, nil)))
+	require.NoError(t, registry.AddSpec(mediaDef(largeMedia, &media.MediaValidation{MinLength: &minLength}, nil)))
+	header := fmt.Sprintf(`[measure cap:in="%s";measure;out="%s"]`, seriesMedia, noteMedia)
+	parsed := func(size string) *MachineParseError {
+		_, err := ParseMachine(fmt.Sprintf(`%s[(path, size="%s") -> measure -> note]`, header, size), registry)
+		return err
+	}
+	assert.Nil(t, parsed("ab"), "a size the small definition takes")
+	assert.Nil(t, parsed("abcdefghijk"), "a size the large definition takes")
+	refused := parsed("abcdef")
+	require.NotNil(t, refused, "a size neither definition takes must be refused")
+	require.NotNil(t, refused.Abstraction, "%v", refused)
+	assert.Equal(t, ErrAbstractionConstantFailsValidation, refused.Abstraction.Kind)
+	reason := refused.Abstraction.Message
+	assert.Contains(t, reason, "arg 'size' refuses the constant")
+	assert.Contains(t, reason, "media def '"+smallMedia+"'", "each definition is named")
+	assert.Contains(t, reason, "media def '"+largeMedia+"'", "each definition is named")
+	assert.Contains(t, reason, "maximum length 3")
+	assert.Contains(t, reason, "minimum length 10")
+}
+
 // TEST12739: the outputs a wiring takes. An unnamed target takes the step's
 // main output, a named one the output of that name; one that is not taken is
 // discarded; a sink takes none and a source is given nothing.

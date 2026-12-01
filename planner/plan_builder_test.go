@@ -71,23 +71,60 @@ func Test6645_argument_resolution_string_representations(t *testing.T) {
 		"a name that is not a resolution is refused")
 }
 
-// TEST765: Tests validation_to_json() returns None for empty validation constraints Verifies that default MediaValidation with no constraints produces JSON None
-func Test765_validation_to_json_empty(t *testing.T) {
-	validation := &media.MediaValidation{}
-	result := ValidationToJSON(validation)
-	assert.Nil(t, result, "Empty validation should return nil")
+// shape is a resolved definition of urn with the given rules and schema.
+func shape(urn string, validation *media.MediaValidation, schema any) *media.ResolvedMediaDef {
+	return &media.ResolvedMediaDef{
+		SpecID:     urn,
+		MediaType:  "text/plain",
+		Schema:     schema,
+		Validation: validation,
+	}
 }
 
-// TEST766: Tests validation_to_json() converts MediaValidation with constraints to JSON Verifies that min/max validation rules are correctly serialized as JSON fields
-func Test766_validation_to_json_with_constraints(t *testing.T) {
+// TEST765: rules with no constraint are no rules: a definition declaring empty validation and no schema leaves the argument unrestricted
+func Test765_shape_validations_empty(t *testing.T) {
+	validations, err := ShapeValidations([]*media.ResolvedMediaDef{shape("media:integer", &media.MediaValidation{}, nil)})
+	require.NoError(t, err)
+	assert.Empty(t, validations, "empty rules restrict nothing")
+}
+
+// TEST766: a definition's rules are the argument's one entry, named by the definition, its keys serialized as JSON fields
+func Test766_shape_validations_with_constraints(t *testing.T) {
 	min := 50.0
 	max := 2000.0
-	validation := &media.MediaValidation{Min: &min, Max: &max}
-	result := ValidationToJSON(validation)
-	require.NotNil(t, result, "Validation with constraints should return non-nil")
-	s := string(result)
-	assert.Contains(t, s, "50")
-	assert.Contains(t, s, "2000")
+	validations, err := ShapeValidations([]*media.ResolvedMediaDef{shape("media:integer", &media.MediaValidation{Min: &min, Max: &max}, nil)})
+	require.NoError(t, err)
+	require.Len(t, validations, 1)
+	assert.Equal(t, "media:integer", validations[0].MediaUrn)
+	require.NotNil(t, validations[0].Validation, "the rules are carried")
+	var rules map[string]any
+	require.NoError(t, json.Unmarshal(validations[0].Validation, &rules))
+	assert.Equal(t, 50.0, rules["min"])
+	assert.Equal(t, 2000.0, rules["max"])
+	assert.Nil(t, validations[0].Schema)
+}
+
+// TEST8512: an argument whose type names a set of values carries the rules of each shape, each named by its definition, the schema among them; when one shape's definition declares no rules, that shape takes every value and the argument carries none
+func Test8512_shape_validations_of_a_set_of_values(t *testing.T) {
+	maxLength := 3
+	small := shape("media:enc=utf8;size=small", &media.MediaValidation{MaxLength: &maxLength}, nil)
+	large := shape("media:enc=utf8;size=large", nil, map[string]any{"type": "string", "minLength": 10})
+	validations, err := ShapeValidations([]*media.ResolvedMediaDef{large, small})
+	require.NoError(t, err)
+	named := make([]string, 0, len(validations))
+	for _, v := range validations {
+		named = append(named, v.MediaUrn)
+	}
+	assert.Equal(t, []string{"media:enc=utf8;size=large", "media:enc=utf8;size=small"}, named)
+	assert.Equal(t, large.Schema, validations[0].Schema)
+	assert.Nil(t, validations[0].Validation)
+	var rules map[string]any
+	require.NoError(t, json.Unmarshal(validations[1].Validation, &rules))
+	assert.Equal(t, 3.0, rules["max_length"])
+
+	unrestricted, err := ShapeValidations([]*media.ResolvedMediaDef{small, shape("media:enc=utf8;size=any", nil, nil)})
+	require.NoError(t, err)
+	assert.Empty(t, unrestricted)
 }
 
 // TEST880: Tests duplicate detection passes for caps with unique URN combinations Verifies that check_for_duplicate_caps() correctly accepts caps with different op/in/out combinations
@@ -142,10 +179,11 @@ func Test993_same_op_different_input_types_not_duplicates(t *testing.T) {
 	assert.Equal(t, 2, count, "Should have 2 edges")
 }
 
-// TEST1019: Tests validation_to_json() returns None for None input Verifies that missing validation metadata is converted to JSON None
-func Test1019_validation_to_json_nil(t *testing.T) {
-	result := ValidationToJSON(nil)
-	assert.Nil(t, result, "nil validation should return nil")
+// TEST1019: an argument whose one definition declares neither rules nor a schema is unrestricted: it carries no validations
+func Test1019_shape_validations_none(t *testing.T) {
+	validations, err := ShapeValidations([]*media.ResolvedMediaDef{shape("media:integer", nil, nil)})
+	require.NoError(t, err)
+	assert.Empty(t, validations, "a definition with no rules restricts nothing")
 }
 
 // TEST1100: Tests that CapUrn normalizes media URN tags to canonical order
@@ -202,7 +240,10 @@ func Test767_argument_info_serialization(t *testing.T) {
 		DefaultValue: 200,
 		IsRequired:   false,
 		IsSequence:   false,
-		Validation:   map[string]any{"min": 50, "max": 2000},
+		Validations: []ShapeValidation{{
+			MediaUrn:   "media:integer",
+			Validation: json.RawMessage(`{"min": 50, "max": 2000}`),
+		}},
 	}
 
 	data, err := json.Marshal(argInfo)
@@ -210,6 +251,11 @@ func Test767_argument_info_serialization(t *testing.T) {
 	assert.Contains(t, string(data), `"name":"width"`)
 	assert.Contains(t, string(data), `"resolution":"has_default"`)
 	assert.Contains(t, string(data), `"default_value":200`)
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal(data, &parsed), "Should parse")
+	assert.Equal(t,
+		[]any{map[string]any{"media_urn": "media:integer", "validation": map[string]any{"min": 50.0, "max": 2000.0}, "schema": nil}},
+		parsed["validations"])
 }
 
 // mustStepToken parses a fixture's literal token through the one door tokens

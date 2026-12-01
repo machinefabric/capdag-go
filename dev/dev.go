@@ -12,6 +12,9 @@
 //     manifest, then copy it under the per-user cartridge root's reserved `dev`
 //     slug so the capdag host discovers it. Re-running overwrites the same
 //     version directory — the update step of the edit/reinstall loop.
+//   - CheckMediaPublished — every media type a dev cap names is the fabric's:
+//     `capdag dev install` refuses a project whose caps name a type the host's
+//     fabric manifest publishes no definition of.
 //   - FindDevCapByAlias + CheckNoFabricConflict — the local-manifest run path:
 //     when `capdag run <alias>` names a cap the fabric does NOT define, a locally
 //     installed dev cartridge's OWN manifest answers it, as long as the cap does
@@ -35,6 +38,7 @@ import (
 
 	"github.com/machinefabric/capdag-go/bifaci"
 	"github.com/machinefabric/capdag-go/cap"
+	"github.com/machinefabric/capdag-go/fabric"
 	"github.com/machinefabric/capdag-go/urn"
 )
 
@@ -112,6 +116,27 @@ func (e *FabricConflictError) Error() string {
 			"Rename the dev cap's alias — a dev cartridge may not shadow a published cap.",
 		e.DevURN, e.Alias, e.FabricURN)
 }
+
+// UnpublishedMediaError is a dev cap naming media the host's fabric publishes
+// no definition of: one line for each such shape.
+type UnpublishedMediaError struct{ Lines []string }
+
+func (e *UnpublishedMediaError) Error() string {
+	return strings.Join(e.Lines, "\n")
+}
+
+// MediaUncheckedError is a dev cap whose media could not be checked against
+// the host's fabric.
+type MediaUncheckedError struct {
+	CapURN string
+	Err    error
+}
+
+func (e *MediaUncheckedError) Error() string {
+	return fmt.Sprintf("whether the media cap '%s' names are published could not be checked: %v", e.CapURN, e.Err)
+}
+
+func (e *MediaUncheckedError) Unwrap() error { return e.Err }
 
 // ---------------------------------------------------------------------------
 // The vendored stub contract.
@@ -534,6 +559,23 @@ func readSubdirs(dir string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// CheckMediaPublished verifies a dev cap names only the fabric's types: every
+// shape of every media URN it names has a definition in the host's fabric
+// manifest. A development cartridge's caps are its own, and the types they
+// name are the fabric's; a type a cartridge needs is published in the fabric
+// first. Refused with an UnpublishedMediaError carrying one line for each
+// shape the manifest lacks.
+func CheckMediaPublished(registry *fabric.FabricRegistry, c *cap.Cap) error {
+	lines, err := registry.UnpublishedShapes(c)
+	if err != nil {
+		return &MediaUncheckedError{CapURN: c.Urn.String(), Err: err}
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	return &UnpublishedMediaError{Lines: lines}
 }
 
 // CheckNoFabricConflict refuses a dev cap whose alias already means a DIFFERENT

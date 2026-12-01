@@ -39,8 +39,10 @@ Core validation components:
 - `FileSchemaResolver` - File-based schema resolver implementation
 
 Key methods:
-- `ValidateArgument()` - Validate single argument against schema
-- `ValidateOutput()` - Validate output against schema
+- `ValidateArgument()` - Validate single argument against the schema of each
+  shape of its media URN: the value passes when one shape's definition takes it
+- `ValidateOutput()` - Validate output against the schema of each shape of its
+  media URN, as an argument is validated
 - `ValidateArguments()` - Validate all capability arguments with named/positional support
 
 ### 3. Enhanced Validation System
