@@ -416,6 +416,13 @@ func (g *LiveCapFab) EndsOn(node *urn.MediaUrn) []*urn.MediaUrn {
 	return g.bookendNodes[node.String()]
 }
 
+// Bookends is every bookend this graph knows, in structural order: the file
+// types a plan may begin on (AdmitsSource) and end on, each a media
+// definition that lists file extensions. Mirrors Rust's LiveCapFab::bookends.
+func (g *LiveCapFab) Bookends() []*urn.MediaUrn {
+	return append([]*urn.MediaUrn(nil), g.bookends...)
+}
+
 // reaches reports whether a route reaching node reaches target: what the node
 // holds, read complete, is inside the target, read open. A node that may also
 // be something outside the target (…;?list;?record for a JSON record target)

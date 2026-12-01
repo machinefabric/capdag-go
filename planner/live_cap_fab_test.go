@@ -950,6 +950,60 @@ func Test7283_the_fabrics_file_types_are_the_definitions_that_list_extensions(t 
 	assert.True(t, admitted(fab.AdmitsSource(quote, false)), "a live feed's content is planned as a sequence")
 }
 
+// TEST7292: the graph lists its bookends, the file types a plan may begin on:
+// in the whole fabric's graph, a text file and the JSON record file a cap
+// gives, the definitions that list extensions, and neither a log whose URN
+// carries `ext=log` and whose definition lists none, nor a JSON record, a
+// model list or a market quote.
+func Test7292_a_graph_lists_its_bookends(t *testing.T) {
+	const textFile = "media:enc=utf8;ext=txt"
+	const recordFile = "media:enc=utf8;ext=json;fmt=json;record"
+	const record = "media:enc=utf8;fmt=json;!list;record;!ext"
+	const log = "media:enc=utf8;ext=log"
+	const modelList = "media:enc=utf8;fmt=json;model-list;record"
+	const quote = "media:enc=utf8;fmt=json;market-quote;record"
+	registry := fabric.NewForTest()
+	for _, def := range []struct {
+		urn        string
+		extensions []string
+	}{
+		{textFile, []string{"txt"}},
+		{recordFile, []string{"json"}},
+		{record, nil},
+		{log, nil},
+		{modelList, nil},
+		{quote, nil},
+	} {
+		require.NoError(t, registry.AddSpec(media.StoredMediaDef{
+			Urn: def.urn, MediaType: "text/plain", Title: def.urn, Version: 1, Extensions: def.extensions,
+		}), "the registry cache holds the test media def")
+	}
+	registry.AddCapsToCache([]*cap.Cap{
+		makeTestCapForGraph(record, recordFile, "save-json", "Save as JSON Record"),
+		makeTestCapForGraph(textFile, log, "log-text", "Log Text"),
+		makeTestCapForGraph(modelList, record, "model-record", "Model Record"),
+		makeTestCapForGraph(quote, record, "quote-record", "Quote Record"),
+	})
+
+	fab, err := NewLiveCapFabFromFabric(registry)
+	require.NoError(t, err, "the fabric is read")
+
+	var expected []*urn.MediaUrn
+	for _, s := range []string{recordFile, textFile} {
+		u, parseErr := urn.NewMediaUrnFromString(s)
+		require.NoError(t, parseErr)
+		expected = append(expected, u)
+	}
+	var want, listed []string
+	for _, u := range sortedDistinctMediaUrns(expected) {
+		want = append(want, u.String())
+	}
+	for _, u := range fab.Bookends() {
+		listed = append(listed, u.String())
+	}
+	assert.Equal(t, want, listed, "the definitions that list extensions, in structural order")
+}
+
 // TEST7286: a graph synced from the caps cartridges advertise takes its
 // bookends from the registry, not from what the media cache holds. A file
 // type the manifest publishes and nothing has fetched yet is admitted as a
