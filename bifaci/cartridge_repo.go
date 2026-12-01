@@ -94,39 +94,36 @@ type CartridgeDistributionInfo struct {
 	Size   uint64 `json:"size"`
 	Url    string `json:"url"`
 	// Format is the installer format: "pkg" (macOS), "deb"/"rpm" (Linux),
-	// "msi"/"exe" (Windows). Empty-when-omitted so the legacy singular
-	// `package` (which has no `format`) round-trips through this same
-	// struct.
-	Format string `json:"format,omitempty"`
+	// "msi"/"exe" (Windows). nil when the manifest does not declare it;
+	// validation refuses that, and an empty one, naming the build and the
+	// package.
+	Format *string `json:"format,omitempty"`
 }
 
 // CartridgeBuild represents a platform-specific build within a version.
 //
 // A platform may ship more than one installer format (e.g. linux-x86_64
 // → `.deb` + `.rpm`), so `Packages` is a list; consumers pick the format
-// the host can run via PrimaryPackage. `Package` is the legacy singular
-// installer (no `format`), read only as a fallback when `Packages` is
-// empty so a registry not yet republished with the dual-write keeps
-// installing.
+// the host can run via PrimaryPackage.
 type CartridgeBuild struct {
 	Platform string `json:"platform"`
-	// Per-format installer list (`.pkg`/`.deb`/`.rpm`/`.msi`/`.exe`).
-	// `omitempty` so a manifest published before `packages[]` existed
-	// (which carries only the legacy singular `package`) still
-	// deserializes instead of failing the whole parse.
-	Packages []CartridgeDistributionInfo `json:"packages,omitempty"`
-	// Legacy singular installer (`{name,url,sha256,size}`, no `format`).
-	// Read here only as a fallback when `Packages` is empty. An empty
-	// Name marks it absent.
-	Package CartridgeDistributionInfo `json:"package,omitempty"`
+	// Per-format installer list (`.pkg`/`.deb`/`.rpm`/`.msi`/`.exe`): what
+	// installs the build, and the only field read for it. nil when the
+	// manifest does not declare it; validation refuses that by name, and an
+	// empty list too. The singular `package` a registry writes beside it for
+	// installed macOS apps is read by no one.
+	Packages *[]CartridgeDistributionInfo `json:"packages,omitempty"`
 }
 
 // PrimaryPackage returns the installer package the host should use,
-// preferring the platform's native format. Falls back to the legacy
-// singular `Package` when `Packages` is empty (pre-dual-write
-// manifests). Returns nil only when the build ships no installer at all
-// (empty `Packages` and a legacy `Package` with no name).
+// preferring the platform's native format, from `Packages` alone. nil when
+// the build declares no packages or an empty list, which a validated
+// manifest never holds.
 func (b *CartridgeBuild) PrimaryPackage() *CartridgeDistributionInfo {
+	if b.Packages == nil {
+		return nil
+	}
+	packages := *b.Packages
 	os := b.Platform
 	if i := strings.Index(os, "-"); i >= 0 {
 		os = os[:i]
@@ -141,17 +138,14 @@ func (b *CartridgeBuild) PrimaryPackage() *CartridgeDistributionInfo {
 		preference = []string{"msi", "exe"}
 	}
 	for _, format := range preference {
-		for i := range b.Packages {
-			if b.Packages[i].Format == format {
-				return &b.Packages[i]
+		for i := range packages {
+			if packages[i].Format != nil && *packages[i].Format == format {
+				return &packages[i]
 			}
 		}
 	}
-	if len(b.Packages) > 0 {
-		return &b.Packages[0]
-	}
-	if b.Package.Name != "" {
-		return &b.Package
+	if len(packages) > 0 {
+		return &packages[0]
 	}
 	return nil
 }
@@ -637,25 +631,30 @@ func validateVersionData(id, version string, versionData *CartridgeVersionData) 
 				"Cartridge %s v%s: build[%d] missing platform", id, version, i,
 			))
 		}
-		if len(build.Packages) == 0 {
-			// A manifest published before `packages[]` existed carries
-			// only the legacy singular `package`. Accept it (read as a
-			// fallback by PrimaryPackage); reject only a build with no
-			// installer at all. The legacy object has no `format`.
-			if build.Package.Name == "" {
-				return NewParseError(fmt.Sprintf(
-					"Cartridge %s v%s: build[%d] (%s) ships no packages", id, version, i, build.Platform,
-				))
-			}
+		if build.Packages == nil {
+			return NewParseError(fmt.Sprintf(
+				"Cartridge %s v%s: build[%d] (%s) declares no `packages`", id, version, i, build.Platform,
+			))
 		}
-		for j, pkg := range build.Packages {
+		if len(*build.Packages) == 0 {
+			return NewParseError(fmt.Sprintf(
+				"Cartridge %s v%s: build[%d] (%s) ships no packages", id, version, i, build.Platform,
+			))
+		}
+		for j, pkg := range *build.Packages {
 			if pkg.Name == "" {
 				return NewParseError(fmt.Sprintf(
 					"Cartridge %s v%s: build[%d] (%s) package[%d] missing name",
 					id, version, i, build.Platform, j,
 				))
 			}
-			if pkg.Format == "" {
+			if pkg.Format == nil {
+				return NewParseError(fmt.Sprintf(
+					"Cartridge %s v%s: build[%d] (%s) package[%d] declares no `format`",
+					id, version, i, build.Platform, j,
+				))
+			}
+			if *pkg.Format == "" {
 				return NewParseError(fmt.Sprintf(
 					"Cartridge %s v%s: build[%d] (%s) package[%d] (%s) missing format",
 					id, version, i, build.Platform, j, pkg.Name,

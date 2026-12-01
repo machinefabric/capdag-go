@@ -27,6 +27,22 @@ func testRegistryCap(capUrn, title, alias string) cap.Cap {
 	return *c
 }
 
+// formatOf is a package format as the manifest declares it.
+func formatOf(format string) *string {
+	return &format
+}
+
+// primaryPackage is the package `build` installs from; a build that has none
+// fails the test.
+func primaryPackage(t *testing.T, build *CartridgeBuild) *CartridgeDistributionInfo {
+	t.Helper()
+	pkg := build.PrimaryPackage()
+	if pkg == nil {
+		t.Fatalf("the %s build declares no package", build.Platform)
+	}
+	return pkg
+}
+
 // makeTestVersions returns a basic v4.0 versions map for testing
 func makeTestVersions(platform string) map[string]CartridgeVersionData {
 	return map[string]CartridgeVersionData{
@@ -37,12 +53,13 @@ func makeTestVersions(platform string) map[string]CartridgeVersionData {
 			Builds: []CartridgeBuild{
 				{
 					Platform: platform,
-					Package: CartridgeDistributionInfo{
+					Packages: &[]CartridgeDistributionInfo{{
 						Name:   "test-1.0.0.pkg",
 						Sha256: "abc123",
 						Size:   1000,
 						Url:    "https://cartridges.machinefabric.com/test-1.0.0.pkg",
-					},
+						Format: formatOf("pkg"),
+					}},
 				},
 			},
 		},
@@ -152,21 +169,23 @@ func Test322_cartridge_info_build_for_platform(t *testing.T) {
 				Builds: []CartridgeBuild{
 					{
 						Platform: "darwin-arm64",
-						Package: CartridgeDistributionInfo{
+						Packages: &[]CartridgeDistributionInfo{{
 							Name:   "test-1.0.0.pkg",
 							Sha256: "abc123",
 							Size:   1000,
 							Url:    "https://cartridges.machinefabric.com/test-1.0.0.pkg",
-						},
+							Format: formatOf("pkg"),
+						}},
 					},
 					{
 						Platform: "linux-amd64",
-						Package: CartridgeDistributionInfo{
+						Packages: &[]CartridgeDistributionInfo{{
 							Name:   "test-1.0.0-linux.pkg",
 							Sha256: "def456",
 							Size:   2000,
 							Url:    "https://cartridges.machinefabric.com/test-1.0.0-linux.pkg",
-						},
+							Format: formatOf("pkg"),
+						}},
 					},
 				},
 			},
@@ -177,16 +196,16 @@ func Test322_cartridge_info_build_for_platform(t *testing.T) {
 	if build == nil {
 		t.Fatal("Expected build for darwin-arm64")
 	}
-	if build.Package.Name != "test-1.0.0.pkg" {
-		t.Errorf("Expected package name 'test-1.0.0.pkg', got '%s'", build.Package.Name)
+	if primaryPackage(t, build).Name != "test-1.0.0.pkg" {
+		t.Errorf("Expected package name 'test-1.0.0.pkg', got '%s'", primaryPackage(t, build).Name)
 	}
 
 	build2 := cartridge.BuildForPlatform("linux-amd64")
 	if build2 == nil {
 		t.Fatal("Expected build for linux-amd64")
 	}
-	if build2.Package.Name != "test-1.0.0-linux.pkg" {
-		t.Errorf("Expected package name 'test-1.0.0-linux.pkg', got '%s'", build2.Package.Name)
+	if primaryPackage(t, build2).Name != "test-1.0.0-linux.pkg" {
+		t.Errorf("Expected package name 'test-1.0.0-linux.pkg', got '%s'", primaryPackage(t, build2).Name)
 	}
 
 	notFound := cartridge.BuildForPlatform("windows-amd64")
@@ -313,8 +332,8 @@ func Test324_cartridge_repo_server_transform_to_array(t *testing.T) {
 	if build == nil {
 		t.Fatal("Expected build for darwin-arm64")
 	}
-	if build.Package.Name != "test-1.0.0.pkg" {
-		t.Errorf("Expected package name 'test-1.0.0.pkg', got '%s'", build.Package.Name)
+	if primaryPackage(t, build).Name != "test-1.0.0.pkg" {
+		t.Errorf("Expected package name 'test-1.0.0.pkg', got '%s'", primaryPackage(t, build).Name)
 	}
 }
 
@@ -808,11 +827,11 @@ func Test335_cartridge_repo_server_client_integration(t *testing.T) {
 	if build == nil {
 		t.Fatal("Expected build for darwin-arm64")
 	}
-	if build.Package.Name != "test-1.0.0.pkg" {
-		t.Errorf("Expected package name 'test-1.0.0.pkg', got '%s'", build.Package.Name)
+	if primaryPackage(t, build).Name != "test-1.0.0.pkg" {
+		t.Errorf("Expected package name 'test-1.0.0.pkg', got '%s'", primaryPackage(t, build).Name)
 	}
-	if build.Package.Sha256 != "abc123" {
-		t.Errorf("Expected package sha256 'abc123', got '%s'", build.Package.Sha256)
+	if primaryPackage(t, build).Sha256 != "abc123" {
+		t.Errorf("Expected package sha256 'abc123', got '%s'", primaryPackage(t, build).Sha256)
 	}
 }
 
@@ -892,12 +911,13 @@ func buildRegistryEntryNamed(name, version, pkgName string, groups []CapGroup) C
 				Builds: []CartridgeBuild{
 					{
 						Platform: "darwin-arm64",
-						Package: CartridgeDistributionInfo{
+						Packages: &[]CartridgeDistributionInfo{{
 							Name:   pkgName,
 							Sha256: "abc123",
 							Size:   1000,
 							Url:    "https://cartridges.machinefabric.com/" + pkgName,
-						},
+							Format: formatOf("pkg"),
+						}},
 					},
 				},
 			},
@@ -1274,60 +1294,75 @@ func Test637_deserialize_full_registry_response(t *testing.T) {
 	}
 }
 
-// TEST1847: A build from a registry manifest published BEFORE `packages[]` existed carries only the legacy singular `package` (no `format`). It must still deserialize (a missing `packages` must not fail the whole parse) and `primary_package()` must fall back to that legacy package, so a registry not yet republished with the dual-write keeps installing. When `packages[]` is present it is preferred over the legacy field.
-func Test1847_cartridge_build_legacy_package_fallback(t *testing.T) {
-	legacyJSON := `{
-		"platform": "linux-x86_64",
-		"package": {
-			"name": "imagecartridge-1.0.0.pkg",
-			"url": "https://cartridges.machinefabric.com/imagecartridge-1.0.0.pkg",
-			"sha256": "abc123",
-			"size": 1000
-		}
-	}`
-	var legacy CartridgeBuild
-	if err := json.Unmarshal([]byte(legacyJSON), &legacy); err != nil {
-		t.Fatalf("Failed to parse legacy: %v", err)
+// versionWithBuild is the data of version 1.2.3 of a cartridge with one
+// build, written as `build` (JSON).
+func versionWithBuild(t *testing.T, build string) CartridgeVersionData {
+	t.Helper()
+	var data CartridgeVersionData
+	if err := json.Unmarshal([]byte(`{"releaseDate": "2026-01-01", "builds": [`+build+`]}`), &data); err != nil {
+		t.Fatalf("the version data does not parse: %v", err)
 	}
-	if len(legacy.Packages) != 0 {
-		t.Errorf("Expected empty packages, got %d", len(legacy.Packages))
-	}
-	primary := legacy.PrimaryPackage()
-	if primary == nil {
-		t.Fatal("legacy package must be read as a fallback")
-	}
-	if primary.Name != "imagecartridge-1.0.0.pkg" {
-		t.Errorf("Expected name 'imagecartridge-1.0.0.pkg', got '%s'", primary.Name)
-	}
-	if primary.Format != "" {
-		t.Errorf("Expected empty format for legacy object, got '%s'", primary.Format)
-	}
-	if !strings.HasSuffix(primary.Url, "imagecartridge-1.0.0.pkg") {
-		t.Errorf("Expected url to end with 'imagecartridge-1.0.0.pkg', got '%s'", primary.Url)
-	}
+	return data
+}
 
-	modernJSON := `{
-		"platform": "linux-x86_64",
-		"package": {
-			"name": "legacy.pkg", "url": "https://x/legacy.pkg",
-			"sha256": "dead", "size": 1
-		},
+// TEST7400: a build that declares no `packages[]` is refused, naming the cartridge, version, build and platform, whatever singular `package` it carries: nothing is installed from `package`.
+func Test7400_a_build_without_packages_is_refused_whatever_package_it_carries(t *testing.T) {
+	onlyPackage := versionWithBuild(t, `{"platform": "linux-x86_64",
+		"package": {"name": "c-1.2.3.deb", "url": "https://x/c-1.2.3.deb", "sha256": "aa", "size": 1}}`)
+	if onlyPackage.Builds[0].Packages != nil {
+		t.Errorf("an absent packages[] is read as absent, got %v", onlyPackage.Builds[0].Packages)
+	}
+	if pkg := onlyPackage.Builds[0].PrimaryPackage(); pkg != nil {
+		t.Errorf("the singular package is read by no one, got %v", pkg)
+	}
+	err := validateVersionData("pdfcartridge", "1.2.3", &onlyPackage)
+	want := NewParseError("Cartridge pdfcartridge v1.2.3: build[0] (linux-x86_64) declares no `packages`").Error()
+	if err == nil || err.Error() != want {
+		t.Errorf("expected %q, got %v", want, err)
+	}
+}
+
+// TEST7401: a build whose `packages[]` is empty is refused, naming the cartridge, version, build and platform, whatever singular `package` it carries.
+func Test7401_a_build_with_empty_packages_is_refused(t *testing.T) {
+	empty := versionWithBuild(t, `{"platform": "darwin-arm64", "packages": [],
+		"package": {"name": "c-1.2.3.pkg", "url": "https://x/c-1.2.3.pkg", "sha256": "aa", "size": 1}}`)
+	if pkg := empty.Builds[0].PrimaryPackage(); pkg != nil {
+		t.Errorf("the singular package is read by no one, got %v", pkg)
+	}
+	err := validateVersionData("pdfcartridge", "1.2.3", &empty)
+	want := NewParseError("Cartridge pdfcartridge v1.2.3: build[0] (darwin-arm64) ships no packages").Error()
+	if err == nil || err.Error() != want {
+		t.Errorf("expected %q, got %v", want, err)
+	}
+}
+
+// TEST7402: a build carrying both `packages[]` and the singular `package` is installed from `packages[]`, the host's native format first; the singular `package` is not read.
+func Test7402_a_build_with_packages_and_package_uses_packages(t *testing.T) {
+	both := versionWithBuild(t, `{"platform": "linux-x86_64",
+		"package": {"name": "legacy.deb", "url": "https://x/legacy.deb", "sha256": "dead", "size": 1},
 		"packages": [
 			{"name": "c.rpm", "url": "https://x/c.rpm", "sha256": "a", "size": 2, "format": "rpm"},
 			{"name": "c.deb", "url": "https://x/c.deb", "sha256": "b", "size": 3, "format": "deb"}
-		]
-	}`
-	var modern CartridgeBuild
-	if err := json.Unmarshal([]byte(modernJSON), &modern); err != nil {
-		t.Fatalf("Failed to parse modern: %v", err)
+		]}`)
+	if err := validateVersionData("pdfcartridge", "1.2.3", &both); err != nil {
+		t.Fatalf("a build with packages[] is valid: %v", err)
 	}
-	// linux prefers deb over rpm; the legacy `package` is ignored.
-	mp := modern.PrimaryPackage()
-	if mp == nil {
-		t.Fatal("Expected a primary package from packages[]")
+	if pkg := both.Builds[0].PrimaryPackage(); pkg == nil || pkg.Name != "c.deb" {
+		t.Errorf("expected c.deb (linux prefers deb), got %v", pkg)
 	}
-	if mp.Name != "c.deb" {
-		t.Errorf("Expected 'c.deb' (linux prefers deb), got '%s'", mp.Name)
+}
+
+// TEST7403: a package that declares no `format` is refused, naming the cartridge, version, build, platform and package, rather than read as a format that is empty.
+func Test7403_a_package_without_format_is_refused(t *testing.T) {
+	noFormat := versionWithBuild(t, `{"platform": "linux-x86_64",
+		"packages": [{"name": "c.deb", "url": "https://x/c.deb", "sha256": "a", "size": 1}]}`)
+	if format := (*noFormat.Builds[0].Packages)[0].Format; format != nil {
+		t.Errorf("an absent format is read as absent, got %q", *format)
+	}
+	err := validateVersionData("pdfcartridge", "1.2.3", &noFormat)
+	want := NewParseError("Cartridge pdfcartridge v1.2.3: build[0] (linux-x86_64) package[0] declares no `format`").Error()
+	if err == nil || err.Error() != want {
+		t.Errorf("expected %q, got %v", want, err)
 	}
 }
 
@@ -1337,13 +1372,13 @@ func Test1847_cartridge_build_legacy_package_fallback(t *testing.T) {
 func buildForPlatformWithFormat(platform, format, pkgName string) CartridgeBuild {
 	return CartridgeBuild{
 		Platform: platform,
-		Packages: []CartridgeDistributionInfo{
+		Packages: &[]CartridgeDistributionInfo{
 			{
 				Name:   pkgName,
 				Sha256: "deadbeef",
 				Size:   4242,
 				Url:    "https://cartridges.machinefabric.com/" + pkgName,
-				Format: format,
+				Format: formatOf(format),
 			},
 		},
 	}
@@ -1420,8 +1455,8 @@ func Test1849_resolve_for_host_compatible_latest(t *testing.T) {
 	if r.ResolvedPackage == nil || r.ResolvedPackage.Name != "c-1.2.0.deb" {
 		t.Errorf("Expected package 'c-1.2.0.deb', got %v", r.ResolvedPackage)
 	}
-	if r.ResolvedPackage.Format != "deb" {
-		t.Errorf("Expected format 'deb', got '%s'", r.ResolvedPackage.Format)
+	if r.ResolvedPackage.Format == nil || *r.ResolvedPackage.Format != "deb" {
+		t.Errorf("Expected format 'deb', got %v", r.ResolvedPackage.Format)
 	}
 	if r.Reason != "" {
 		t.Errorf("Compatible carries no reason, got '%s'", r.Reason)
@@ -1488,7 +1523,7 @@ func Test1851_resolve_for_host_incompatible(t *testing.T) {
 	}
 }
 
-// TEST1852: a host build whose packages[] is empty AND has no legacy `package` ships no installer; resolution must SKIP it (not resolve to an un-downloadable version) and fall through to an older usable version.
+// TEST1852: a host build whose packages[] is empty ships no installer; resolution must SKIP it (not resolve to an un-downloadable version) and fall through to an older usable version.
 func Test1852_resolve_for_host_skips_build_with_no_installer(t *testing.T) {
 	cartridge := cartridgeWithVersions("c", []versionSpec{
 		// Latest has a linux build entry but we strip its installer below.
@@ -1497,8 +1532,7 @@ func Test1852_resolve_for_host_skips_build_with_no_installer(t *testing.T) {
 	})
 	// Make 2.0.0's linux build ship nothing installable.
 	v2 := cartridge.Versions["2.0.0"]
-	v2.Builds[0].Packages = nil
-	v2.Builds[0].Package = CartridgeDistributionInfo{}
+	v2.Builds[0].Packages = &[]CartridgeDistributionInfo{}
 	cartridge.Versions["2.0.0"] = v2
 
 	r := cartridge.ResolveForHost("linux-x86_64")
