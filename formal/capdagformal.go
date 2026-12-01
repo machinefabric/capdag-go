@@ -5067,6 +5067,20 @@ func Select(candidates []WfCap, request WfCap) (result lungo.Option[WfCap], err 
 	return lungo.DecodeValue(program(), status, out, lungo.OptionType(WfCapType()))
 }
 
+// Specializes is Lean's CapDAG.Exec.specializes : CapDAG.Exec.WfCap → CapDAG.Exec.WfCap → Bool
+func Specializes(abstractCap WfCap, concrete WfCap) (result bool, err error) {
+	w := lungo.NewCall(program())
+	defer w.Release()
+	if err = WfCapType().Encode(w, abstractCap); err != nil {
+		return
+	}
+	if err = WfCapType().Encode(w, concrete); err != nil {
+		return
+	}
+	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dExec_dspecializes), w.Bytes())
+	return lungo.DecodeValue(program(), status, out, lungo.BoolType)
+}
+
 // Specificity is Lean's CapDAG.Exec.specificity : CapDAG.Exec.WfCap → Nat
 func Specificity(c_ WfCap) (result *big.Int, err error) {
 	w := lungo.NewCall(program())
