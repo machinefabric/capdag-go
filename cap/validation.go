@@ -248,46 +248,22 @@ func NewSchemaValidationFailedError(capUrn, argumentName, details string, actual
 	}
 }
 
-// InputValidator validates arguments against cap input schemas.
-// It mirrors Rust's InputValidator, holding a ProfileSchemaRegistry for
-// profile-URI-based JSON Schema validation.
+// InputValidator validates arguments against cap input schemas: a value is
+// held to the media definitions its URN resolves to, each definition's own
+// JSON schema and its validation keys. A definition's profile URI names where
+// its type is described; it is no rule, and nothing is fetched from it.
 type InputValidator struct {
 	schemaValidator *SchemaValidator
-	schemaRegistry  *media.ProfileSchemaRegistry
 }
 
-// newProfileRegistryOrPanic constructs a ProfileSchemaRegistry, mirroring how
-// Rust's call sites obtain one via ProfileSchemaRegistry::new(). Construction
-// only fails if the cache directory cannot be created, which is an environment
-// fault the reference also surfaces by failing hard.
-func newProfileRegistryOrPanic() *media.ProfileSchemaRegistry {
-	registry, err := media.NewProfileSchemaRegistry()
-	if err != nil {
-		panic(fmt.Sprintf("failed to create profile schema registry: %v", err))
-	}
-	return registry
-}
-
-// NewInputValidator creates a new input validator with a default profile registry.
+// NewInputValidator creates a new input validator.
 func NewInputValidator() *InputValidator {
-	return NewInputValidatorWithRegistry(newProfileRegistryOrPanic())
-}
-
-// NewInputValidatorWithRegistry creates a new input validator with the given
-// profile schema registry (mirrors Rust's InputValidator::new schema_registry param).
-func NewInputValidatorWithRegistry(schemaRegistry *media.ProfileSchemaRegistry) *InputValidator {
-	return &InputValidator{
-		schemaValidator: NewSchemaValidator(),
-		schemaRegistry:  schemaRegistry,
-	}
+	return &InputValidator{schemaValidator: NewSchemaValidator()}
 }
 
 // NewInputValidatorWithSchemaResolver creates a new input validator with schema resolver
 func NewInputValidatorWithSchemaResolver(resolver SchemaResolver) *InputValidator {
-	return &InputValidator{
-		schemaValidator: NewSchemaValidatorWithResolver(resolver),
-		schemaRegistry:  newProfileRegistryOrPanic(),
-	}
+	return &InputValidator{schemaValidator: NewSchemaValidatorWithResolver(resolver)}
 }
 
 // ValidateArguments validates arguments against a cap's input schema
@@ -397,7 +373,7 @@ func (iv *InputValidator) validateSingleArgument(cap *Cap, argDef *CapArg, value
 	if err != nil {
 		return NewInvalidMediaDefError(capUrn, argDef.MediaUrn, err)
 	}
-	refusals, taken, verr := refusalsOfEveryDefinition(iv.schemaRegistry, capUrn, definitions, value)
+	refusals, taken, verr := refusalsOfEveryDefinition(capUrn, definitions, value)
 	if verr != nil {
 		return verr
 	}
@@ -411,11 +387,11 @@ func (iv *InputValidator) validateSingleArgument(cap *Cap, argDef *CapArg, value
 // whether one of definitions takes it. Every definition is judged, so a
 // definition whose rules are malformed is the cap's error (InvalidCapSchema,
 // naming it) whichever definition takes the value.
-func refusalsOfEveryDefinition(schemaRegistry *media.ProfileSchemaRegistry, capUrn string, definitions []*media.ResolvedMediaDef, value interface{}) ([]MediaDefRefusal, bool, *ValidationError) {
+func refusalsOfEveryDefinition(capUrn string, definitions []*media.ResolvedMediaDef, value interface{}) ([]MediaDefRefusal, bool, *ValidationError) {
 	var refusals []MediaDefRefusal
 	taken := false
 	for _, definition := range definitions {
-		refusal, verr := definitionRefusal(schemaRegistry, capUrn, definition, value)
+		refusal, verr := definitionRefusal(capUrn, definition, value)
 		if verr != nil {
 			return nil, false, verr
 		}
@@ -429,16 +405,13 @@ func refusalsOfEveryDefinition(schemaRegistry *media.ProfileSchemaRegistry, capU
 }
 
 // definitionRefusal is why definition refuses value: nil when it takes it.
-// The value is held to the definition's JSON schema (its own, or else its
-// profile's), then to its validation rules; a definition with neither takes
-// every value.
-func definitionRefusal(schemaRegistry *media.ProfileSchemaRegistry, capUrn string, definition *media.ResolvedMediaDef, value interface{}) (*MediaDefRefusal, *ValidationError) {
+// The value is held to the definition's own JSON schema, then to its
+// validation rules; a definition with neither takes every value. Its profile
+// URI is no rule, and nothing is fetched from it.
+func definitionRefusal(capUrn string, definition *media.ResolvedMediaDef, value interface{}) (*MediaDefRefusal, *ValidationError) {
 	var schemaErrors []string
-	switch {
-	case definition.Schema != nil:
+	if definition.Schema != nil {
 		schemaErrors = SchemaViolations(definition.Schema, value)
-	case definition.ProfileURI != "":
-		schemaErrors = schemaRegistry.Validate(definition.ProfileURI, value)
 	}
 	if len(schemaErrors) > 0 {
 		return &MediaDefRefusal{Kind: RefusedBySchema, MediaUrn: definition.SpecID, SchemaErrors: schemaErrors}, nil
@@ -461,33 +434,20 @@ func definitionRefusal(schemaRegistry *media.ProfileSchemaRegistry, capUrn strin
 	return nil, nil
 }
 
-// OutputValidator validates output against cap output schemas.
-// Mirrors Rust's OutputValidator, holding a ProfileSchemaRegistry.
+// OutputValidator validates output against cap output schemas, as
+// InputValidator validates an argument's value.
 type OutputValidator struct {
 	schemaValidator *SchemaValidator
-	schemaRegistry  *media.ProfileSchemaRegistry
 }
 
-// NewOutputValidator creates a new output validator with a default profile registry.
+// NewOutputValidator creates a new output validator.
 func NewOutputValidator() *OutputValidator {
-	return NewOutputValidatorWithRegistry(newProfileRegistryOrPanic())
-}
-
-// NewOutputValidatorWithRegistry creates a new output validator with the given
-// profile schema registry (mirrors Rust's OutputValidator::new schema_registry param).
-func NewOutputValidatorWithRegistry(schemaRegistry *media.ProfileSchemaRegistry) *OutputValidator {
-	return &OutputValidator{
-		schemaValidator: NewSchemaValidator(),
-		schemaRegistry:  schemaRegistry,
-	}
+	return &OutputValidator{schemaValidator: NewSchemaValidator()}
 }
 
 // NewOutputValidatorWithSchemaResolver creates a new output validator with schema resolver
 func NewOutputValidatorWithSchemaResolver(resolver SchemaResolver) *OutputValidator {
-	return &OutputValidator{
-		schemaValidator: NewSchemaValidatorWithResolver(resolver),
-		schemaRegistry:  newProfileRegistryOrPanic(),
-	}
+	return &OutputValidator{schemaValidator: NewSchemaValidatorWithResolver(resolver)}
 }
 
 // ValidateOutput holds output to the cap's main output's media URN, as an
@@ -509,7 +469,7 @@ func (ov *OutputValidator) ValidateOutput(cap *Cap, output interface{}, registry
 	if err != nil {
 		return NewInvalidMediaDefError(capUrn, "output", err)
 	}
-	refusals, taken, verr := refusalsOfEveryDefinition(ov.schemaRegistry, capUrn, definitions, output)
+	refusals, taken, verr := refusalsOfEveryDefinition(capUrn, definitions, output)
 	if verr != nil {
 		return verr
 	}
@@ -526,15 +486,12 @@ type CapValidationCoordinator struct {
 	outputValidator *OutputValidator
 }
 
-// NewCapValidationCoordinator creates a new validation coordinator. Both the
-// input and output validators share a single profile schema registry, mirroring
-// Rust where one Arc<ProfileSchemaRegistry> is threaded into both.
+// NewCapValidationCoordinator creates a new validation coordinator.
 func NewCapValidationCoordinator() *CapValidationCoordinator {
-	registry := newProfileRegistryOrPanic()
 	return &CapValidationCoordinator{
 		caps:            make(map[string]*Cap),
-		inputValidator:  NewInputValidatorWithRegistry(registry),
-		outputValidator: NewOutputValidatorWithRegistry(registry),
+		inputValidator:  NewInputValidator(),
+		outputValidator: NewOutputValidator(),
 	}
 }
 

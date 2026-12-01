@@ -8,6 +8,9 @@ package cap_test
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -116,6 +119,37 @@ func Test7353_AnOutputOfASetOfValuesIsHeldToAShapesDefinition(t *testing.T) {
 		assert.NoError(t, schemas.ValidateOutput(output, taken, registry), "'%s' matches one shape's schema", taken)
 	}
 	namesEachDefinition(t, schemas.ValidateOutput(output, "abcdef", registry))
+}
+
+// TEST7356: a media definition's profile URL is no rule: a definition naming a profile and declaring neither a schema nor validation keys takes every value, a string under a URL ending /schema/integer among them, as an argument's value and as an output, and nothing is fetched from the URL.
+func Test7356_AProfileUrlIsNoRuleAndNothingIsFetched(t *testing.T) {
+	const count = "media:count;numeric"
+	var requests atomic.Int64
+	served := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"type": "integer"}`))
+	}))
+	t.Cleanup(served.Close)
+	registry := fabric.NewForTest()
+	require.NoError(t, registry.AddSpec(media.StoredMediaDef{
+		Urn:        count,
+		MediaType:  "application/json",
+		Title:      "Count",
+		ProfileURI: served.URL + "/schema/integer",
+	}))
+	counting := cap.NewCap(mustCapUrn(t, `cap:in="media:void";count;out="`+count+`"`), "Count", []string{"count"})
+	position := 0
+	counting.AddArg(cap.NewCapArg(count, "count", true, []cap.ArgSource{{Position: &position}}))
+	counting.AddOutput(*cap.NewCapOutput(count, "count", "The count"))
+
+	inputs := cap.NewInputValidator()
+	outputs := cap.NewOutputValidator()
+	for _, value := range []interface{}{"twelve", 2.5, map[string]interface{}{"n": 1}, 12} {
+		assert.NoError(t, inputs.ValidateArguments(counting, []interface{}{value}, registry), "%v is an argument value", value)
+		assert.NoError(t, outputs.ValidateOutput(counting, value, registry), "%v is an output", value)
+	}
+	assert.Equal(t, int64(0), requests.Load(), "nothing is fetched from a profile URL")
 }
 
 // TEST7355: the cap's media references resolve shape by shape: save-as-txt, whose input is prose or pip requirements content that is no file and whose output is either as a `.txt`, is accepted when the registry holds the definition of each shape, and refused, naming the reference, when it lacks one.
