@@ -2,6 +2,7 @@ package media
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -49,8 +50,7 @@ func Test088_resolve_seeded_spec(t *testing.T) {
 	}.ToStored()); err != nil {
 		panic(err)
 	}
-	resolved, err := ResolveMediaUrn("media:enc=utf8", registry)
-	require.NoError(t, err)
+	resolved := oneDefinition(t)(ResolveMediaUrn("media:enc=utf8", registry))
 	assert.Equal(t, "text/plain", resolved.MediaType)
 	assert.Empty(t, resolved.ProfileURI, "abstract value-type spec carries no profile_uri")
 }
@@ -71,8 +71,7 @@ func Test089_resolve_seeded_record_spec(t *testing.T) {
 	}.ToStored()); err != nil {
 		panic(err)
 	}
-	resolved, err := ResolveMediaUrn("media:json;output-spec;record", registry)
-	require.NoError(t, err)
+	resolved := oneDefinition(t)(ResolveMediaUrn("media:json;output-spec;record", registry))
 	assert.Equal(t, "application/json", resolved.MediaType)
 	assert.Equal(t, "https://example.com/schema/output", resolved.ProfileURI)
 	assert.Equal(t, schema, resolved.Schema)
@@ -89,8 +88,7 @@ func Test6282_resolve_custom_media_def(t *testing.T) {
 	}); err != nil {
 		panic(err)
 	}
-	resolved, err := ResolveMediaUrn("media:custom-spec;enc=utf8;fmt=json", registry)
-	require.NoError(t, err)
+	resolved := oneDefinition(t)(ResolveMediaUrn("media:custom-spec;enc=utf8;fmt=json", registry))
 	require.NotNil(t, resolved)
 	assert.Equal(t, "media:custom-spec;enc=utf8;fmt=json", resolved.SpecID)
 	assert.Equal(t, "application/json", resolved.MediaType)
@@ -114,8 +112,7 @@ func Test6283_resolve_custom_with_schema(t *testing.T) {
 	}); err != nil {
 		panic(err)
 	}
-	resolved, err := ResolveMediaUrn("media:enc=utf8;fmt=json;output-spec;record", registry)
-	require.NoError(t, err)
+	resolved := oneDefinition(t)(ResolveMediaUrn("media:enc=utf8;fmt=json;output-spec;record", registry))
 	require.NotNil(t, resolved)
 	assert.Equal(t, "media:enc=utf8;fmt=json;output-spec;record", resolved.SpecID)
 	assert.Equal(t, "application/json", resolved.MediaType)
@@ -140,9 +137,12 @@ func Test93_resolve_unresolvable_fails_hard(t *testing.T) {
 	registry := testRegistry(t)
 	// URN not in local media_defs and not in registry - FAIL HARD
 	_, err := ResolveMediaUrn("media:completely-unknown-urn-not-in-registry", registry)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "media:completely-unknown-urn-not-in-registry")
-	assert.Contains(t, err.Error(), "cannot resolve")
+	require.Error(t, err, "unknown URN must produce an error")
+	var defErr *MediaDefError
+	require.ErrorAs(t, err, &defErr)
+	assert.Equal(t, MediaDefUnresolvable, defErr.Kind)
+	assert.Equal(t, "media:completely-unknown-urn-not-in-registry", defErr.MediaUrn)
+	assert.Equal(t, "media:completely-unknown-urn-not-in-registry", defErr.Shape)
 }
 
 // TEST094 (deleted): see the consolidated note above with TESTs
@@ -358,8 +358,7 @@ func Test105_metadata_propagation(t *testing.T) {
 			panic(err)
 		}
 	}
-	resolved, err := ResolveMediaUrn("media:custom-setting", registry)
-	require.NoError(t, err)
+	resolved := oneDefinition(t)(ResolveMediaUrn("media:custom-setting", registry))
 	require.NotNil(t, resolved.Metadata)
 	assert.Equal(t, "interface", resolved.Metadata["category_key"])
 	assert.Equal(t, "SETTING_UI_TYPE_CHECKBOX", resolved.Metadata["ui_type"])
@@ -395,8 +394,7 @@ func Test106_metadata_with_validation(t *testing.T) {
 			panic(err)
 		}
 	}
-	resolved, err := ResolveMediaUrn("media:bounded-number;numeric", registry)
-	require.NoError(t, err)
+	resolved := oneDefinition(t)(ResolveMediaUrn("media:bounded-number;numeric", registry))
 
 	// Verify validation
 	require.NotNil(t, resolved.Validation)
@@ -434,8 +432,7 @@ func Test107_extensions_propagation(t *testing.T) {
 			panic(err)
 		}
 	}
-	resolved, err := ResolveMediaUrn("media:custom-pdf", registry)
-	require.NoError(t, err)
+	resolved := oneDefinition(t)(ResolveMediaUrn("media:custom-pdf", registry))
 	assert.Equal(t, []string{"pdf"}, resolved.Extensions)
 }
 
@@ -493,8 +490,7 @@ func Test893_extensions_with_metadata_and_validation(t *testing.T) {
 			panic(err)
 		}
 	}
-	resolved, err := ResolveMediaUrn("media:custom-output;json", registry)
-	require.NoError(t, err)
+	resolved := oneDefinition(t)(ResolveMediaUrn("media:custom-output;json", registry))
 
 	// Verify all fields are present
 	require.NotNil(t, resolved.Validation)
@@ -524,8 +520,7 @@ func Test894_multiple_extensions(t *testing.T) {
 			panic(err)
 		}
 	}
-	resolved, err := ResolveMediaUrn("media:ext=jpeg;image", registry)
-	require.NoError(t, err)
+	resolved := oneDefinition(t)(ResolveMediaUrn("media:ext=jpeg;image", registry))
 	assert.Equal(t, []string{"jpg", "jpeg"}, resolved.Extensions)
 	assert.Len(t, resolved.Extensions, 2)
 }
@@ -569,8 +564,7 @@ func Test288_media_documentation_propagates_through_resolve(t *testing.T) {
 		}
 	}
 
-	resolved, err := ResolveMediaUrn(docUrn, registry)
-	require.NoError(t, err)
+	resolved := oneDefinition(t)(ResolveMediaUrn(docUrn, registry))
 	require.NotNil(t, resolved.Documentation,
 		"documentation must propagate from MediaDef into ResolvedMediaDef")
 	assert.Equal(t, body, *resolved.Documentation)
@@ -713,4 +707,53 @@ func Test7242_media_def_kind_predicates_read_the_marker(t *testing.T) {
 	assert.True(t, resolved("media:enc").HasEncoding())
 	assert.False(t, resolved("media:?enc").HasEncoding())
 	assert.False(t, resolved("media:!enc").HasEncoding())
+}
+
+// failingMediaDefSource answers every lookup with a failure to ask: a fetch
+// that got no answer, which is not the source's answer that it holds none.
+type failingMediaDefSource struct{}
+
+func (failingMediaDefSource) GetMediaDef(urnOrAlias string) (*StoredMediaDef, error) {
+	return nil, errors.New("the fetch of " + urnOrAlias + " got no answer")
+}
+
+func (s failingMediaDefSource) GetCachedMediaDef(urnOrAlias string) (*StoredMediaDef, error) {
+	return s.GetMediaDef(urnOrAlias)
+}
+
+// TEST8503: ResolveMediaUrn gives the definition of each shape of a URN's base, in the shapes' order, each carrying its definition's URN; a shape the registry holds no definition of is MediaDefUnresolvable naming the URN and the shape, a definition that could not be asked for is MediaDefUnavailable, and a URN that does not parse is MediaDefMalformed.
+func Test8503_resolution_gives_each_shapes_definition(t *testing.T) {
+	registry := newTestMediaDefSource()
+	for _, def := range []StoredMediaDef{
+		{Urn: "media:enc=utf8;text=prose", MediaType: "text/plain", Title: "Prose"},
+		{Urn: "media:enc=utf8;text=pip-requirements", MediaType: "text/plain", Title: "Pip Requirements"},
+	} {
+		require.NoError(t, registry.AddSpec(def))
+	}
+	const content = "media:enc=utf8;text=prose|pip-requirements;!ext"
+	definitions, err := ResolveMediaUrn(content, registry)
+	require.NoError(t, err)
+	resolved := make([]string, 0, len(definitions))
+	for _, definition := range definitions {
+		resolved = append(resolved, definition.SpecID)
+	}
+	assert.Equal(t, []string{"media:enc=utf8;text=pip-requirements", "media:enc=utf8;text=prose"}, resolved)
+
+	const withAbsentShape = "media:enc=utf8;text=prose|absent-kind"
+	_, err = ResolveMediaUrn(withAbsentShape, registry)
+	var defErr *MediaDefError
+	require.ErrorAs(t, err, &defErr)
+	assert.Equal(t, MediaDefUnresolvable, defErr.Kind)
+	assert.Equal(t, withAbsentShape, defErr.MediaUrn)
+	assert.Equal(t, "media:enc=utf8;text=absent-kind", defErr.Shape)
+	assert.Contains(t, err.Error(), "'media:enc=utf8;text=absent-kind'")
+
+	_, err = ResolveMediaUrn(content, failingMediaDefSource{})
+	require.ErrorAs(t, err, &defErr)
+	assert.Equal(t, MediaDefUnavailable, defErr.Kind, "a failure to ask is not an absence")
+	assert.Contains(t, err.Error(), "got no answer")
+
+	_, err = ResolveMediaUrn("cap:in=media:void", registry)
+	require.ErrorAs(t, err, &defErr)
+	assert.Equal(t, MediaDefMalformed, defErr.Kind)
 }

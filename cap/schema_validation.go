@@ -17,7 +17,6 @@ type SchemaValidationError struct {
 	CapUrn   string      `json:"cap_urn,omitempty"`
 	Argument string      `json:"argument,omitempty"`
 	Details  string      `json:"details"`
-	Context  string      `json:"context,omitempty"`
 	Value    interface{} `json:"value,omitempty"`
 }
 
@@ -105,6 +104,65 @@ func (sv *SchemaValidator) ValidateOutputWithSchema(output *CapOutput, schema in
 	return sv.validateValueAgainstSchema("output", value, schema, "output")
 }
 
+// ValidateArgument validates a single argument against the schemas its media
+// URN resolves to: the definition of each shape of its base. The value passes
+// when one of them takes it; a definition declaring no schema takes every
+// value.
+func (sv *SchemaValidator) ValidateArgument(arg *CapArg, value interface{}, registry media.MediaDefSource) error {
+	details, err := sv.shapeRefusals(arg.MediaUrn, value, registry)
+	if err != nil || details == "" {
+		return err
+	}
+	return &SchemaValidationError{
+		Type:     "MediaValidation",
+		Argument: arg.MediaUrn,
+		Details:  details,
+		Value:    value,
+	}
+}
+
+// ValidateOutput validates output against the schemas its media URN resolves
+// to, as an argument is validated.
+func (sv *SchemaValidator) ValidateOutput(output *CapOutput, value interface{}, registry media.MediaDefSource) error {
+	details, err := sv.shapeRefusals(output.MediaUrn, value, registry)
+	if err != nil || details == "" {
+		return err
+	}
+	return &SchemaValidationError{
+		Type:    "OutputValidation",
+		Details: details,
+		Value:   value,
+	}
+}
+
+// shapeRefusals is why no definition mediaUrn resolves to takes value, each
+// refusal naming its definition: "" when one takes it.
+func (sv *SchemaValidator) shapeRefusals(mediaUrn string, value interface{}, registry media.MediaDefSource) (string, error) {
+	definitions, err := media.ResolveMediaUrn(mediaUrn, registry)
+	if err != nil {
+		return "", &SchemaValidationError{
+			Type:     "UnresolvableMediaUrn",
+			Argument: mediaUrn,
+			Details:  fmt.Sprintf("Media URN '%s' could not be resolved: %v", mediaUrn, err),
+		}
+	}
+	refusals := make([]string, 0, len(definitions))
+	for _, definition := range definitions {
+		if definition.Schema == nil {
+			return "", nil
+		}
+		details, err := sv.schemaRefusal(value, definition.Schema)
+		if err != nil {
+			return "", err
+		}
+		if details == "" {
+			return "", nil
+		}
+		refusals = append(refusals, fmt.Sprintf("media def '%s':\n%s", definition.SpecID, details))
+	}
+	return strings.Join(refusals, "\n"), nil
+}
+
 // ValidateArguments validates all arguments for a capability using media defs
 func (sv *SchemaValidator) ValidateArguments(cap *Cap, arguments []interface{}, namedArgs map[string]interface{}, registry media.MediaDefSource) error {
 	args := cap.GetArgs()
@@ -142,21 +200,8 @@ func (sv *SchemaValidator) ValidateArguments(cap *Cap, arguments []interface{}, 
 		}
 
 		if found {
-			// Resolve the media URN to get the schema
-			resolved, err := argDef.Resolve(registry)
-			if err != nil {
-				return &SchemaValidationError{
-					Type:     "UnresolvableMediaUrn",
-					Argument: argDef.MediaUrn,
-					Details:  fmt.Sprintf("Could not resolve media URN '%s'", argDef.MediaUrn),
-				}
-			}
-
-			// Only validate if there's a schema
-			if resolved.Schema != nil {
-				if err := sv.ValidateArgumentWithSchema(&argDef, resolved.Schema, value); err != nil {
-					return err
-				}
+			if err := sv.ValidateArgument(&argDef, value, registry); err != nil {
+				return err
 			}
 		}
 	}
@@ -184,21 +229,8 @@ func (sv *SchemaValidator) ValidateArguments(cap *Cap, arguments []interface{}, 
 		}
 
 		if found {
-			// Resolve the media URN to get the schema
-			resolved, err := argDef.Resolve(registry)
-			if err != nil {
-				return &SchemaValidationError{
-					Type:     "UnresolvableMediaUrn",
-					Argument: argDef.MediaUrn,
-					Details:  fmt.Sprintf("Could not resolve media URN '%s'", argDef.MediaUrn),
-				}
-			}
-
-			// Only validate if there's a schema
-			if resolved.Schema != nil {
-				if err := sv.ValidateArgumentWithSchema(&argDef, resolved.Schema, value); err != nil {
-					return err
-				}
+			if err := sv.ValidateArgument(&argDef, value, registry); err != nil {
+				return err
 			}
 		}
 	}
@@ -206,65 +238,59 @@ func (sv *SchemaValidator) ValidateArguments(cap *Cap, arguments []interface{}, 
 	return nil
 }
 
-// validateValueAgainstSchema performs the actual JSON schema validation
+// validateValueAgainstSchema holds value to one schema, the error naming
+// name (an argument's media URN) or the output.
 func (sv *SchemaValidator) validateValueAgainstSchema(name string, value interface{}, schema interface{}, context string) error {
-	// Convert schema to JSON string for gojsonschema
-	schemaBytes, err := json.Marshal(schema)
-	if err != nil {
+	details, err := sv.schemaRefusal(value, schema)
+	if err != nil || details == "" {
+		return err
+	}
+	if context == "argument" {
 		return &SchemaValidationError{
-			Type:    "SchemaCompilation",
-			Details: fmt.Sprintf("Failed to marshal schema: %v", err),
-			Context: context,
+			Type:     "MediaValidation",
+			Argument: name,
+			Details:  details,
+			Value:    value,
 		}
 	}
+	return &SchemaValidationError{
+		Type:    "OutputValidation",
+		Details: details,
+		Value:   value,
+	}
+}
 
-	// Convert value to JSON string for validation
+// schemaRefusal is why schema refuses value, one line for each of its errors:
+// "" when it takes it.
+func (sv *SchemaValidator) schemaRefusal(value interface{}, schema interface{}) (string, error) {
+	schemaBytes, err := json.Marshal(schema)
+	if err != nil {
+		return "", &SchemaValidationError{
+			Type:    "SchemaCompilation",
+			Details: fmt.Sprintf("Failed to marshal schema: %v", err),
+		}
+	}
 	valueBytes, err := json.Marshal(value)
 	if err != nil {
-		return &SchemaValidationError{
+		return "", &SchemaValidationError{
 			Type:    "InvalidJson",
 			Details: fmt.Sprintf("Failed to marshal value for validation: %v", err),
-			Context: context,
 			Value:   value,
 		}
 	}
-
-	// Create schema and document loaders
-	schemaLoader := gojsonschema.NewBytesLoader(schemaBytes)
-	documentLoader := gojsonschema.NewBytesLoader(valueBytes)
-
-	// Validate
-	result, err := gojsonschema.Validate(schemaLoader, documentLoader)
+	result, err := gojsonschema.Validate(gojsonschema.NewBytesLoader(schemaBytes), gojsonschema.NewBytesLoader(valueBytes))
 	if err != nil {
-		return &SchemaValidationError{
+		return "", &SchemaValidationError{
 			Type:    "SchemaCompilation",
 			Details: fmt.Sprintf("Failed to validate schema: %v", err),
-			Context: context,
 		}
 	}
-
-	// Check validation results
-	if !result.Valid() {
-		var errorDetails []string
-		for _, desc := range result.Errors() {
-			errorDetails = append(errorDetails, fmt.Sprintf("  - %s", desc))
-		}
-
-		if context == "argument" {
-			return &SchemaValidationError{
-				Type:     "MediaValidation",
-				Argument: name,
-				Details:  strings.Join(errorDetails, "\n"),
-				Value:    value,
-			}
-		} else {
-			return &SchemaValidationError{
-				Type:    "OutputValidation",
-				Details: strings.Join(errorDetails, "\n"),
-				Value:   value,
-			}
-		}
+	if result.Valid() {
+		return "", nil
 	}
-
-	return nil
+	lines := make([]string, 0, len(result.Errors()))
+	for _, desc := range result.Errors() {
+		lines = append(lines, fmt.Sprintf("  - %s", desc))
+	}
+	return strings.Join(lines, "\n"), nil
 }

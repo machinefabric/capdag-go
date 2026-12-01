@@ -26,6 +26,13 @@ type MediaValidation struct {
 	Signature *ByteSignature `json:"signature,omitempty"`
 }
 
+// IsEmpty reports whether the validation declares no rule at all.
+// Matches Rust: MediaValidation::is_empty
+func (v *MediaValidation) IsEmpty() bool {
+	return v.Min == nil && v.Max == nil && v.MinLength == nil && v.MaxLength == nil &&
+		v.Pattern == nil && len(v.AllowedValues) == 0 && v.Signature == nil
+}
+
 // ByteSignature is bytes a file holds at Offset and, with a Stride, again at
 // every Offset + k·Stride (the MPEG transport stream's sync byte at every
 // 188-byte packet: Hex "47", Offset 0, Stride 188).
@@ -336,15 +343,15 @@ func IsAliasToken(token string) bool {
 // lowercased name or an error — no lenient path.
 func NormalizeAliasName(name string) (string, error) {
 	if name == "" {
-		return "", &MediaDefError{Message: "alias name is empty"}
+		return "", &MediaDefError{Kind: MediaDefAliasName, Message: "alias name is empty"}
 	}
 	if strings.Contains(name, ":") {
-		return "", &MediaDefError{Message: fmt.Sprintf(
+		return "", &MediaDefError{Kind: MediaDefAliasName, Message: fmt.Sprintf(
 			"alias name '%s' contains ':' — aliases must never look like a tagged URN", name)}
 	}
 	// unicode.IsSpace is Unicode White_Space, Rust's char::is_whitespace.
 	if strings.IndexFunc(name, unicode.IsSpace) >= 0 {
-		return "", &MediaDefError{Message: fmt.Sprintf(
+		return "", &MediaDefError{Kind: MediaDefAliasName, Message: fmt.Sprintf(
 			"alias name '%s' contains whitespace", name)}
 	}
 	lowered := strings.Map(func(r rune) rune {
@@ -354,7 +361,7 @@ func NormalizeAliasName(name string) (string, error) {
 		return r
 	}, name)
 	if !aliasNameRe.MatchString(lowered) {
-		return "", &MediaDefError{Message: fmt.Sprintf(
+		return "", &MediaDefError{Kind: MediaDefAliasName, Message: fmt.Sprintf(
 			"alias name '%s' contains invalid characters; allowed: lowercase letters, digits, '.', '_', '-'", name)}
 	}
 	return lowered, nil

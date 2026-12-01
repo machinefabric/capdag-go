@@ -357,3 +357,33 @@ func Test603_as_bool_edge_cases(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, val)
 }
+
+// TEST8504: a response is held to an output whose type names a set of values by the definition of each shape: text matches prose or pip requirements content, and binary data, which neither definition's value is, is refused naming the media type of each.
+func Test8504_AResponseIsHeldToEachShapeOfItsOutput(t *testing.T) {
+	const content = "media:enc=utf8;text=prose|pip-requirements"
+	registry := newTestMediaDefSource()
+	for _, def := range []media.StoredMediaDef{
+		{Urn: "media:enc=utf8;text=prose", MediaType: "text/plain", Title: "Prose"},
+		{Urn: "media:enc=utf8;text=pip-requirements", MediaType: "text/x-pip-requirements", Title: "Pip Requirements"},
+	} {
+		require.NoError(t, registry.AddSpec(def))
+	}
+	capUrn, err := urn.NewCapUrnFromString(`cap:in="media:void";write;out="` + content + `"`)
+	require.NoError(t, err)
+	writer := NewCap(capUrn, "Write", []string{"write"})
+	writer.AddOutput(*NewCapOutput(content, "content", "The content"))
+
+	text := NewResponseWrapperFromText([]byte("requests==2.0"))
+	matched, err := text.MatchesOutputType(writer, registry)
+	require.NoError(t, err)
+	assert.True(t, matched, "text is a value of either shape")
+	require.NoError(t, text.ValidateAgainstCap(writer, registry))
+
+	binary := NewResponseWrapperFromBinary([]byte{0, 1, 2})
+	matched, err = binary.MatchesOutputType(writer, registry)
+	require.NoError(t, err)
+	assert.False(t, matched, "binary data is a value of neither shape")
+	refused := binary.ValidateAgainstCap(writer, registry)
+	require.Error(t, refused)
+	assert.Contains(t, refused.Error(), "text/x-pip-requirements or text/plain")
+}

@@ -1,6 +1,6 @@
 module github.com/machinefabric/capdag-go
 
-// version: 1.687.179
+// version: 1.688.190
 
 go 1.22
 

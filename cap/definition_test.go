@@ -543,14 +543,12 @@ func Test6248_CapWithMediaDefs(t *testing.T) {
 	args := cap.GetArgs()
 	require.Len(t, args, 1)
 	arg := args[0]
-	resolved, err := arg.Resolve(registry)
-	require.NoError(t, err)
+	resolved := oneDefinition(t)(arg.Resolve(registry))
 	assert.Equal(t, "text/plain", resolved.MediaType)
 	assert.Equal(t, media.ProfileStr, resolved.ProfileURI)
 
 	// Resolve the output spec
-	outResolved, err := cap.MainOutput().Resolve(registry)
-	require.NoError(t, err)
+	outResolved := oneDefinition(t)(cap.MainOutput().Resolve(registry))
 	assert.Equal(t, "application/json", outResolved.MediaType)
 	assert.NotNil(t, outResolved.Schema)
 }

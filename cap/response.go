@@ -187,19 +187,26 @@ func (rw *ResponseWrapper) ValidateAgainstCap(cap *Cap, registry media.MediaDefS
 		}
 		value = text
 	case ResponseContentTypeBinary:
-		// Binary outputs can't be validated as JSON, validate the response type instead
+		// Binary outputs can't be validated as JSON; the response's kind is
+		// held to the output's type instead: binary data is a value of it when
+		// some shape's definition guarantees no character encoding.
 		if output := cap.MainOutput(); output != nil {
-			resolved, err := output.Resolve(registry)
+			definitions, err := output.Resolve(registry)
 			if err != nil {
 				return fmt.Errorf("failed to resolve output media URN '%s': %w", output.MediaUrn, err)
 			}
-			if resolved.HasEncoding() {
-				return fmt.Errorf(
-					"cap %s expects %s output but received binary data",
-					cap.UrnString(),
-					resolved.MediaType,
-				)
+			mediaTypes := make([]string, 0, len(definitions))
+			for _, definition := range definitions {
+				if !definition.HasEncoding() {
+					return nil
+				}
+				mediaTypes = append(mediaTypes, definition.MediaType)
 			}
+			return fmt.Errorf(
+				"cap %s expects %s output but received binary data",
+				cap.UrnString(),
+				strings.Join(mediaTypes, " or "),
+			)
 		}
 		return nil
 	}
@@ -221,7 +228,9 @@ func (rw *ResponseWrapper) GetContentType() string {
 	return "unknown"
 }
 
-// MatchesOutputType checks if response matches expected output type.
+// MatchesOutputType checks if response matches expected output type: the
+// output's media URN resolves to the definition of each shape of its base, and
+// the response matches when it matches some one of them.
 // Returns error if the output spec cannot be resolved - no fallbacks.
 func (rw *ResponseWrapper) MatchesOutputType(cap *Cap, registry media.MediaDefSource) (bool, error) {
 	output := cap.MainOutput()
@@ -229,25 +238,34 @@ func (rw *ResponseWrapper) MatchesOutputType(cap *Cap, registry media.MediaDefSo
 		return false, fmt.Errorf("cap '%s' has no output definition", cap.UrnString())
 	}
 
-	// Resolve the output media URN to get the media type - fail hard if resolution fails
-	resolved, err := output.Resolve(registry)
+	// Resolve the output media URN to its definitions - fail hard if resolution fails
+	definitions, err := output.Resolve(registry)
 	if err != nil {
 		return false, fmt.Errorf("failed to resolve output media URN '%s' for cap '%s': %w", output.MediaUrn, cap.UrnString(), err)
 	}
+	for _, definition := range definitions {
+		if rw.matchesDefinition(definition) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 
+// matchesDefinition says whether the response is of the kind a value of one
+// definition is.
+func (rw *ResponseWrapper) matchesDefinition(definition *media.ResolvedMediaDef) bool {
 	switch rw.contentType {
 	case ResponseContentTypeJSON:
 		// JSON response matches structured outputs (map/list)
-		return resolved.IsStructured(), nil
+		return definition.IsStructured()
 	case ResponseContentTypeText:
 		// Text response matches text-representable (enc=), non-structured outputs (scalars)
-		return resolved.HasEncoding() && !resolved.IsStructured(), nil
+		return definition.HasEncoding() && !definition.IsStructured()
 	case ResponseContentTypeBinary:
 		// Binary response matches opaque-byte outputs: not text-representable
 		// (no enc=) and not structured (no record/json). A JSON-record output is
 		// structured, so it is matched by the JSON branch, not here.
-		return !resolved.HasEncoding() && !resolved.IsStructured(), nil
+		return !definition.HasEncoding() && !definition.IsStructured()
 	}
-
-	return false, nil
+	panic(fmt.Sprintf("ResponseWrapper has no content type (%v)", rw.contentType))
 }
