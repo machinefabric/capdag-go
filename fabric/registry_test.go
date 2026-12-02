@@ -1838,6 +1838,48 @@ func Test7405_every_library_reads_the_media_index_any_of_them_wrote(t *testing.T
 		"the Go library writes the index its fixture holds")
 }
 
+// TEST7436: a live media definition says which way its feed runs: one with
+// no direction, or another than in or out, is an error naming it; a live
+// source is listed by LiveSourceDefs and not by LiveOutputDefs, a live output
+// the other way round.
+func Test7436_a_live_definition_says_which_way_its_feed_runs(t *testing.T) {
+	const record = "media:enc=utf8;fmt=json;record"
+	live := func(mediaURN string, metadata map[string]any) media.StoredMediaDef {
+		return media.StoredMediaDef{
+			Urn:       mediaURN,
+			Version:   1,
+			MediaType: "application/x-live-feed-reference",
+			Title:     mediaURN + " feed",
+			Metadata:  metadata,
+		}
+	}
+
+	registry := NewForTest()
+	require.NoError(t, registry.AddSpec(live("media:live;quiet", map[string]any{"content": record})))
+	_, err := registry.LiveSourceDefs()
+	require.Error(t, err, "a live definition with no direction is refused")
+	assert.Contains(t, err.Error(), "live media def 'media:live;quiet' says no direction its feed runs")
+
+	registry = NewForTest()
+	require.NoError(t, registry.AddSpec(live("media:live;sideways", map[string]any{"direction": "both", "content": record})))
+	_, err = registry.LiveOutputDefs()
+	require.Error(t, err, "another direction is refused")
+	assert.Contains(t, err.Error(), "both")
+
+	registry = NewForTest()
+	require.NoError(t, registry.AddSpec(live("media:audio;live;microphone", map[string]any{"direction": "in", "content": "media:audio;audio-frames;pcm"})))
+	require.NoError(t, registry.AddSpec(live("media:live;socket", map[string]any{"direction": "out", "content": record})))
+	sources, err := registry.LiveSourceDefs()
+	require.NoError(t, err)
+	require.Len(t, sources, 1, "a live output is no source")
+	assert.Equal(t, "media:audio;live;microphone", sources[0].Urn)
+	outputs, err := registry.LiveOutputDefs()
+	require.NoError(t, err)
+	require.Len(t, outputs, 1, "a live source is no output")
+	assert.Equal(t, "media:live;socket", outputs[0].Urn)
+	assert.Equal(t, record, outputs[0].Content)
+}
+
 // TEST7404: the media of the pinned manifest are read once to tell its live
 // feeds and its file types: asking for the live feeds and the file types
 // again, any number of times, reads none of them again. A manifest whose media
