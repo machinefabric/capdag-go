@@ -114,18 +114,6 @@ func testManifestWithCaps(capURNs []string) map[string]interface{} {
 	}
 }
 
-// serveRelayHandshake sends the initial RelayNotify carrying capURNs
-// and, when that cap list is non-empty, answers the relay switch's
-// end-to-end identity probe by echoing the nonce back verbatim. It
-// mirrors Rust's `slave_notify_with_identity` test helper: the
-// constructor (and Rust's add_master) run an identity verification
-// round-trip whenever the master advertises at least one cap, so a
-// slave that advertises caps MUST satisfy the probe before any further
-// REQ/response traffic. An empty cap list skips the probe (no handler
-// chain to test), matching the production gate.
-//
-// On any I/O error it reports via t.Errorf and returns false so the
-// caller's goroutine can bail out cleanly.
 // expectPolicy reads the frame a switch sends right after a master's first
 // RelayNotify: its policy (12.2 §Policy).
 func expectPolicy(t *testing.T, reader *FrameReader) bool {
@@ -138,18 +126,48 @@ func expectPolicy(t *testing.T, reader *FrameReader) bool {
 	return true
 }
 
+// serveRelayHandshake sends the initial RelayNotify of one cartridge
+// carrying capURNs, reads the switch's policy, and answers the switch's
+// end-to-end identity probe by echoing the nonce back verbatim. It mirrors
+// Rust's `slave_notify_with_identity` test helper: the constructor (and
+// AddMaster) probe a master whenever it has an attached cartridge, with caps
+// or without, so the slave MUST satisfy the probe before any further
+// REQ/response traffic.
+//
+// On any I/O error it reports via t.Errorf and returns false so the
+// caller's goroutine can bail out cleanly.
 func serveRelayHandshake(t *testing.T, reader *FrameReader, writer *FrameWriter, capURNs []string) bool {
 	t.Helper()
-	return serveRelayHandshakeWith(t, reader, writer, testManifestWithCaps(capURNs), len(capURNs) > 0)
+	return serveRelayHandshakeWith(t, reader, writer, testManifestWithCaps(capURNs))
+}
+
+// manifestHasAttachedCartridge reports whether a test manifest lists a
+// cartridge with no attachment error: the switch probes a master's identity
+// only then, addressed to the first such cartridge.
+func manifestHasAttachedCartridge(manifest map[string]interface{}) bool {
+	cartridges, _ := manifest["installed_cartridges"].([]interface{})
+	for _, cartridge := range cartridges {
+		if cartridge.(map[string]interface{})["attachment_error"] == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // serveRelayHandshakeWith is serveRelayHandshake for a manifest built by the
-// caller; hasCaps says whether it advertises any cap, and so whether the
-// switch probes the master's identity.
-func serveRelayHandshakeWith(t *testing.T, reader *FrameReader, writer *FrameWriter, manifest map[string]interface{}, hasCaps bool) bool {
+// caller; it answers the identity probe when the manifest has an attached
+// cartridge.
+func serveRelayHandshakeWith(t *testing.T, reader *FrameReader, writer *FrameWriter, manifest map[string]interface{}) bool {
+	t.Helper()
+	return serveRelayHandshakeWithLimits(t, reader, writer, manifest, DefaultLimits())
+}
+
+// serveRelayHandshakeWithLimits is serveRelayHandshakeWith announcing limits
+// in the RelayNotify.
+func serveRelayHandshakeWithLimits(t *testing.T, reader *FrameReader, writer *FrameWriter, manifest map[string]interface{}, limits Limits) bool {
 	t.Helper()
 	manifestJSON, _ := json.Marshal(manifest)
-	if err := SendNotify(writer, manifestJSON, DefaultLimits()); err != nil {
+	if err := SendNotify(writer, manifestJSON, limits); err != nil {
 		t.Errorf("serveRelayHandshake: SendNotify: %v", err)
 		return false
 	}
@@ -160,8 +178,8 @@ func serveRelayHandshakeWith(t *testing.T, reader *FrameReader, writer *FrameWri
 		t.Errorf("serveRelayHandshake: the frame after RelayNotify must be the switch's policy: %v %v", policy, err)
 		return false
 	}
-	if !hasCaps {
-		// No caps advertised — production skips the identity probe.
+	if !manifestHasAttachedCartridge(manifest) {
+		// No cartridge attached — the switch has nothing to probe.
 		return true
 	}
 
@@ -299,7 +317,7 @@ func Test7193_peer_request_takes_no_admission_permit(t *testing.T) {
 		capacityOne := testManifestWithCaps([]string{testCapIdentity, served})
 		stats := capacityOne["installed_cartridges"].([]interface{})[0].(map[string]interface{})["runtime_stats"].(map[string]interface{})
 		stats["pools"].(map[string]interface{})[PoolAll] = map[string]interface{}{"declared": 1, "configured": 1, "active": 0, "queued": 0}
-		if !serveRelayHandshakeWith(t, reader, writer, capacityOne, true) {
+		if !serveRelayHandshakeWith(t, reader, writer, capacityOne) {
 			return
 		}
 		reqs := 0
@@ -429,7 +447,7 @@ func Test7420_two_cartridges_on_one_master_serve_one_cap_and_each_call_is_addres
 	go func() {
 		reader := NewFrameReader(slaveRead)
 		writer := NewFrameWriter(slaveWrite)
-		if !serveRelayHandshakeWith(t, reader, writer, roster, true) {
+		if !serveRelayHandshakeWith(t, reader, writer, roster) {
 			return
 		}
 		for {
@@ -1012,15 +1030,15 @@ func Test434_relay_switch_limits_negotiation_minimum(t *testing.T) {
 	go func() {
 		reader := NewFrameReader(slaveRead1)
 		writer := NewFrameWriter(slaveWrite1)
-		manifest := testManifestWithCaps([]string{})
-		manifestJSON, _ := json.Marshal(manifest)
 		limits1 := Limits{
 			MaxFrame:         1_000_000,
 			MaxChunk:         100_000,
 			MaxReorderBuffer: DefaultMaxReorderBuffer,
 			InitialCredit:    DefaultInitialCredit,
 		}
-		SendNotify(writer, manifestJSON, limits1)
+		if !serveRelayHandshakeWithLimits(t, reader, writer, testManifestWithCaps(nil), limits1) {
+			return
+		}
 		for {
 			if _, err := reader.ReadFrame(); err != nil {
 				return
@@ -1031,15 +1049,15 @@ func Test434_relay_switch_limits_negotiation_minimum(t *testing.T) {
 	go func() {
 		reader := NewFrameReader(slaveRead2)
 		writer := NewFrameWriter(slaveWrite2)
-		manifest := testManifestWithCaps([]string{})
-		manifestJSON, _ := json.Marshal(manifest)
 		limits2 := Limits{
 			MaxFrame:         2_000_000,
 			MaxChunk:         50_000,
 			MaxReorderBuffer: DefaultMaxReorderBuffer,
 			InitialCredit:    DefaultInitialCredit,
 		}
-		SendNotify(writer, manifestJSON, limits2)
+		if !serveRelayHandshakeWithLimits(t, reader, writer, testManifestWithCaps(nil), limits2) {
+			return
+		}
 		for {
 			if _, err := reader.ReadFrame(); err != nil {
 				return
@@ -1776,8 +1794,8 @@ func buildSwitchWithNMasters(t *testing.T, n int) *RelaySwitch {
 // buildSwitchWithNCaplessMasters builds a switch whose masters connect
 // but RelayNotify an EMPTY cap set — mirrors the real-world "cartridges
 // still inspecting / verifying" state where the master has connected
-// but no cartridge has reached Operational yet. An empty cap set skips
-// the identity probe (no handler chain to test). Mirrors Rust's
+// but no cartridge has reached Operational yet. Its one cartridge is
+// attached, so each master still answers the identity probe. Mirrors Rust's
 // build_switch_with_n_capless_masters.
 func buildSwitchWithNCaplessMasters(t *testing.T, n int) *RelaySwitch {
 	t.Helper()
