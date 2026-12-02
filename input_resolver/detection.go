@@ -28,7 +28,14 @@ package input_resolver
 // it says what the content is (a CSV file is a list of records), never how many
 // values are in transit, which is the planner's IsSequence. What is left is
 // what the file is; more than one is a genuine alternative a host may offer.
-// PrimaryMedia picks the one a host that cannot ask uses.
+// PrimaryMedia picks the one a host that cannot ask uses, of what detection
+// settled.
+//
+// Without the bytes (a source named by its extension, a host with no file in
+// hand) a file is one of the kinds its extension names, and so the least type
+// that holds them all, their join (ExtensionType); an extension whose join has
+// a shape that is no file type names no source and is refused, naming its
+// kinds (InputErrNamesNoSource).
 //
 // What this file does itself is the I/O the model is handed: reading the
 // content, evaluating each definition's rules against it, and asking the
@@ -109,7 +116,8 @@ type FileMedia struct {
 	Media []string
 }
 
-// Primary is the one media a host that cannot ask uses (PrimaryMedia).
+// Primary is the one media a host that cannot ask labels the file with: the
+// primary of what detection settled (PrimaryMedia).
 func (f *FileMedia) Primary() string {
 	primary, ok, err := PrimaryMedia(f.Media)
 	if err != nil {
@@ -371,9 +379,13 @@ func settle(survivors []*urn.MediaUrn, valueAdapters *ValueAdapterRegistry, read
 	return kept, nil
 }
 
-// PrimaryMedia is the one media a host that cannot ask uses: the most
-// specific, the first of them on a tie (the model's Primary). ok is false only
-// for an empty list; a member that is no media URN is an error naming it.
+// PrimaryMedia is the one media a host that cannot ask uses, of what
+// detection settled (FileMedia.Media): the most specific, the first of them on
+// a tie (the model's Primary). It is taken only of what detection settles,
+// never of the kinds an extension names (ExtensionMedia), which it would
+// choose among by their order: a file known by its name alone is their join
+// (ExtensionType). ok is false only for an empty list; a member that is no
+// media URN is an error naming it.
 func PrimaryMedia(mediaUrns []string) (primary string, ok bool, err error) {
 	all := make([]taggedformal.Wf, 0, len(mediaUrns))
 	for _, m := range mediaUrns {
@@ -550,19 +562,59 @@ func DetectFileMedia(
 // ExtensionMedia is what a file with this extension may be before its content
 // is read: the kinds its extension names, in the candidates' order, each read
 // complete. With no rules read and no cartridge asked, the model's rule keeps
-// every base (bases_stand); a file of the extension is one of them, and their
-// join is what it is known to be by its name. Hosts that name a file's media
-// from its name alone use this, and PrimaryMedia when they need one.
+// every base (bases_stand). A file of the extension is one of them, and their
+// join is what it is by its name alone (ExtensionType); none of them is what
+// it is by its name.
 func ExtensionMedia(extension string, registry *fabric.FabricRegistry) ([]string, error) {
-	path := "*." + extension
-	candidates, err := candidatesFor(path, strings.ToLower(extension), registry)
+	kinds, err := extensionKinds(extension, registry)
 	if err != nil {
 		return nil, err
 	}
-	kinds := standingKinds(candidates)
 	out := make([]string, 0, len(kinds))
 	for _, u := range kinds {
 		out = append(out, u.String())
 	}
 	return out, nil
+}
+
+// ExtensionType is what a file is by its extension alone, for a host without
+// its bytes: the join of the kinds its extension names (ExtensionMedia), the
+// least type that holds every one of them (.txt is
+// media:enc=utf8;ext=txt;text=prose|pip-requirements). A plan begins on it
+// only when every shape it may have, read complete, is a file type of the
+// fabric, as the planner admits a source (MediaUrn.EndsOn over
+// FabricRegistry.FileTypeBookends); an extension whose join has a shape that
+// is no file type names no source, and is refused naming its kinds
+// (InputErrNamesNoSource): .ts, TypeScript or a transport stream, joins to a
+// type one of whose shapes is UTF-8 text with ext=ts. A host with the file in
+// hand detects it (DetectFileMedia) instead.
+func ExtensionType(extension string, registry *fabric.FabricRegistry) (*urn.MediaUrn, error) {
+	extension = strings.ToLower(extension)
+	kinds, err := extensionKinds(extension, registry)
+	if err != nil {
+		return nil, err
+	}
+	join := urn.LeastUpperBound(kinds)
+	bookends, err := registry.FileTypeBookends()
+	if err != nil {
+		return nil, FabricUnavailableError("*."+extension, err.Error())
+	}
+	if _, ok := join.EndsOn(bookends); ok {
+		return join, nil
+	}
+	names := make([]string, 0, len(kinds))
+	for _, kind := range kinds {
+		names = append(names, kind.String())
+	}
+	return nil, NamesNoSourceError(extension, names, join.String())
+}
+
+// extensionKinds is the kinds an extension names that stand before its
+// content is read (ExtensionMedia).
+func extensionKinds(extension string, registry *fabric.FabricRegistry) ([]*urn.MediaUrn, error) {
+	candidates, err := candidatesFor("*."+extension, strings.ToLower(extension), registry)
+	if err != nil {
+		return nil, err
+	}
+	return standingKinds(candidates), nil
 }
