@@ -77,6 +77,17 @@ func recvCartridgeFrame(reader *FrameReader) (*Frame, error) {
 // run_cartridge_identity_echo / drainIdentityRequest: read REQ + body
 // (STREAM_START → CHUNK(s) → STREAM_END → END), then echo the concatenated
 // payload back as STREAM_START → CHUNK → STREAM_END → END.
+// addressOf is the address of the host's cartridge idx, as a switch names it
+// in a REQ, for tests that play the switch.
+func addressOf(t *testing.T, host *CartridgeHost, idx int) CartridgeAddress {
+	t.Helper()
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	record := host.cartridges[idx].installedIdentity
+	require.NotNil(t, record, "an attached or registered cartridge has an identity")
+	return CartridgeAddressOf(record)
+}
+
 // newTestHost is a host given its policy (`full`) before anything is
 // attached, as a host behind a switch is before the switch routes to it.
 func newTestHost() *CartridgeHost {
@@ -185,19 +196,15 @@ func Test6601_attached_cartridge_identity_derived_from_manifest(t *testing.T) {
 	assert.Nil(t, installedCartridgeRecordFromManifest(invalid))
 }
 
-// TEST413: Register cartridge adds entries to cap_table
-func Test413_register_cartridge_adds_cap_table(t *testing.T) {
+// TEST413: Register cartridge records its caps
+func Test413_register_cartridge_records_its_caps(t *testing.T) {
 	host := newTestHost()
 	host.RegisterCartridge("/path/to/converter", "converter", "1.0", CartridgeChannelRelease, nil, capGroupsFromURNs(t, "cap:convert", "cap:analyze"))
 
 	host.mu.Lock()
 	defer host.mu.Unlock()
 
-	assert.Equal(t, 2, len(host.capTable), "must have 2 cap table entries")
-	assert.Equal(t, "cap:convert", host.capTable[0].capUrn)
-	assert.Equal(t, 0, host.capTable[0].cartridgeIdx)
-	assert.Equal(t, "cap:analyze", host.capTable[1].capUrn)
-	assert.Equal(t, 0, host.capTable[1].cartridgeIdx)
+	assert.Equal(t, []string{"cap:convert", "cap:analyze"}, capURNsFromGroups(host.cartridges[0].capGroups))
 
 	assert.Equal(t, 1, len(host.cartridges))
 	assert.False(t, host.cartridges[0].running, "registered cartridge must not be running")
@@ -217,7 +224,11 @@ func Test6594_capabilities_empty_initially(t *testing.T) {
 // TEST415: REQ for known cap triggers spawn attempt (verified by expected spawn error for non-existent binary)
 func Test415_req_triggers_spawn(t *testing.T) {
 	host := newTestHost()
-	host.RegisterCartridge("/nonexistent/cartridge/binary", "cartridge", "1.0", CartridgeChannelRelease, nil, capGroupsFromURNs(t, "cap:test"))
+	// A binary that cannot be started: its identity is its hash.
+	binPath := filepath.Join(t.TempDir(), "cartridge")
+	require.NoError(t, os.WriteFile(binPath, []byte("not an executable"), 0o644))
+	host.RegisterCartridge(binPath, "cartridge", "1.0", CartridgeChannelRelease, nil, capGroupsFromURNs(t, "cap:test"))
+	target := addressOf(t, host, 0)
 
 	// Set up relay pipes
 	relayRead, engineWrite := net.Pipe()
@@ -230,6 +241,9 @@ func Test415_req_triggers_spawn(t *testing.T) {
 		writer := NewFrameWriter(engineWrite)
 		reqId := NewMessageIdRandom()
 		req := NewReq(reqId, "cap:test", []byte("hello"), "text/plain")
+		target.Stamp(req)
+		xid := NewMessageIdFromUint(1)
+		req.RoutingId = &xid
 		writer.WriteFrame(req)
 
 		// Read the ERR response, skipping the host's RelayNotify
@@ -288,6 +302,7 @@ func startBundled(t *testing.T, recorded func(dir string) string) (string, strin
 		CapGroups:    capGroupsFromURNs(t, capUrn),
 		BundleSHA256: &hash,
 	})
+	target0 := addressOf(t, host, 0)
 	// Registration takes the recorded hash as the cartridge's identity rather
 	// than hashing the directory.
 	require.NotNil(t, host.cartridges[0].installedCartridgeRecord())
@@ -296,6 +311,7 @@ func startBundled(t *testing.T, recorded func(dir string) string) (string, strin
 	out := &relayOutbound{ch: make(chan *Frame, 16)}
 	xid := NewMessageIdFromUint(1)
 	req := NewReq(NewMessageIdRandom(), capUrn, []byte{}, "text/plain")
+	target0.Stamp(req)
 	req.RoutingId = &xid
 	require.NoError(t, host.handleRelayFrame(req, out))
 
@@ -455,6 +471,7 @@ func Test417_route_req_by_cap_urn(t *testing.T) {
 	require.NoError(t, err)
 	_, err = host.AttachCartridge(hostReadB, hostWriteB)
 	require.NoError(t, err)
+	target0 := addressOf(t, host, 0)
 
 	// Relay pipes
 	relayRead, engineWrite := net.Pipe()
@@ -470,6 +487,7 @@ func Test417_route_req_by_cap_urn(t *testing.T) {
 		reqId := NewMessageIdRandom()
 		xid := NewMessageIdFromUint(1)
 		req := NewReq(reqId, "cap:convert", []byte{}, "text/plain")
+		target0.Stamp(req)
 		req.RoutingId = &xid
 		writer.WriteFrame(req)
 		end := NewEnd(reqId, nil)
@@ -552,6 +570,7 @@ func Test418_route_continuation_by_req_id(t *testing.T) {
 	host := newTestHost()
 	_, err := host.AttachCartridge(hostReadP, hostWriteP)
 	require.NoError(t, err)
+	target0 := addressOf(t, host, 0)
 
 	relayRead, engineWrite := net.Pipe()
 	engineRead, relayWrite := net.Pipe()
@@ -565,7 +584,9 @@ func Test418_route_continuation_by_req_id(t *testing.T) {
 		reqId := NewMessageIdRandom()
 		xid := NewMessageIdFromUint(1)
 		stamp := func(f *Frame) *Frame { f.RoutingId = &xid; return f }
-		writer.WriteFrame(stamp(NewReq(reqId, "cap:cont", []byte{}, "text/plain")))
+		req := NewReq(reqId, "cap:cont", []byte{}, "text/plain")
+		target0.Stamp(req)
+		writer.WriteFrame(stamp(req))
 		writer.WriteFrame(stamp(NewStreamStart(reqId, "arg-0", "media:", nil)))
 		payload := []byte("payload-data")
 		checksum := ComputeChecksum(payload)
@@ -711,6 +732,7 @@ func Test420_cartridge_frames_forwarded_to_relay(t *testing.T) {
 	host := newTestHost()
 	_, err := host.AttachCartridge(hostReadP, hostWriteP)
 	require.NoError(t, err)
+	target0 := addressOf(t, host, 0)
 
 	relayRead, engineWrite := net.Pipe()
 	engineRead, relayWrite := net.Pipe()
@@ -727,6 +749,7 @@ func Test420_cartridge_frames_forwarded_to_relay(t *testing.T) {
 		reqId := NewMessageIdRandom()
 		xid := NewMessageIdFromUint(1)
 		req := NewReq(reqId, "cap:fwd", []byte{}, "text/plain")
+		target0.Stamp(req)
 		req.RoutingId = &xid
 		writer.WriteFrame(req)
 		end := NewEnd(reqId, nil)
@@ -870,6 +893,7 @@ func Test422_cartridge_death_sends_err(t *testing.T) {
 	host := newTestHost()
 	_, err := host.AttachCartridge(hostReadP, hostWriteP)
 	require.NoError(t, err)
+	target0 := addressOf(t, host, 0)
 
 	relayRead, engineWrite := net.Pipe()
 	engineRead, relayWrite := net.Pipe()
@@ -900,6 +924,7 @@ func Test422_cartridge_death_sends_err(t *testing.T) {
 		reqId := NewMessageIdRandom()
 		xid := NewMessageIdFromUint(1)
 		req := NewReq(reqId, "cap:die", []byte("hello"), "text/plain")
+		target0.Stamp(req)
 		req.RoutingId = &xid
 		require.NoError(t, writer.WriteFrame(req))
 		end := NewEnd(reqId, nil)
@@ -994,6 +1019,8 @@ func Test423_multi_cartridge_distinct_caps(t *testing.T) {
 	require.NoError(t, err)
 	_, err = host.AttachCartridge(hostReadB, hostWriteB)
 	require.NoError(t, err)
+	target0 := addressOf(t, host, 0)
+	target1 := addressOf(t, host, 1)
 
 	relayRead, engineWrite := net.Pipe()
 	engineRead, relayWrite := net.Pipe()
@@ -1011,6 +1038,7 @@ func Test423_multi_cartridge_distinct_caps(t *testing.T) {
 		alphaId := NewMessageIdRandom()
 		alphaXid := NewMessageIdFromUint(1)
 		alphaReq := NewReq(alphaId, "cap:alpha", []byte{}, "text/plain")
+		target0.Stamp(alphaReq)
 		alphaReq.RoutingId = &alphaXid
 		writer.WriteFrame(alphaReq)
 		alphaEnd := NewEnd(alphaId, nil)
@@ -1021,6 +1049,7 @@ func Test423_multi_cartridge_distinct_caps(t *testing.T) {
 		betaId := NewMessageIdRandom()
 		betaXid := NewMessageIdFromUint(2)
 		betaReq := NewReq(betaId, "cap:beta", []byte{}, "text/plain")
+		target1.Stamp(betaReq)
 		betaReq.RoutingId = &betaXid
 		writer.WriteFrame(betaReq)
 		betaEnd := NewEnd(betaId, nil)
@@ -1062,6 +1091,334 @@ func Test423_multi_cartridge_distinct_caps(t *testing.T) {
 	defer mu.Unlock()
 	assert.Equal(t, []byte("from-A"), responses["alpha"])
 	assert.Equal(t, []byte("from-B"), responses["beta"])
+}
+
+// stamperManifest is the manifest of a cartridge called name that serves the
+// identity cap and capUrn.
+func stamperManifest(t *testing.T, name, capUrn string) string {
+	t.Helper()
+	identityArgs := []interface{}{map[string]interface{}{
+		"media_urn": "media:", "name": "input", "required": true,
+		"sources": []interface{}{map[string]interface{}{"stdin": "media:"}},
+	}}
+	identityOutputs := []interface{}{map[string]interface{}{
+		"media_urn": "media:", "name": "output", "output_description": "output",
+	}}
+	manifest, err := json.Marshal(map[string]interface{}{
+		"name": name, "version": "1.0", "channel": "release", "registry_url": nil,
+		"cap_groups": []interface{}{map[string]interface{}{
+			"name": "default",
+			"caps": []interface{}{
+				map[string]interface{}{"urn": "cap:effect=none", "title": "identity", "aliases": []interface{}{"identity"}, "args": identityArgs, "outputs": identityOutputs},
+				map[string]interface{}{"urn": capUrn, "title": "stamp", "aliases": []interface{}{"stamp"}, "args": []interface{}{}},
+			},
+		}},
+	})
+	require.NoError(t, err)
+	return string(manifest)
+}
+
+// TEST7421: a host carrying two cartridges that serve one cap delivers a call
+// to the cartridge the switch addressed it to, the second attached here; the
+// first, which serves the cap too, is sent nothing.
+func Test7421_a_call_is_delivered_to_the_addressed_one_of_two_cartridges_serving_its_cap(t *testing.T) {
+	const served = `cap:in="media:void";stamp;out="media:void"`
+	seen := make(chan string, 4)
+	var wg sync.WaitGroup
+	stamper := func(name string, read, write net.Conn) {
+		defer wg.Done()
+		simulateCartridge(t, read, write, stamperManifest(t, name, served), func(r *FrameReader, w *FrameWriter) {
+			for {
+				frame, err := r.ReadFrame()
+				if err != nil {
+					return
+				}
+				if frame.FrameType != FrameTypeReq {
+					continue
+				}
+				seen <- name
+				for {
+					f, err := r.ReadFrame()
+					if err != nil || f.FrameType == FrameTypeEnd {
+						break
+					}
+				}
+				w.WriteFrame(NewEnd(frame.Id, []byte(name)))
+			}
+		})
+		read.Close()
+		write.Close()
+	}
+
+	hostReadA, cartridgeWriteA := net.Pipe()
+	cartridgeReadA, hostWriteA := net.Pipe()
+	hostReadB, cartridgeWriteB := net.Pipe()
+	cartridgeReadB, hostWriteB := net.Pipe()
+	wg.Add(2)
+	go stamper("stamper-a", cartridgeReadA, cartridgeWriteA)
+	go stamper("stamper-b", cartridgeReadB, cartridgeWriteB)
+
+	host := newTestHost()
+	_, err := host.AttachCartridge(hostReadA, hostWriteA)
+	require.NoError(t, err)
+	_, err = host.AttachCartridge(hostReadB, hostWriteB)
+	require.NoError(t, err)
+	second := addressOf(t, host, 1)
+
+	relayRead, engineWrite := net.Pipe()
+	engineRead, relayWrite := net.Pipe()
+	answered := make(chan []byte, 1)
+	go func() {
+		writer := NewFrameWriter(engineWrite)
+		reader := NewFrameReader(engineRead)
+		reqId := NewMessageIdRandom()
+		xid := NewMessageIdFromUint(1)
+		req := NewReq(reqId, served, []byte{}, "text/plain")
+		second.Stamp(req)
+		req.RoutingId = &xid
+		writer.WriteFrame(req)
+		end := NewEnd(reqId, nil)
+		end.RoutingId = &xid
+		writer.WriteFrame(end)
+		frame, err := recvCartridgeFrame(reader)
+		if err == nil && frame.FrameType == FrameTypeEnd {
+			answered <- frame.Payload
+		} else {
+			answered <- nil
+		}
+		engineWrite.Close()
+		engineRead.Close()
+	}()
+
+	host.Run(relayRead, relayWrite, nil)
+	relayRead.Close()
+	relayWrite.Close()
+
+	assert.Equal(t, []byte("stamper-b"), <-answered, "the addressed cartridge answers")
+	assert.Equal(t, "stamper-b", <-seen)
+	select {
+	case other := <-seen:
+		t.Fatalf("the other cartridge is sent nothing, but %s was", other)
+	default:
+	}
+
+	hostReadA.Close()
+	hostWriteA.Close()
+	hostReadB.Close()
+	hostWriteB.Close()
+	wg.Wait()
+}
+
+// TEST7423: a host delivers only calls addressed to a cartridge it carries. A
+// REQ addressed to one it does not carry is answered CARTRIDGE_NOT_FOUND
+// naming it; a REQ naming no cartridge, or naming one in words that are no
+// address, did not come from a switch and is answered PROTOCOL_VIOLATION
+// (internal). None of them reaches the cartridge, and the host serves on.
+func Test7423_a_host_refuses_a_call_addressed_to_no_cartridge_it_carries(t *testing.T) {
+	const served = `cap:in="media:void";stamp;out="media:void"`
+	delivered := make(chan *Frame, 4)
+	hostRead, cartridgeWrite := net.Pipe()
+	cartridgeRead, hostWrite := net.Pipe()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		simulateCartridge(t, cartridgeRead, cartridgeWrite, stamperManifest(t, "stamper", served), func(r *FrameReader, w *FrameWriter) {
+			for {
+				frame, err := r.ReadFrame()
+				if err != nil {
+					return
+				}
+				if frame.FrameType == FrameTypeReq {
+					delivered <- frame
+				}
+			}
+		})
+		cartridgeRead.Close()
+		cartridgeWrite.Close()
+	}()
+
+	host := newTestHost()
+	_, err := host.AttachCartridge(hostRead, hostWrite)
+	require.NoError(t, err)
+	elsewhere := addressOf(t, host, 0)
+	elsewhere.Sha256 = strings.Repeat("f", 64)
+
+	misaddressed := NewReq(NewMessageIdRandom(), served, []byte{}, "text/plain")
+	elsewhere.Stamp(misaddressed)
+	unaddressed := NewReq(NewMessageIdRandom(), served, []byte{}, "text/plain")
+	malformed := NewReq(NewMessageIdRandom(), served, []byte{}, "text/plain")
+	malformed.Meta = map[string]interface{}{TargetCartridgeMeta: "stamper"}
+	type expected struct {
+		req         *Frame
+		code        string
+		attribution AttributionClass
+		words       string
+	}
+	cases := []expected{
+		{misaddressed, "CARTRIDGE_NOT_FOUND", AttributionClassEnvironment, strings.Repeat("f", 64)},
+		{unaddressed, "PROTOCOL_VIOLATION", AttributionClassInternal, "names no cartridge"},
+		{malformed, "PROTOCOL_VIOLATION", AttributionClassInternal, "is not a map"},
+	}
+
+	relayRead, engineWrite := net.Pipe()
+	engineRead, relayWrite := net.Pipe()
+	answers := make(chan *Frame, len(cases))
+	go func() {
+		writer := NewFrameWriter(engineWrite)
+		reader := NewFrameReader(engineRead)
+		for i, c := range cases {
+			xid := NewMessageIdFromUint(uint64(i + 1))
+			c.req.RoutingId = &xid
+			writer.WriteFrame(c.req)
+			frame, err := recvCartridgeFrame(reader)
+			if err != nil {
+				answers <- nil
+				break
+			}
+			answers <- frame
+		}
+		engineWrite.Close()
+		engineRead.Close()
+	}()
+
+	host.Run(relayRead, relayWrite, nil)
+	relayRead.Close()
+	relayWrite.Close()
+
+	for _, c := range cases {
+		frame := <-answers
+		require.NotNil(t, frame, "the host answers each call and serves on")
+		assert.Equal(t, FrameTypeErr, frame.FrameType)
+		assert.True(t, frame.Id.Equals(c.req.Id))
+		assert.Equal(t, c.code, frame.ErrorCode())
+		class, err := frame.AttributionClass()
+		require.NoError(t, err)
+		assert.Equal(t, c.attribution, class)
+		assert.Contains(t, frame.ErrorMessage(), c.words)
+	}
+	select {
+	case call := <-delivered:
+		t.Fatalf("no call reaches the cartridge, but %v did", call.Cap)
+	default:
+	}
+
+	hostRead.Close()
+	hostWrite.Close()
+	wg.Wait()
+}
+
+// TEST7425: two artifacts of one identity on one host cannot be addressed
+// apart, so the host attaches neither: each carries the attachment error
+// Duplicate, naming the identity and where each is, and neither's caps are
+// advertised. A call addressed to that identity is refused CARTRIDGE_REFUSED
+// with those words and reaches neither. When one of them leaves, the other is
+// attached again.
+func Test7425_two_artifacts_of_one_identity_on_a_host_are_both_left_unattached(t *testing.T) {
+	root := t.TempDir()
+	first, second, other := filepath.Join(root, "first"), filepath.Join(root, "second"), filepath.Join(root, "other")
+	for _, d := range []struct{ dir, name, contents string }{
+		{first, "twin", "one artifact"}, {second, "twin", "one artifact"}, {other, "other", "another artifact"},
+	} {
+		require.NoError(t, os.MkdirAll(d.dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(d.dir, d.name), []byte(d.contents), 0o644))
+	}
+	caps := capGroupsFromUrns(t, []string{standard.CapIdentity})
+	host := newTestHost()
+	register := func(dir, name string) {
+		host.RegisterCartridgeDir(RegisteredDirSpec{
+			EntryPoint: filepath.Join(dir, name),
+			VersionDir: dir,
+			Id:         name,
+			Channel:    CartridgeChannelRelease,
+			Version:    "1.0.0",
+			CapGroups:  caps,
+		})
+	}
+	inventory := func() []InstalledCartridgeRecord {
+		host.mu.Lock()
+		defer host.mu.Unlock()
+		return host.buildInstalledCartridgeIdentities()
+	}
+	twinsOf := func(records []InstalledCartridgeRecord) []InstalledCartridgeRecord {
+		var twins []InstalledCartridgeRecord
+		for _, record := range records {
+			if record.Id == "twin" {
+				twins = append(twins, record)
+			}
+		}
+		return twins
+	}
+
+	register(first, "twin")
+	register(other, "other")
+	for _, record := range inventory() {
+		assert.Nil(t, record.AttachmentError, "one artifact of an identity is attached")
+	}
+	register(second, "twin")
+
+	records := inventory()
+	twins := twinsOf(records)
+	require.Len(t, twins, 2, "both artifacts stay in the inventory")
+	address := CartridgeAddressOf(&twins[0])
+	for _, twin := range twins {
+		require.NotNil(t, twin.AttachmentError, "a twin is not attached")
+		assert.Equal(t, CartridgeAttachmentErrorKindDuplicate, twin.AttachmentError.Kind)
+		assert.Contains(t, twin.AttachmentError.Message, address.String())
+		assert.Contains(t, twin.AttachmentError.Message, first)
+		assert.Contains(t, twin.AttachmentError.Message, second)
+		assert.Empty(t, twin.CapGroups, "a twin advertises no caps")
+	}
+	for _, record := range records {
+		if record.Id == "other" {
+			assert.Nil(t, record.AttachmentError, "a cartridge of another identity is attached")
+		}
+	}
+	refusal := twins[0].AttachmentError.Message
+
+	relayRead, engineWrite := net.Pipe()
+	engineRead, relayWrite := net.Pipe()
+	answer := make(chan *Frame, 1)
+	req := NewReq(NewMessageIdRandom(), standard.CapIdentity, []byte{}, "text/plain")
+	address.Stamp(req)
+	go func() {
+		writer := NewFrameWriter(engineWrite)
+		reader := NewFrameReader(engineRead)
+		xid := NewMessageIdFromUint(1)
+		req.RoutingId = &xid
+		writer.WriteFrame(req)
+		frame, err := recvCartridgeFrame(reader)
+		if err != nil {
+			frame = nil
+		}
+		answer <- frame
+		engineWrite.Close()
+		engineRead.Close()
+	}()
+	host.Run(relayRead, relayWrite, nil)
+	relayRead.Close()
+	relayWrite.Close()
+
+	frame := <-answer
+	require.NotNil(t, frame, "the host answers")
+	assert.Equal(t, FrameTypeErr, frame.FrameType)
+	assert.True(t, frame.Id.Equals(req.Id))
+	assert.Equal(t, "CARTRIDGE_REFUSED", frame.ErrorCode())
+	assert.Equal(t, refusal, frame.ErrorMessage())
+
+	// One leaves: the other is attached again.
+	host.mu.Lock()
+	for _, c := range host.cartridges {
+		if c.cartridgeDir == second {
+			c.removed = true
+		}
+	}
+	host.refuseDuplicatesLocked()
+	host.mu.Unlock()
+	twins = twinsOf(inventory())
+	require.Len(t, twins, 1)
+	assert.Nil(t, twins[0].AttachmentError, "the one left is attached")
+	assert.NotEmpty(t, twins[0].CapGroups, "and advertises its caps")
 }
 
 // TEST424: Concurrent requests to the same cartridge are handled independently
@@ -1111,6 +1468,7 @@ func Test424_concurrent_requests_same_cartridge(t *testing.T) {
 	host := newTestHost()
 	_, err := host.AttachCartridge(hostReadP, hostWriteP)
 	require.NoError(t, err)
+	target0 := addressOf(t, host, 0)
 
 	relayRead, engineWrite := net.Pipe()
 	engineRead, relayWrite := net.Pipe()
@@ -1134,6 +1492,7 @@ func Test424_concurrent_requests_same_cartridge(t *testing.T) {
 		xid1 := NewMessageIdFromUint(2)
 
 		req0 := NewReq(id0, "cap:conc", []byte{}, "text/plain")
+		target0.Stamp(req0)
 		req0.RoutingId = &xid0
 		writer.WriteFrame(req0)
 		end0 := NewEnd(id0, nil)
@@ -1141,6 +1500,7 @@ func Test424_concurrent_requests_same_cartridge(t *testing.T) {
 		writer.WriteFrame(end0)
 
 		req1 := NewReq(id1, "cap:conc", []byte{}, "text/plain")
+		target0.Stamp(req1)
 		req1.RoutingId = &xid1
 		writer.WriteFrame(req1)
 		end1 := NewEnd(id1, nil)
@@ -1180,19 +1540,6 @@ func Test424_concurrent_requests_same_cartridge(t *testing.T) {
 	defer mu.Unlock()
 	assert.Equal(t, []byte("response-0"), responses["0"])
 	assert.Equal(t, []byte("response-1"), responses["1"])
-}
-
-// TEST425: find_cartridge_for_cap returns None for unregistered cap
-func Test425_find_cartridge_for_cap_unknown(t *testing.T) {
-	host := newTestHost()
-	host.RegisterCartridge("/path/to/cartridge", "cartridge", "1.0", CartridgeChannelRelease, nil, capGroupsFromURNs(t, "cap:known"))
-
-	idx, found := host.FindCartridgeForCap("cap:known")
-	assert.True(t, found, "known cap must be found")
-	assert.Equal(t, 0, idx)
-
-	_, found = host.FindCartridgeForCap("cap:unknown")
-	assert.False(t, found, "unknown cap must not be found")
 }
 
 // hostAdvertisedCapUrns returns the de-duplicated, declaration-ordered cap URNs
@@ -1489,11 +1836,9 @@ func Test6623_cartridge_death_keeps_caps_advertised(t *testing.T) {
 		`cap:in="media:document;ext=pdf";out="media:ext=png;image";thumbnail`,
 	)
 
-	// cap_table is the routing source of truth: both caps are present even
-	// though the process has not been spawned (running == false).
+	// Both caps are advertised even though the process has not been
+	// spawned (running == false).
 	host.mu.Lock()
-	assert.Equal(t, 2, len(host.capTable))
-	assert.Equal(t, standard.CapIdentity, host.capTable[0].capUrn)
 	host.rebuildCapabilities()
 	host.mu.Unlock()
 
@@ -1537,17 +1882,8 @@ func Test663_hello_failed_cartridge_removed_from_capabilities(t *testing.T) {
 	// Manually mark it as hello_failed (simulating HELLO handshake failure).
 	host.mu.Lock()
 	host.cartridges[0].helloFailed = true
-	host.updateCapTable()
-	// cap_table is empty: hello_failed cartridges are not routable.
-	foundBroken := false
-	for _, entry := range host.capTable {
-		if strings.Contains(entry.capUrn, "broken") {
-			foundBroken = true
-		}
-	}
 	host.rebuildCapabilities()
 	host.mu.Unlock()
-	assert.False(t, foundBroken, "hello_failed cartridge caps should not be in cap_table")
 
 	// The host-level inventory likewise excludes hello_failed cartridges.
 	advertised := hostAdvertisedCapUrns(host)
@@ -1588,26 +1924,19 @@ func Test664_running_cartridge_uses_manifest_caps(t *testing.T) {
 	_, err := host.AttachCartridge(hostRead, hostWrite)
 	require.NoError(t, err)
 
-	// cap_table is the routing source of truth and includes both the
-	// registered cartridge AND the attached cartridge. The running
-	// cartridge's manifest cap (uppercase) must be routable.
-	host.mu.Lock()
-	hasUppercase := false
-	for _, entry := range host.capTable {
-		if strings.Contains(entry.capUrn, "uppercase") {
-			hasUppercase = true
-		}
-	}
-	host.mu.Unlock()
-	assert.True(t, hasUppercase, "Running cartridge's manifest cap must be in cap_table")
+	// The host advertises both the registered cartridge AND the attached
+	// cartridge. The running cartridge's manifest cap (uppercase) is
+	// advertised.
+	advertised := hostAdvertisedCapUrns(host)
+	assert.True(t, anyContains(advertised, "uppercase"), "Running cartridge's manifest cap must be advertised, got %v", advertised)
 
 	hostRead.Close()
 	hostWrite.Close()
 	wg.Wait()
 }
 
-// TEST665: Cap table aggregates caps from every healthy cartridge — attached/running cartridges contribute their post-HELLO cap_groups, registered-but-not-yet-spawned cartridges contribute their probe-time cap_groups. Both flow through the same `cap_urns()` view.
-func Test665_cap_table_mixed_running_and_non_running(t *testing.T) {
+// TEST665: The advertised caps aggregate every healthy cartridge's — attached/running cartridges contribute their post-HELLO cap_groups, registered-but-not-yet-spawned cartridges contribute their probe-time cap_groups.
+func Test665_advertised_caps_mixed_running_and_non_running(t *testing.T) {
 	manifest := `{"name":"Running","version":"1.0","channel":"release","registry_url":null,"description":"Running cartridge","cap_groups":[{"name":"default","caps":[{"urn":"cap:effect=none","title":"Identity","aliases":["identity"],"args":[{"media_urn":"media:","name":"input","required":true,"sources":[{"stdin":"media:"}]}],"outputs":[{"media_urn":"media:","name":"output","output_description":"output"}]},{"urn":"cap:in=\"media:text\";running-op;out=\"media:text\"","title":"RunningOp","aliases":["running"],"args":[{"media_urn":"media:text","name":"input","required":true,"sources":[{"stdin":"media:text"}]}],"outputs":[{"media_urn":"media:text","name":"output","output_description":"output"}]}],"adapter_urns":[]}]}`
 
 	hostRead, cartridgeWrite := net.Pipe()
@@ -1636,22 +1965,20 @@ func Test665_cap_table_mixed_running_and_non_running(t *testing.T) {
 		`cap:in="media:document;ext=pdf";not-running-op;out="media:text"`,
 	)
 
-	host.mu.Lock()
-	host.updateCapTable()
+	advertised := hostAdvertisedCapUrns(host)
 	hasRunningOp := false
 	hasNotRunningOp := false
-	for _, entry := range host.capTable {
-		if strings.Contains(entry.capUrn, "running-op") && !strings.Contains(entry.capUrn, "not-running-op") {
+	for _, capUrn := range advertised {
+		if strings.Contains(capUrn, "running-op") && !strings.Contains(capUrn, "not-running-op") {
 			hasRunningOp = true
 		}
-		if strings.Contains(entry.capUrn, "not-running-op") {
+		if strings.Contains(capUrn, "not-running-op") {
 			hasNotRunningOp = true
 		}
 	}
-	host.mu.Unlock()
 
-	assert.True(t, hasRunningOp, "Cap table should have running cartridge's manifest caps")
-	assert.True(t, hasNotRunningOp, "Cap table should have non-running cartridge's probe-time caps")
+	assert.True(t, hasRunningOp, "the running cartridge's manifest caps are advertised, got %v", advertised)
+	assert.True(t, hasNotRunningOp, "the non-running cartridge's probe-time caps are advertised, got %v", advertised)
 
 	hostRead.Close()
 	hostWrite.Close()

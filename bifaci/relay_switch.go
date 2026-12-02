@@ -126,6 +126,13 @@ const (
 	// between mismatched versions is fundamentally unsafe (cap and media
 	// definitions may have changed shape across manifest versions).
 	CartridgeAttachmentErrorKindFabricManifestVersionMismatch CartridgeAttachmentErrorKind = "fabric_manifest_version_mismatch"
+	// CartridgeAttachmentErrorKindDuplicate: another artifact of this
+	// cartridge's full identity (registry, channel, id, version and
+	// directory SHA-256) is on the same host. A call is addressed to a
+	// cartridge by its identity, so the two cannot be addressed apart and
+	// the host attaches neither: each carries this error, naming the
+	// identity and where both are.
+	CartridgeAttachmentErrorKindDuplicate CartridgeAttachmentErrorKind = "duplicate"
 )
 
 // CartridgeAttachmentError carries the details of a failed cartridge attachment.
@@ -425,8 +432,8 @@ type RelaySwitch struct {
 	// rather than advancing to "ready" prematurely.
 	expectedMasterCount int
 	mu                  sync.Mutex
-	// pendingProbes queues master indices whose advertised cap set
-	// transitioned empty → non-empty in the last RelayNotify update and
+	// pendingProbes queues master indices that went from no attached
+	// cartridge to one in the last RelayNotify update and
 	// therefore need an end-to-end identity probe before their caps may
 	// become routable. handleMasterFrame enqueues; the probe-driver
 	// goroutine (started by StartBackgroundPump) drains and runs the
@@ -487,9 +494,21 @@ type settledHold struct {
 	settlement peerSettlement
 }
 
+// CapTableEntry is one cap of one attached cartridge: the master that
+// reaches it and the cartridge's full identity. The table holds one per cap
+// of every attached cartridge, in attach order.
 type CapTableEntry struct {
 	CapURN    string
 	MasterIdx int
+	Cartridge CartridgeAddress
+}
+
+// route is the cartridge the switch chooses for a call: the master that
+// reaches it, the cap of it that serves the call, and its identity.
+type route struct {
+	MasterIdx int
+	Cap       string
+	Cartridge CartridgeAddress
 }
 
 // capWatch is a single-value broadcast channel modelled on tokio's
@@ -656,13 +675,12 @@ func NewRelaySwitch(sockets []SocketPair, policy HostPolicy) (*RelaySwitch, erro
 			}
 		}
 
-		// End-to-end identity verification. The probe only makes sense
-		// when the host has at least one advertised cap — an empty cap
-		// list means "no cartridges attached successfully" and there is
-		// no handler chain to test. The master still joins so its
+		// End-to-end identity verification, addressed to the first
+		// attached cartridge. A host with none attached has no handler
+		// chain to test and is not probed. The master still joins so its
 		// installed_cartridges attachment errors reach the engine.
-		if len(caps) > 0 {
-			if err := VerifyIdentity(socketReader, socketWriter); err != nil {
+		if target, attached := identityProbeTarget(payload.InstalledCartridges); attached {
+			if err := verifyAddressedIdentity(socketReader, socketWriter, target); err != nil {
 				return nil, &RelaySwitchError{
 					Type: RelaySwitchErrorTypeProtocol,
 					Message: fmt.Sprintf(
@@ -892,8 +910,8 @@ func (sw *RelaySwitch) AddMaster(sockPair SocketPair) (int, error) {
 	// its caps are held out of the routing table. We do NOT error out —
 	// that would make the whole reattach fail and hide the inventory.
 	var identityFailure *string
-	if len(caps) > 0 {
-		if verr := VerifyIdentity(socketReader, socketWriter); verr != nil {
+	if target, attached := identityProbeTarget(payload.InstalledCartridges); attached {
+		if verr := verifyAddressedIdentity(socketReader, socketWriter, target); verr != nil {
 			msg := fmt.Sprintf("AddMaster master %d: identity verification failed: %v", masterIdx, verr)
 			identityFailure = &msg
 		}
@@ -1109,7 +1127,7 @@ func (sw *RelaySwitch) SetTerminateObserver(observer TerminateObserver) {
 // per-execution ReadFromMasters callers use); pass-through frames it
 // returns have no owner in the background path and are discarded. The
 // probe driver drains pendingProbes and runs an end-to-end identity probe
-// against each master that transitioned empty → non-empty caps, gating
+// against each master that went from no attached cartridge to one, gating
 // cap-table publication on probe success. Idempotent — a second call is a
 // no-op. Mirrors Rust's start_background_pump + spawn_identity_probe_driver.
 func (sw *RelaySwitch) StartBackgroundPump() {
@@ -1196,6 +1214,13 @@ func (sw *RelaySwitch) runIdentityProbeViaRelay(masterIdx int) error {
 		sw.mu.Unlock()
 		return fmt.Errorf("runtime identity probe: master index %d out of range", masterIdx)
 	}
+	target, attached := identityProbeTarget(sw.masters[masterIdx].installedCartridges)
+	if !attached {
+		// Its cartridges were all detached again before the probe ran:
+		// nothing to probe and nothing to route.
+		sw.mu.Unlock()
+		return nil
+	}
 	probeCap := standard.CapIdentity
 	state := NewRequestState(
 		RequestRoutingEntry{SourceMasterIdx: nil, DestinationMasterIdx: masterIdx},
@@ -1212,7 +1237,9 @@ func (sw *RelaySwitch) runIdentityProbeViaRelay(masterIdx int) error {
 
 	seq := NewSeqAssigner()
 	var sendErr error
-	for _, fr := range identityProbeFrames(rid, xid) {
+	frames := identityProbeFrames(rid, xid)
+	target.Stamp(frames[0])
+	for _, fr := range frames {
 		seq.Assign(fr)
 		if werr := writer.WriteFrame(fr); werr != nil {
 			sendErr = werr
@@ -1468,6 +1495,7 @@ func (sw *RelaySwitch) SendToMaster(frame *Frame, preferredCap *string) error {
 	// lock, so the sequence is resolve → unlock → acquire → relock → register,
 	// exactly as the reference orders it.
 	var permit *AdmissionPermit
+	var chosen route
 	if frame.FrameType == FrameTypeReq {
 		if frame.Cap == nil {
 			return &RelaySwitchError{
@@ -1475,11 +1503,21 @@ func (sw *RelaySwitch) SendToMaster(frame *Frame, preferredCap *string) error {
 				Message: "REQ frame missing cap URN",
 			}
 		}
-		acquired, err := sw.acquireCapAdmission(*frame.Cap, preferredCap)
+		// The switch alone names the cartridge a call goes to.
+		if _, named := frame.Meta[TargetCartridgeMeta]; named {
+			return &RelaySwitchError{
+				Type: RelaySwitchErrorTypeProtocol,
+				Message: fmt.Sprintf(
+					"REQ for '%s' names its cartridge ('%s'): the switch addresses every call itself",
+					*frame.Cap, TargetCartridgeMeta),
+			}
+		}
+		acquired, admittedOn, err := sw.acquireCapAdmission(*frame.Cap, preferredCap)
 		if err != nil {
 			return err
 		}
 		permit = acquired
+		chosen = admittedOn
 	}
 	// Any early return past this point must give the slot back, or a bounded
 	// cartridge loses capacity permanently.
@@ -1495,10 +1533,10 @@ func (sw *RelaySwitch) SendToMaster(frame *Frame, preferredCap *string) error {
 
 	switch frame.FrameType {
 	case FrameTypeReq:
-		destIdx, err := sw.findMasterForCap(*frame.Cap, preferredCap)
-		if err != nil {
-			return err
-		}
+		// The call goes to the cartridge it was admitted on, addressed to
+		// it by its full identity; the host delivers it there.
+		destIdx := chosen.MasterIdx
+		chosen.Cartridge.Stamp(frame)
 
 		// No XID: first arrival at the RelaySwitch — assign and register
 		// (origin nil = external caller via SendToMaster, no response
@@ -1656,22 +1694,17 @@ func (sw *RelaySwitch) ReadFromMasters() (*Frame, error) {
 // acquireCapAdmission resolves the cartridge that will serve capURN and takes
 // its admission slot, waiting for capacity. Called WITHOUT sw.mu held.
 // Mirrors Rust acquire_cap_admission.
-func (sw *RelaySwitch) acquireCapAdmission(capURN string, preferredCap *string) (*AdmissionPermit, error) {
+func (sw *RelaySwitch) acquireCapAdmission(capURN string, preferredCap *string) (*AdmissionPermit, route, error) {
 	sw.mu.Lock()
-	destIdx, err := sw.findMasterForCap(capURN, preferredCap)
+	chosen, err := sw.findRouteForCap(capURN, preferredCap)
 	if err != nil {
 		sw.mu.Unlock()
-		return nil, err
+		return nil, route{}, err
 	}
-	registeredCap, err := sw.registeredCapForLocked(destIdx, capURN)
+	chain, err := sw.capAdmissionTargetLocked(chosen)
 	if err != nil {
 		sw.mu.Unlock()
-		return nil, err
-	}
-	chain, err := sw.capAdmissionTargetLocked(destIdx, registeredCap)
-	if err != nil {
-		sw.mu.Unlock()
-		return nil, err
+		return nil, route{}, err
 	}
 	sw.mu.Unlock()
 
@@ -1681,12 +1714,12 @@ func (sw *RelaySwitch) acquireCapAdmission(capURN string, preferredCap *string) 
 	}
 	permit, err := sw.admission.Acquire(keys, nil)
 	if err != nil {
-		return nil, &RelaySwitchError{
+		return nil, route{}, &RelaySwitchError{
 			Type:    RelaySwitchErrorTypeCartridgeUnavailable,
 			Message: err.Error(),
 		}
 	}
-	return permit, nil
+	return permit, chosen, nil
 }
 
 // admissionKeyFor builds the stable admission identity for one installed
@@ -1713,6 +1746,11 @@ func (sw *RelaySwitch) configureMasterAdmissionLocked(masterIdx int, cartridges 
 	available := make(map[AdmissionKey]struct{}, len(cartridges))
 	for i := range cartridges {
 		record := &cartridges[i]
+		// A cartridge its host did not attach is not in the cap table, so
+		// no call is admitted against it.
+		if record.AttachmentError != nil {
+			continue
+		}
 		if record.RuntimeStats == nil {
 			return &RelaySwitchError{
 				Type: RelaySwitchErrorTypeProtocol,
@@ -1722,18 +1760,22 @@ func (sw *RelaySwitch) configureMasterAdmissionLocked(masterIdx int, cartridges 
 			}
 		}
 		key := admissionKeyFor(masterIdx, record)
-		// A host may expose several process instances of the same logical
-		// install. They share one admission identity: preserve the first
-		// host-ordered record, matching host dispatch, rather than letting a
-		// later duplicate overwrite its effective capacities.
-		if _, seen := available[key]; !seen {
-			capacities, err := poolCapacities(record.RuntimeStats, record.Id)
-			if err != nil {
-				return err
+		// Two artifacts of one identity on a master are refused by its host
+		// when they attach, so each key here is one cartridge.
+		if _, seen := available[key]; seen {
+			return &RelaySwitchError{
+				Type: RelaySwitchErrorTypeProtocol,
+				Message: fmt.Sprintf(
+					"master %d advertises cartridge %s attached twice: a host refuses two artifacts of one identity",
+					masterIdx, CartridgeAddressOf(record)),
 			}
-			available[key] = struct{}{}
-			sw.admission.ConfigurePools(key, capacities)
 		}
+		capacities, err := poolCapacities(record.RuntimeStats, record.Id)
+		if err != nil {
+			return err
+		}
+		available[key] = struct{}{}
+		sw.admission.ConfigurePools(key, capacities)
 	}
 	sw.admission.ReconcileMaster(masterIdx, available)
 	return nil
@@ -1777,64 +1819,42 @@ type admissionChainEntry struct {
 	Capacity uint64
 }
 
-// capAdmissionTargetLocked resolves the cap's admission CHAIN — each
-// (install, pool) permit domain a dispatch is held against, in order
+// capAdmissionTargetLocked resolves the admission CHAIN of a call routed by
+// r — each (install, pool) permit domain it is held against, in order
 // (singleton, declared pools, `all`), with per-pool effective capacities —
-// on this master. Caller must hold sw.mu. Mirrors Rust cap_admission_target.
-func (sw *RelaySwitch) capAdmissionTargetLocked(masterIdx int, registeredCap string) ([]admissionChainEntry, error) {
-	if masterIdx < 0 || masterIdx >= len(sw.masters) {
+// on the chosen cartridge, for the cap of it that serves the call. Caller
+// must hold sw.mu. Mirrors Rust cap_admission_target.
+func (sw *RelaySwitch) capAdmissionTargetLocked(r route) ([]admissionChainEntry, error) {
+	if r.MasterIdx < 0 || r.MasterIdx >= len(sw.masters) {
 		return nil, &RelaySwitchError{
 			Type:    RelaySwitchErrorTypeProtocol,
-			Message: fmt.Sprintf("selected master index %d no longer exists", masterIdx),
+			Message: fmt.Sprintf("selected master index %d no longer exists", r.MasterIdx),
 		}
 	}
 	var owner *InstalledCartridgeRecord
-	var ownerKey AdmissionKey
-	cartridges := sw.masters[masterIdx].installedCartridges
+	cartridges := sw.masters[r.MasterIdx].installedCartridges
 	for i := range cartridges {
 		record := &cartridges[i]
-		if record.AttachmentError != nil {
-			continue
-		}
-		owns := false
-		for _, u := range record.CapURNs() {
-			if u == registeredCap {
-				owns = true
-				break
-			}
-		}
-		if !owns {
-			continue
-		}
-		key := admissionKeyFor(masterIdx, record)
-		if owner == nil {
+		if record.AttachmentError == nil && r.Cartridge.Names(record) {
 			owner = record
-			ownerKey = key
-			continue
-		}
-		if key != ownerKey {
-			return nil, &RelaySwitchError{
-				Type: RelaySwitchErrorTypeProtocol,
-				Message: fmt.Sprintf(
-					"master %d has multiple distinct installed cartridges claiming cap '%s'; routing is ambiguous",
-					masterIdx, registeredCap),
-			}
+			break
 		}
 	}
 	if owner == nil {
 		return nil, &RelaySwitchError{
 			Type: RelaySwitchErrorTypeProtocol,
 			Message: fmt.Sprintf(
-				"master %d advertises cap '%s' without an installed-cartridge owner",
-				masterIdx, registeredCap),
+				"master %d no longer carries cartridge %s, chosen for cap '%s'",
+				r.MasterIdx, r.Cartridge, r.Cap),
 		}
 	}
+	ownerKey := admissionKeyFor(r.MasterIdx, owner)
 	if owner.RuntimeStats == nil {
 		return nil, &RelaySwitchError{
 			Type: RelaySwitchErrorTypeProtocol,
 			Message: fmt.Sprintf(
 				"cartridge '%s' on master %d is missing mandatory v4 runtime_stats",
-				owner.Id, masterIdx),
+				owner.Id, r.MasterIdx),
 		}
 	}
 	capacities, err := poolCapacities(owner.RuntimeStats, owner.Id)
@@ -1842,7 +1862,7 @@ func (sw *RelaySwitch) capAdmissionTargetLocked(masterIdx int, registeredCap str
 		return nil, err
 	}
 	sw.admission.ConfigurePools(ownerKey, capacities)
-	return admissionChain(ownerKey, owner.RuntimeStats, registeredCap, owner.Id)
+	return admissionChain(ownerKey, owner.RuntimeStats, r.Cap, owner.Id)
 }
 
 // admissionChain builds the cap's pool CHAIN over one record's advertised
@@ -1902,15 +1922,11 @@ func admissionChain(install AdmissionKey, stats *CartridgeRuntimeStats, register
 func (sw *RelaySwitch) AdmissionCapacityForCap(capURN string) (uint64, error) {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
-	destIdx, err := sw.findMasterForCap(capURN, nil)
+	chosen, err := sw.findRouteForCap(capURN, nil)
 	if err != nil {
 		return 0, err
 	}
-	registeredCap, err := sw.registeredCapForLocked(destIdx, capURN)
-	if err != nil {
-		return 0, err
-	}
-	chain, err := sw.capAdmissionTargetLocked(destIdx, registeredCap)
+	chain, err := sw.capAdmissionTargetLocked(chosen)
 	if err != nil {
 		return 0, err
 	}
@@ -1926,32 +1942,30 @@ func (sw *RelaySwitch) AdmissionCapacityForCap(capURN string) (uint64, error) {
 	return minEffective, nil
 }
 
-// registeredCapForLocked returns the cap-table entry on this master that the
-// request URN dispatches to. Caller must hold sw.mu.
-func (sw *RelaySwitch) registeredCapForLocked(masterIdx int, capURN string) (string, error) {
-	requestURN, err := urn.NewCapUrnFromString(capURN)
+// findMasterForCap is the master of the cartridge findRouteForCap chooses.
+// Caller must hold sw.mu.
+func (sw *RelaySwitch) findMasterForCap(capURN string, preferredCap *string) (int, error) {
+	chosen, err := sw.findRouteForCap(capURN, preferredCap)
 	if err != nil {
-		return "", &RelaySwitchError{Type: RelaySwitchErrorTypeNoHandler, Message: capURN}
+		return 0, err
 	}
-	for _, entry := range sw.capTable {
-		if entry.MasterIdx != masterIdx {
-			continue
-		}
-		registeredURN, err := urn.NewCapUrnFromString(entry.CapURN)
-		if err != nil {
-			continue
-		}
-		if registeredURN.IsDispatchable(requestURN) {
-			return entry.CapURN, nil
-		}
-	}
-	return "", &RelaySwitchError{Type: RelaySwitchErrorTypeNoHandler, Message: capURN}
+	return chosen.MasterIdx, nil
 }
 
-func (sw *RelaySwitch) findMasterForCap(capURN string, preferredCap *string) (int, error) {
+// findRouteForCap chooses the cartridge a call for capURN goes to, among
+// the cap table's entries — one per cap of every attached cartridge, in
+// attach order. A preferred cap's equivalent wins; otherwise the ranking
+// takes a non-negative specificity distance before a negative one, then
+// the smaller distance, the first attached among equals. A route names the
+// master and the cartridge, so one identity attached on two masters is
+// addressed apart; two artifacts of one identity on one host are refused by
+// that host when they attach and are never in the table. Nothing serving
+// the call is a NoHandler error. Caller must hold sw.mu. Mirrors Rust
+// find_route_for_cap.
+func (sw *RelaySwitch) findRouteForCap(capURN string, preferredCap *string) (route, error) {
 	requestURN, err := urn.NewCapUrnFromString(capURN)
 	if err != nil {
-		return 0, &RelaySwitchError{
+		return route{}, &RelaySwitchError{
 			Type:    RelaySwitchErrorTypeNoHandler,
 			Message: capURN,
 		}
@@ -1968,15 +1982,15 @@ func (sw *RelaySwitch) findMasterForCap(capURN string, preferredCap *string) (in
 		}
 	}
 
-	// Collect ALL dispatchable masters with their signed distance scores
+	// Collect ALL dispatchable entries with their signed distance scores
 	type match struct {
-		masterIdx      int
+		entry          int
 		signedDistance int
 		isPreferred    bool
 	}
 	var matches []match
 
-	for _, entry := range sw.capTable {
+	for i, entry := range sw.capTable {
 		registeredURN, err := urn.NewCapUrnFromString(entry.CapURN)
 		if err != nil {
 			continue
@@ -1992,7 +2006,7 @@ func (sw *RelaySwitch) findMasterForCap(capURN string, preferredCap *string) (in
 				isPreferred = preferredURN.IsEquivalent(registeredURN)
 			}
 			matches = append(matches, match{
-				masterIdx:      entry.MasterIdx,
+				entry:          i,
 				signedDistance: signedDistance,
 				isPreferred:    isPreferred,
 			})
@@ -2000,45 +2014,51 @@ func (sw *RelaySwitch) findMasterForCap(capURN string, preferredCap *string) (in
 	}
 
 	if len(matches) == 0 {
-		return 0, &RelaySwitchError{
+		return route{}, &RelaySwitchError{
 			Type:    RelaySwitchErrorTypeNoHandler,
 			Message: capURN,
 		}
 	}
 
+	chosen := -1
 	// If any match is preferred, pick the first preferred match
 	for _, m := range matches {
 		if m.isPreferred {
-			return m.masterIdx, nil
+			chosen = m.entry
+			break
 		}
 	}
 
-	// Rank: non-negative distance (refinement/exact) before negative (fallback),
-	// then by smallest absolute distance
-	sort.SliceStable(matches, func(i, j int) bool {
-		iGroup := 0
-		if matches[i].signedDistance < 0 {
-			iGroup = 1
-		}
-		jGroup := 0
-		if matches[j].signedDistance < 0 {
-			jGroup = 1
-		}
-		if iGroup != jGroup {
-			return iGroup < jGroup
-		}
-		iAbs := matches[i].signedDistance
-		if iAbs < 0 {
-			iAbs = -iAbs
-		}
-		jAbs := matches[j].signedDistance
-		if jAbs < 0 {
-			jAbs = -jAbs
-		}
-		return iAbs < jAbs
-	})
+	if chosen < 0 {
+		// Rank: non-negative distance (refinement/exact) before negative
+		// (fallback), then by smallest absolute distance
+		sort.SliceStable(matches, func(i, j int) bool {
+			iGroup := 0
+			if matches[i].signedDistance < 0 {
+				iGroup = 1
+			}
+			jGroup := 0
+			if matches[j].signedDistance < 0 {
+				jGroup = 1
+			}
+			if iGroup != jGroup {
+				return iGroup < jGroup
+			}
+			iAbs := matches[i].signedDistance
+			if iAbs < 0 {
+				iAbs = -iAbs
+			}
+			jAbs := matches[j].signedDistance
+			if jAbs < 0 {
+				jAbs = -jAbs
+			}
+			return iAbs < jAbs
+		})
+		chosen = matches[0].entry
+	}
 
-	return matches[0].masterIdx, nil
+	entry := sw.capTable[chosen]
+	return route{MasterIdx: entry.MasterIdx, Cap: entry.CapURN, Cartridge: entry.Cartridge}, nil
 }
 
 // parentRidFromMeta extracts the "parent_rid" cancel-cascade link from a
@@ -2150,8 +2170,8 @@ func (sw *RelaySwitch) releaseHeldRequestLocked(rid MessageId, settlement peerSe
 func (sw *RelaySwitch) routePeerRequestLocked(sourceIdx int, frame *Frame, replayed bool) (*Frame, error) {
 	xid := *frame.RoutingId
 
-	// Find destination master (no preference for peer requests).
-	destIdx, err := sw.findMasterForCap(*frame.Cap, nil)
+	// Choose the cartridge (no preference for peer requests).
+	chosen, err := sw.findRouteForCap(*frame.Cap, nil)
 	if err != nil {
 		if peerHolds(sw.peerProviding != nil, replayed) {
 			return sw.holdPeerRequestLocked(sourceIdx, frame)
@@ -2176,6 +2196,8 @@ func (sw *RelaySwitch) routePeerRequestLocked(sourceIdx int, frame *Frame, repla
 		return nil, nil
 	}
 
+	destIdx := chosen.MasterIdx
+	chosen.Cartridge.Stamp(frame)
 	rid := frame.Id
 	key := RequestKey{Xid: xid, Rid: rid}
 	srcIdx := sourceIdx
@@ -2407,15 +2429,16 @@ func (sw *RelaySwitch) handleMasterFrame(sourceIdx int, frame *Frame) (*Frame, e
 			return frame, nil
 		}
 
-		// Detect the empty → non-empty cap transition. The initial
-		// RelayNotify (during construction / AddMaster) skipped the
-		// identity probe when caps were empty; if the host now advertises
-		// a real handler chain we must probe it end-to-end before its
-		// caps become routable. The master is held UNHEALTHY (so the
-		// cap_table rebuild below excludes it) until the probe driver
-		// confirms identity. Mirrors Rust's RelayNotify branch.
-		priorCapsEmpty := len(sw.masters[sourceIdx].caps) == 0
-		probeRequired := priorCapsEmpty && len(newCaps) > 0
+		// Detect the transition from no attached cartridge to one. The
+		// initial RelayNotify (during construction / AddMaster) skipped
+		// the identity probe while none was attached; if the host now
+		// attaches one we must probe it end-to-end before its caps become
+		// routable. The master is held UNHEALTHY (so the cap_table rebuild
+		// below excludes it) until the probe driver confirms identity.
+		// Mirrors Rust's RelayNotify branch.
+		_, priorAttached := identityProbeTarget(sw.masters[sourceIdx].installedCartridges)
+		_, nowAttached := identityProbeTarget(payload.InstalledCartridges)
+		probeRequired := !priorAttached && nowAttached
 
 		// Apply the update. installed_cartridges and limits are
 		// observation-only inventory the engine wants immediately; caps
@@ -2540,11 +2563,20 @@ func (sw *RelaySwitch) handleMasterDeath(masterIdx int) {
 func (sw *RelaySwitch) rebuildCapTable() {
 	sw.capTable = []CapTableEntry{}
 	for idx, master := range sw.masters {
-		if master.healthy {
-			for _, cap := range master.caps {
+		if !master.healthy {
+			continue
+		}
+		for i := range master.installedCartridges {
+			record := &master.installedCartridges[i]
+			if record.AttachmentError != nil {
+				continue
+			}
+			address := CartridgeAddressOf(record)
+			for _, cap := range record.CapURNs() {
 				sw.capTable = append(sw.capTable, CapTableEntry{
 					CapURN:    cap,
 					MasterIdx: idx,
+					Cartridge: address,
 				})
 			}
 		}

@@ -1850,6 +1850,7 @@ func Test1122_FullPathEngineReqToCartridgeResponse(t *testing.T) {
 	host := newTestHost()
 	_, err := host.AttachCartridge(hostReadP, hostWriteP)
 	require.NoError(t, err)
+	target0 := addressOf(t, host, 0)
 
 	relayRead, engineWrite := net.Pipe()
 	engineRead, relayWrite := net.Pipe()
@@ -1867,6 +1868,7 @@ func Test1122_FullPathEngineReqToCartridgeResponse(t *testing.T) {
 		sid := NewMessageIdRandom().ToString()
 
 		reqFrame := NewReq(reqId, standard.CapIdentity, []byte{}, "text/plain")
+		target0.Stamp(reqFrame)
 		reqFrame.RoutingId = &xid
 		seq.Assign(reqFrame)
 		require.NoError(t, w.WriteFrame(reqFrame))
@@ -1949,6 +1951,7 @@ func Test1123_CartridgeErrorFlowsToEngine(t *testing.T) {
 	host := newTestHost()
 	_, err := host.AttachCartridge(hostReadP, hostWriteP)
 	require.NoError(t, err)
+	target0 := addressOf(t, host, 0)
 
 	relayRead, engineWrite := net.Pipe()
 	engineRead, relayWrite := net.Pipe()
@@ -1964,6 +1967,7 @@ func Test1123_CartridgeErrorFlowsToEngine(t *testing.T) {
 		reqId := NewMessageIdRandom()
 		xid := NewMessageIdFromUint(1)
 		req := NewReq(reqId, `cap:in="media:void";fail;out="media:void"`, []byte{}, "text/plain")
+		target0.Stamp(req)
 		req.RoutingId = &xid
 		seq.Assign(req)
 		require.NoError(t, w.WriteFrame(req))
@@ -2061,6 +2065,7 @@ func Test898_BinaryIntegrityThroughRelay(t *testing.T) {
 	host := newTestHost()
 	_, err := host.AttachCartridge(hostReadP, hostWriteP)
 	require.NoError(t, err)
+	target0 := addressOf(t, host, 0)
 
 	relayRead, engineWrite := net.Pipe()
 	engineRead, relayWrite := net.Pipe()
@@ -2077,6 +2082,7 @@ func Test898_BinaryIntegrityThroughRelay(t *testing.T) {
 		xid := NewMessageIdFromUint(1)
 		sid := NewMessageIdRandom().ToString()
 		req := NewReq(reqId, `cap:in="media:void";binary;out="media:void"`, []byte{}, "application/octet-stream")
+		target0.Stamp(req)
 		req.RoutingId = &xid
 		seq.Assign(req)
 		require.NoError(t, w.WriteFrame(req))
@@ -2178,6 +2184,7 @@ func Test899_StreamingChunksThroughRelay(t *testing.T) {
 	host := newTestHost()
 	_, err := host.AttachCartridge(hostReadP, hostWriteP)
 	require.NoError(t, err)
+	target0 := addressOf(t, host, 0)
 
 	relayRead, engineWrite := net.Pipe()
 	engineRead, relayWrite := net.Pipe()
@@ -2197,6 +2204,7 @@ func Test899_StreamingChunksThroughRelay(t *testing.T) {
 		reqId := NewMessageIdRandom()
 		xid := NewMessageIdFromUint(1)
 		req := NewReq(reqId, `cap:in="media:void";stream;out="media:void"`, []byte{}, "text/plain")
+		target0.Stamp(req)
 		req.RoutingId = &xid
 		seq.Assign(req)
 		require.NoError(t, w.WriteFrame(req))
@@ -2328,6 +2336,8 @@ func Test900_TwoCartridgesRoutedIndependently(t *testing.T) {
 	require.NoError(t, err)
 	_, err = host.AttachCartridge(hostReadB, hostWriteB)
 	require.NoError(t, err)
+	target0 := addressOf(t, host, 0)
+	target1 := addressOf(t, host, 1)
 
 	relayRead, engineWrite := net.Pipe()
 	engineRead, relayWrite := net.Pipe()
@@ -2346,6 +2356,7 @@ func Test900_TwoCartridgesRoutedIndependently(t *testing.T) {
 		xidBeta := NewMessageIdFromUint(2)
 
 		reqAlpha := NewReq(alphaId, `cap:in="media:void";alpha;out="media:void"`, []byte{}, "text/plain")
+		target0.Stamp(reqAlpha)
 		reqAlpha.RoutingId = &xidAlpha
 		seq.Assign(reqAlpha)
 		require.NoError(t, w.WriteFrame(reqAlpha))
@@ -2356,6 +2367,7 @@ func Test900_TwoCartridgesRoutedIndependently(t *testing.T) {
 		seq.Remove(FlowKeyFromFrame(endAlpha))
 
 		reqBeta := NewReq(betaId, `cap:in="media:void";beta;out="media:void"`, []byte{}, "text/plain")
+		target1.Stamp(reqBeta)
 		reqBeta.RoutingId = &xidBeta
 		seq.Assign(reqBeta)
 		require.NoError(t, w.WriteFrame(reqBeta))
@@ -2403,8 +2415,12 @@ func Test900_TwoCartridgesRoutedIndependently(t *testing.T) {
 	assert.Equal(t, []byte("from-beta"), betaData, "Beta response must come from Cartridge B")
 }
 
-// TEST901: REQ for unknown cap returns ERR frame (not fatal)
+// TEST901: a REQ for a cap the addressed cartridge does not serve is refused
+// by that cartridge, not by the host: the host delivers it as it delivers
+// every call addressed there, and relays the cartridge's ERR. The refusal
+// ends the call, not the host.
 func Test901_ReqForUnknownCapReturnsErrFrame(t *testing.T) {
+	const unknownCap = `cap:in="media:void";unknown;out="media:void"`
 	manifest := `{"name":"OneCartridge","version":"1.0","channel":"release","registry_url":null,"description":"Known cap cartridge","cap_groups":[{"name":"default","caps":[{"urn":"cap:effect=none","title":"Identity","aliases":["identity"],"args":[{"media_urn":"media:","name":"input","required":true,"sources":[{"stdin":"media:"}]}],"outputs":[{"media_urn":"media:","name":"output","output_description":"output"}]},{"urn":"cap:in=\"media:void\";known;out=\"media:void\"","title":"Test","aliases":["test"],"args":[]}]}]}`
 
 	hostReadP, cartridgeWriteP := net.Pipe()
@@ -2414,11 +2430,29 @@ func Test901_ReqForUnknownCapReturnsErrFrame(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		// Cartridge waits for EOF — no REQ should arrive since the cap is unknown.
+		// The call reaches the cartridge, which serves no cap for it and
+		// refuses it as a cartridge runtime does.
 		simulateCartridge(t, cartridgeReadP, cartridgeWriteP, manifest, func(r *FrameReader, w *FrameWriter) {
-			frame, err := r.ReadFrame()
-			if err == nil {
-				assert.Fail(t, "Cartridge should not receive frames for unknown cap", "got %v", frame.FrameType)
+			req, err := r.ReadFrame()
+			if !assert.NoError(t, err, "the host delivers the call") {
+				return
+			}
+			assert.Equal(t, FrameTypeReq, req.FrameType)
+			if assert.NotNil(t, req.Cap) {
+				assert.Equal(t, unknownCap, *req.Cap)
+			}
+			for {
+				f, err := r.ReadFrame()
+				if err != nil || f.FrameType == FrameTypeEnd {
+					break
+				}
+			}
+			refusal := NewErr(req.Id, "NO_HANDLER", AttributionClassEnvironment, "No handler registered for cap: "+unknownCap, nil)
+			seq := NewSeqAssigner()
+			seq.Assign(refusal)
+			assert.NoError(t, w.WriteFrame(refusal))
+			if frame, err := r.ReadFrame(); err == nil {
+				assert.Fail(t, "the cartridge is sent nothing more", "got %v", frame.FrameType)
 			}
 		})
 		cartridgeReadP.Close()
@@ -2428,6 +2462,7 @@ func Test901_ReqForUnknownCapReturnsErrFrame(t *testing.T) {
 	host := newTestHost()
 	_, err := host.AttachCartridge(hostReadP, hostWriteP)
 	require.NoError(t, err)
+	target0 := addressOf(t, host, 0)
 
 	relayRead, engineWrite := net.Pipe()
 	engineRead, relayWrite := net.Pipe()
@@ -2442,7 +2477,8 @@ func Test901_ReqForUnknownCapReturnsErrFrame(t *testing.T) {
 
 		seq := NewSeqAssigner()
 		xid := NewMessageIdFromUint(1)
-		req := NewReq(reqId, `cap:in="media:void";unknown;out="media:void"`, []byte{}, "text/plain")
+		req := NewReq(reqId, unknownCap, []byte{}, "text/plain")
+		target0.Stamp(req)
 		req.RoutingId = &xid
 		seq.Assign(req)
 		require.NoError(t, w.WriteFrame(req))
@@ -2528,6 +2564,7 @@ func Test489_FullPathIdentityVerification(t *testing.T) {
 	host := newTestHost()
 	_, err := host.AttachCartridge(hostReadP, hostWriteP)
 	require.NoError(t, err)
+	target0 := addressOf(t, host, 0)
 
 	relayRead, engineWrite := net.Pipe()
 	engineRead, relayWrite := net.Pipe()
@@ -2545,6 +2582,7 @@ func Test489_FullPathIdentityVerification(t *testing.T) {
 		sid := NewMessageIdRandom().ToString()
 
 		req := NewReq(reqId, `cap:in="media:void";test;out="media:void"`, []byte{}, "text/plain")
+		target0.Stamp(req)
 		req.RoutingId = &xid
 		seq.Assign(req)
 		require.NoError(t, w.WriteFrame(req))
@@ -2687,6 +2725,8 @@ func Test490_IdentityVerificationMultipleCartridges(t *testing.T) {
 	require.NoError(t, err)
 	_, err = host.AttachCartridge(hostReadB, hostWriteB)
 	require.NoError(t, err)
+	target0 := addressOf(t, host, 0)
+	target1 := addressOf(t, host, 1)
 
 	relayRead, engineWrite := net.Pipe()
 	engineRead, relayWrite := net.Pipe()
@@ -2704,6 +2744,7 @@ func Test490_IdentityVerificationMultipleCartridges(t *testing.T) {
 		reqId := NewMessageIdRandom()
 		sid := NewMessageIdRandom().ToString()
 		req := NewReq(reqId, `cap:in="media:void";alpha;out="media:void"`, []byte{}, "text/plain")
+		target0.Stamp(req)
 		req.RoutingId = &xid
 		seq.Assign(req)
 		require.NoError(t, w.WriteFrame(req))
@@ -2744,6 +2785,7 @@ func Test490_IdentityVerificationMultipleCartridges(t *testing.T) {
 		xid2 := NewMessageIdFromUint(2)
 		sid2 := NewMessageIdRandom().ToString()
 		req2 := NewReq(reqId2, `cap:in="media:void";beta;out="media:void"`, []byte{}, "text/plain")
+		target1.Stamp(req2)
 		req2.RoutingId = &xid2
 		seq.Assign(req2)
 		require.NoError(t, w.WriteFrame(req2))
