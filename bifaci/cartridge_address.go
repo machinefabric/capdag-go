@@ -1,11 +1,6 @@
 package bifaci
 
-import (
-	"fmt"
-
-	"github.com/machinefabric/capdag-go/standard"
-	"github.com/machinefabric/capdag-go/urn"
-)
+import "fmt"
 
 // TargetCartridgeMeta is the REQ meta key the switch names the cartridge a
 // call is addressed to under (CartridgeAddress.ToMeta). Only the switch
