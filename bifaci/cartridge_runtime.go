@@ -862,6 +862,9 @@ func NewCartridgeRuntime(manifestJSON []byte) (*CartridgeRuntime, error) {
 	}
 
 	if parseErr == nil {
+		if err := refuseAnotherBuiltInContract(&manifest); err != nil {
+			return nil, err
+		}
 		runtime.manifest = &manifest
 	}
 
@@ -898,6 +901,10 @@ func NewCartridgeRuntimeWithManifest(manifest *CapManifest) (*CartridgeRuntime, 
 			"manifest validation failed - cartridge MUST declare CAP_IDENTITY (cap:effect=none). " +
 				"All cartridges must explicitly declare capabilities, no implicit fallbacks allowed",
 		)
+	}
+
+	if err := refuseAnotherBuiltInContract(manifest); err != nil {
+		return nil, err
 	}
 
 	manifestData, err := json.Marshal(manifest)
@@ -1014,9 +1021,13 @@ func (pr *CartridgeRuntime) autoRegisterDiscard() {
 	}
 }
 
-// autoRegisterAdapterSelection registers a default adapter-selection handler if none exists.
-// The default implementation drains input and returns an empty END (no match found).
-// Cartridge authors can override this by calling Register after construction.
+// autoRegisterAdapterSelection registers a default adapter-selection handler if
+// none exists. The runtime serves the cap with its own definition
+// (cap.AdapterSelectionCap), whose output is optional, whether or not the
+// manifest declares it. The default handler drains its input and claims
+// nothing: the output does not fire, and the request ends with an empty END,
+// the one way to say "no claim". Cartridge authors can override it by calling
+// Register after construction.
 func (pr *CartridgeRuntime) autoRegisterAdapterSelection() {
 	const capAdapterSelection = `cap:in="media:";out="media:adapter-selection;enc=utf8;fmt=json;record"`
 	pr.mu.Lock()
@@ -1027,7 +1038,7 @@ func (pr *CartridgeRuntime) autoRegisterAdapterSelection() {
 			// Drain input frames
 			for range input {
 			}
-			// Return empty END (no adapter match)
+			// No claim: the optional output does not fire.
 			return nil
 		})
 	}
@@ -1163,7 +1174,10 @@ func (pr *CartridgeRuntime) FindHandler(capUrn string) (HandlerFunc, error) {
 //
 // The proved ranking chooses (urn.Select) among the registered caps that
 // serve the request; of handlers that rank alike, the first registered
-// serves. (matches Rust find_handler_with_pattern)
+// serves. Only a cap with a definition is served — the runtime's own for its
+// built-in caps, the manifest's for every other (definitionFor): a handler
+// registered for a cap with neither is never chosen, and a request only it
+// would serve has no handler. (matches Rust find_handler_with_pattern)
 func (pr *CartridgeRuntime) FindHandlerWithPattern(capUrn string) (HandlerFunc, string, error) {
 	request, err := urn.NewCapUrnFromString(capUrn)
 	if err != nil {
@@ -1173,15 +1187,21 @@ func (pr *CartridgeRuntime) FindHandlerWithPattern(capUrn string) (HandlerFunc, 
 	pr.mu.RLock()
 	defer pr.mu.RUnlock()
 
-	caps := make([]*urn.CapUrn, len(pr.handlers))
-	for i, entry := range pr.handlers {
+	served := make([]capHandler, 0, len(pr.handlers))
+	for _, entry := range pr.handlers {
+		if definitionFor(pr.manifest, entry.urn) != nil {
+			served = append(served, entry)
+		}
+	}
+	caps := make([]*urn.CapUrn, len(served))
+	for i, entry := range served {
 		caps[i] = entry.urn
 	}
 	i, ok := urn.Select(caps, request)
 	if !ok {
 		return nil, "", nil
 	}
-	return pr.handlers[i].handler, pr.handlers[i].urn.String(), nil
+	return served[i].handler, served[i].urn.String(), nil
 }
 
 // Run runs the cartridge runtime (automatic mode detection)
@@ -1341,7 +1361,17 @@ func runLiveHandler(qr *liveHandlerRequest, manifest *CapManifest, writer *syncF
 	// construction. An underivable label is a broken cap declaration: fail
 	// the request, never fall back.
 	opened := 0
-	outputs, deriveErr := responseOutputsForCap(qr.capUrn, manifest, func(label string, output *string, rule labelRule) outputStream {
+	// The handler was chosen for a cap with a definition
+	// (FindHandlerWithPattern): the one its outputs are made from.
+	chosen, patternErr := urn.NewCapUrnFromString(qr.pattern)
+	if patternErr != nil {
+		panic(fmt.Sprintf("BUG: the chosen handler's pattern '%s' does not parse: %v", qr.pattern, patternErr))
+	}
+	definition := definitionFor(manifest, chosen)
+	if definition == nil {
+		panic(fmt.Sprintf("BUG: a handler was chosen for '%s', which has no definition", qr.pattern))
+	}
+	outputs, deriveErr := responseOutputsForCap(qr.capUrn, definition, implementationName(manifest), func(label string, output *string, rule labelRule) outputStream {
 		streamID := fmt.Sprintf("resp-%s-%d", requestID.ToString()[:8], opened)
 		opened++
 		stream := newThreadSafeEmitter(writer, requestID, qr.routingId, streamID, label, limits.MaxChunk, creditRouter, uint64(limits.InitialCredit))
@@ -2507,7 +2537,7 @@ func (pr *CartridgeRuntime) dispatchCliPayload(capDef *cap.Cap, handler HandlerF
 	// a debugging surface for the same contract. It has one standard output,
 	// and that carries the cap's main output; another output is a stream the
 	// handler may write to, and its data is not printed.
-	outputs, err := responseOutputsForCap(capDef.UrnString(), pr.manifest, func(label string, output *string, rule labelRule) outputStream {
+	outputs, err := responseOutputsForCap(capDef.UrnString(), capDef, implementationName(pr.manifest), func(label string, output *string, rule labelRule) outputStream {
 		return &cliStreamEmitter{unprinted: output != nil, defaultLabel: label, labelRule: rule}
 	})
 	if err != nil {

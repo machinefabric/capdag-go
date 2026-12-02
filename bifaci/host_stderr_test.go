@@ -22,7 +22,7 @@ const dyingCartridgeEnv = "CAPDAG_TEST_DYING_CARTRIDGE"
 
 const dyingCap = `cap:in="media:void";test-die;out="media:void"`
 
-const dyingManifest = `{"name":"dier","version":"1.0.0","channel":"release","description":"Dies","cap_groups":[{"name":"default","caps":[{"urn":"cap:effect=none","title":"Identity","aliases":["identity"],"args":[{"media_urn":"media:","name":"input","required":true,"sources":[{"stdin":"media:"}]}],"outputs":[{"media_urn":"media:","name":"output","output_description":"The input data, unchanged"}]},{"urn":"cap:in=\"media:void\";test-die;out=\"media:void\"","title":"Die","aliases":["die"]}]}]}`
+const dyingManifest = `{"name":"dier","version":"1.0.0","channel":"release","registry_url":null,"description":"Dies","cap_groups":[{"name":"default","caps":[{"urn":"cap:effect=none","title":"Identity","aliases":["identity"],"args":[{"media_urn":"media:","name":"input","required":true,"sources":[{"stdin":"media:"}]}],"outputs":[{"media_urn":"media:","name":"output","output_description":"The input data, unchanged"}]},{"urn":"cap:in=\"media:void\";test-die;out=\"media:void\"","title":"Die","aliases":["die"]}]}]}`
 
 func TestMain(m *testing.M) {
 	if os.Getenv(dyingCartridgeEnv) != "" {

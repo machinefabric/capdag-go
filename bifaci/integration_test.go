@@ -232,7 +232,7 @@ func Test0209_IntegrationMediaDefConstruction(t *testing.T) {
 // CBOR Integration Tests (TEST284-303)
 // These tests verify the CBOR cartridge communication protocol between host and cartridge
 
-const testCBORManifest = `{"name":"TestCartridge","version":"1.0.0","channel":"release","description":"Test cartridge","cap_groups":[{"name":"default","caps":[{"urn":"cap:in=\"media:void\";test;out=\"media:void\"","title":"Test","aliases":["test"]}]}]}`
+const testCBORManifest = `{"name":"TestCartridge","version":"1.0.0","channel":"release","registry_url":null,"description":"Test cartridge","cap_groups":[{"name":"default","caps":[{"urn":"cap:in=\"media:void\";test;out=\"media:void\"","title":"Test","aliases":["test"]},{"urn":"cap:in=\"media:void\";transform;out=\"media:void\"","title":"Transform","aliases":["transform"]}]}]}`
 
 // createPipePair creates a pair of connected Unix socket streams for testing
 func createPipePair(t *testing.T) (hostWrite, cartridgeRead, cartridgeWrite, hostRead net.Conn) {

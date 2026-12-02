@@ -129,6 +129,59 @@ func IdentityCap() (*Cap, error) {
 	return c, nil
 }
 
+// DiscardCap constructs the canonical discard Cap definition: the terminal
+// morphism, which accepts any input and declares no output (`out=media:void`,
+// RULE21). Declared here for the reason IdentityCap is.
+func DiscardCap() (*Cap, error) {
+	u, err := urn.NewCapUrnFromString(standard.CapDiscard)
+	if err != nil {
+		return nil, fmt.Errorf("DiscardCap: failed to parse discard URN %q: %w", standard.CapDiscard, err)
+	}
+	desc := "The terminal morphism. Accepts any input and produces void output. Standard but not mandatory."
+	return &Cap{
+		Urn:            u,
+		Title:          "Discard",
+		Aliases:        []string{"discard"},
+		CapDescription: &desc,
+		Metadata:       make(map[string]string),
+		Args: []CapArg{
+			NewCapArg("media:", "input", true, []ArgSource{{Stdin: strPtr("media:")}}),
+		},
+	}, nil
+}
+
+// AdapterSelectionCap constructs the canonical adapter-selection Cap
+// definition. It takes any file content (`media:`) and answers a JSON record
+// whose `media_urns` lists the media URNs the cartridge claims the file is,
+// at least one. The output is optional: a cartridge with nothing to claim
+// gives no answer, and the request ends with an empty END. The runtime serves
+// the cap with this definition whether or not a cartridge's manifest declares
+// it. Declared here for the reason IdentityCap is.
+func AdapterSelectionCap() (*Cap, error) {
+	u, err := urn.NewCapUrnFromString(standard.CapAdapterSelection)
+	if err != nil {
+		return nil, fmt.Errorf("AdapterSelectionCap: failed to parse adapter-selection URN %q: %w", standard.CapAdapterSelection, err)
+	}
+	desc := "Content inspection adapter. Inspects file content and answers the media URNs it claims the file is; with no claim it gives no answer, and its output does not fire."
+	c := &Cap{
+		Urn:            u,
+		Title:          "Adapter Selection",
+		Aliases:        []string{"adapter-selection"},
+		CapDescription: &desc,
+		Metadata:       make(map[string]string),
+		Args: []CapArg{
+			NewCapArg("media:", "input", true, []ArgSource{{Stdin: strPtr("media:")}}),
+		},
+	}
+	output := NewCapOutput(
+		standard.MediaAdapterSelection, "output",
+		"JSON object whose media_urns array names the kinds the file is claimed as, at least one; absent when the cartridge claims nothing",
+	)
+	output.Optional = true
+	c.AddOutput(*output)
+	return c, nil
+}
+
 // strPtr returns a pointer to the given string (helper for ArgSource.Stdin).
 func strPtr(s string) *string { return &s }
 

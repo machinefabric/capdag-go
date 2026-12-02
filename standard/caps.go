@@ -18,9 +18,10 @@ const CapIdentity = "cap:effect=none"
 const CapDiscard = "cap:out=media:void"
 
 // CapAdapterSelection is the standard adapter-selection capability URN.
-// Default implementation returns empty END (no match).
-// Cartridges that inspect file content override this with a handler
-// that returns {"media_urns": [...]}.
+// Its output is optional: a cartridge with nothing to claim gives no answer.
+// The default implementation ends with an empty END (no claim). Cartridges
+// that inspect file content override it with a handler that answers
+// {"media_urns": [...]}, naming at least one claim, when it has one.
 const CapAdapterSelection = `cap:in="media:";out="media:adapter-selection;enc=utf8;fmt=json;record"`
 
 // CapLookupCapFabric resolves a canonical cap URN to its full flattened

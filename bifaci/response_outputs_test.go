@@ -11,6 +11,7 @@ import (
 
 	cborlib "github.com/fxamacker/cbor/v2"
 	"github.com/machinefabric/capdag-go/cap"
+	"github.com/machinefabric/capdag-go/standard"
 	"github.com/machinefabric/capdag-go/urn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -58,7 +59,11 @@ func newRecordedOutputs(t *testing.T, capUrn string, manifest *CapManifest) *rec
 	recorded.writer = newSyncFrameWriter(NewFrameWriter(recorded.wire), NewDropCounters(), NewStragglerCounters())
 	rid := NewMessageIdRandom()
 	opened := 0
-	outputs, err := responseOutputsForCap(capUrn, manifest, func(label string, output *string, rule labelRule) outputStream {
+	served, err := urn.NewCapUrnFromString(capUrn)
+	require.NoError(t, err)
+	definition := definitionFor(manifest, served)
+	require.NotNil(t, definition, "'%s' has a definition to be served with", capUrn)
+	outputs, err := responseOutputsForCap(capUrn, definition, implementationName(manifest), func(label string, output *string, rule labelRule) outputStream {
 		opened++
 		stream := newThreadSafeEmitter(recorded.writer, rid, nil, "s"+string(rune('0'+opened)), label, DefaultMaxChunk, nil, 0)
 		stream.output = output
@@ -138,7 +143,7 @@ func Test7273_a_handler_states_what_an_output_gave_inside_what_it_declares(t *te
 	}
 
 	// Inside the declared output: the stream opens with the stated label.
-	recorded := newRecordedOutputs(t, save, nil)
+	recorded := newRecordedOutputs(t, save, definedCaps(save))
 	main := recorded.outputs.main.stream
 	require.NoError(t, main.Label(listOfRecords))
 	require.NoError(t, main.startDeclared(false))
@@ -149,12 +154,12 @@ func Test7273_a_handler_states_what_an_output_gave_inside_what_it_declares(t *te
 	assert.Contains(t, after, listOfRecords)
 
 	// Unstated, the stream opens with its default: the declared output.
-	recorded = newRecordedOutputs(t, save, nil)
+	recorded = newRecordedOutputs(t, save, definedCaps(save))
 	require.NoError(t, recorded.outputs.main.stream.startDeclared(false))
 	assert.Equal(t, declaredOut, startsOf(recorded.frames(t))[0].label)
 
 	// Outside the declared output: refused, naming both, and nothing sent.
-	recorded = newRecordedOutputs(t, save, nil)
+	recorded = newRecordedOutputs(t, save, definedCaps(save))
 	main = recorded.outputs.main.stream
 	outside := refusal(main.Label(yaml))
 	assert.Contains(t, outside, yaml)
@@ -166,7 +171,7 @@ func Test7273_a_handler_states_what_an_output_gave_inside_what_it_declares(t *te
 
 	// The main output of an effect=none cap is what it was sent.
 	tidy := `cap:effect=none;in="media:enc=utf8;fmt=json";tidy;out="media:enc=utf8;fmt=json"`
-	recorded = newRecordedOutputs(t, tidy, nil)
+	recorded = newRecordedOutputs(t, tidy, definedCaps(tidy))
 	fixed := refusal(recorded.outputs.main.stream.Label(listOfRecords))
 	assert.Contains(t, fixed, "fixed by its input")
 	assert.Contains(t, fixed, listOfRecords)
@@ -295,6 +300,7 @@ func liveRun(t *testing.T, capUrn string, manifest *CapManifest, handler Handler
 	runLiveHandler(&liveHandlerRequest{
 		requestID: NewMessageIdRandom(),
 		capUrn:    capUrn,
+		pattern:   capUrn,
 		handler:   handler,
 		frames:    input,
 		terminal:  &terminalClaim{},
@@ -427,14 +433,81 @@ func Test7371_another_outputs_stated_label_is_inside_it_read_complete(t *testing
 	}
 }
 
+// inspectorManifest is a manifest of identity and `caps`.
+func inspectorManifest(t *testing.T, name string, caps ...*cap.Cap) *CapManifest {
+	t.Helper()
+	identity, err := cap.IdentityCap()
+	require.NoError(t, err)
+	return createTestManifest(name, "1.0.0", "Test", append([]*cap.Cap{identity}, caps...))
+}
+
+// TEST7358: a cartridge that inspects no file answers adapter selection with
+// no claim: the runtime serves the cap with its own definition, whose output
+// is optional, whether or not the manifest declares it, and its default
+// handler drains the content it is given and ends the request with END and no
+// stream, never ERR. A manifest that declares the cap as the library defines
+// it is served the same way.
+func Test7358_the_default_adapter_selection_ends_with_no_stream(t *testing.T) {
+	declaredCap, err := cap.AdapterSelectionCap()
+	require.NoError(t, err)
+	for how, manifest := range map[string]*CapManifest{
+		"left out of": inspectorManifest(t, "Plain"),
+		"declared by": inspectorManifest(t, "Plain", declaredCap),
+	} {
+		runtime, err := NewCartridgeRuntimeWithManifest(manifest)
+		require.NoError(t, err)
+		handler, pattern, err := runtime.FindHandlerWithPattern(standard.CapAdapterSelection)
+		require.NoError(t, err)
+		require.NotNil(t, handler, "with the cap %s the manifest, the runtime serves adapter selection", how)
+		all := liveRun(t, pattern, manifest, handler)
+		assert.Empty(t, startsOf(all), "with the cap %s the manifest, no claim opens no stream", how)
+		require.Len(t, all, 1, "with the cap %s the manifest: %+v", how, all)
+		assert.Equal(t, FrameTypeEnd, all[0].FrameType, "with the cap %s the manifest, no claim ends with END", how)
+	}
+}
+
+// TEST7359: a manifest that declares one of the runtime's built-in caps with
+// another output contract than the runtime serves it with is refused when the
+// runtime is made, naming the cartridge, the cap and the output: adapter
+// selection declared with its output required.
+func Test7359_a_built_in_cap_declared_with_another_output_contract_is_refused(t *testing.T) {
+	required, err := cap.AdapterSelectionCap()
+	require.NoError(t, err)
+	for i := range required.Outputs {
+		required.Outputs[i].Optional = false
+	}
+	_, err = NewCartridgeRuntimeWithManifest(inspectorManifest(t, "Inspector", required))
+	require.Error(t, err, "the manifest is refused")
+	assert.Equal(t,
+		"the manifest of 'Inspector' declares the runtime's cap '"+required.UrnString()+"' with the output 'output' "+
+			"(media:adapter-selection;enc=utf8;fmt=json;record), required as one value, where the runtime serves it as "+
+			"'output' (media:adapter-selection;enc=utf8;fmt=json;record), optional as one value; the runtime serves it "+
+			"with its own definition",
+		err.Error())
+}
+
+// TEST7360: every cap the runtime serves has a definition, the manifest's or
+// the runtime's own: a handler registered for a cap with neither is never
+// chosen, so a request for that cap has no handler (a REQ for it is answered
+// NO_HANDLER). Declared in the manifest, the same cap is served.
+func Test7360_a_handler_for_a_cap_with_no_definition_is_never_chosen(t *testing.T) {
+	const shout = `cap:in="media:enc=utf8";shout;out="media:enc=utf8;shouted"`
+	undeclared, err := NewCartridgeRuntimeWithManifest(inspectorManifest(t, "Plain"))
+	require.NoError(t, err)
+	undeclared.Register(shout, silent)
+	assert.Nil(t, mustFindHandler(t, undeclared, shout), "a handler for a cap the manifest does not define is never chosen")
+	declared, err := NewCartridgeRuntimeWithManifest(definedCaps(shout))
+	require.NoError(t, err)
+	declared.Register(shout, silent)
+	assert.NotNil(t, mustFindHandler(t, declared, shout), "the cap the manifest defines is served")
+}
+
 // TEST12720: what the runtime sends for outputs the handler did not write to,
 // once it has returned, beyond TEST7370. A handler that wrote a required
 // sequence and not the required single value fails, and what it wrote is left
 // open — the request ends with ERR. A handler that failed gets nothing sent on
-// its behalf. A cap whose `out=` is void has no output; one served without a
-// definition answers on the one output its URN states, a single value it must
-// write; a main output declared a sequence is sent empty; one declared
-// optional is not sent.
+// its behalf. A cap whose `out=` is void has no output; a main output declared
+// a sequence is sent empty; one declared optional is not sent.
 func Test12720_unwritten_outputs_when_the_handler_returns(t *testing.T) {
 	definition := regressCap(t)
 	manifest := createTestManifest("Regress", "1.0.0", "Test", []*cap.Cap{definition})
@@ -477,7 +550,8 @@ func Test12720_unwritten_outputs_when_the_handler_returns(t *testing.T) {
 
 	// A cap whose `out=` is void has no output: nothing is opened for it, and
 	// the request still ends.
-	all = liveRun(t, `cap:in="media:enc=utf8";sink;out=media:void`, nil, silent)
+	sink := `cap:in="media:enc=utf8";sink;out=media:void`
+	all = liveRun(t, sink, definedCaps(sink), silent)
 	assert.Empty(t, startsOf(all))
 	require.Len(t, all, 1)
 	assert.Equal(t, FrameTypeEnd, all[0].FrameType)
@@ -486,26 +560,13 @@ func Test12720_unwritten_outputs_when_the_handler_returns(t *testing.T) {
 	// a cap that passes its input through labels the stream with the input's
 	// type and names the output its `out=`.
 	pass := `cap:effect=none;in="media:enc=utf8;line";out="media:enc=utf8";pass`
-	sent = startsOf(liveRun(t, pass, nil, mainOnly))
+	sent = startsOf(liveRun(t, pass, definedCaps(pass), mainOnly))
 	require.Len(t, sent, 1)
 	assert.Equal(t, "", sent[0].output, "the main output's stream names no output")
 	derived, err := DeriveResponseMedia(pass)
 	require.NoError(t, err)
 	assert.Equal(t, derived, sent[0].label)
 	assert.NotEqual(t, "media:enc=utf8", sent[0].label, "the label is the input's type")
-
-	// A cap served without a definition answers on the one output its URN
-	// states: a single value, which a handler that wrote nothing did not give,
-	// named by its URN for want of a name.
-	count := `cap:in="media:enc=utf8";count;out="media:integer"`
-	sent = startsOf(liveRun(t, count, nil, mainOnly))
-	require.Len(t, sent, 1)
-	assert.Equal(t, started{label: "media:integer", streamID: sent[0].streamID}, sent[0])
-	all = liveRun(t, count, nil, silent)
-	assert.Empty(t, startsOf(all))
-	require.Len(t, all, 1)
-	require.Equal(t, FrameTypeErr, all[0].FrameType)
-	assert.Contains(t, all[0].ErrorMessage(), "'media:integer'")
 
 	// An output the definition marks optional and the handler does not write
 	// is not sent even when it is the main one.
@@ -543,7 +604,7 @@ func Test12720_unwritten_outputs_when_the_handler_returns(t *testing.T) {
 func Test12722_standard_output_carries_the_main_output(t *testing.T) {
 	definition := regressCap(t)
 	manifest := createTestManifest("Regress", "1.0.0", "Test", []*cap.Cap{definition})
-	outputs, err := responseOutputsForCap(definition.UrnString(), manifest, func(label string, output *string, rule labelRule) outputStream {
+	outputs, err := responseOutputsForCap(definition.UrnString(), definition, manifest.Name, func(label string, output *string, rule labelRule) outputStream {
 		return &cliStreamEmitter{unprinted: output != nil, defaultLabel: label, labelRule: rule}
 	})
 	require.NoError(t, err)
@@ -927,7 +988,7 @@ func Test12721_a_request_stream_names_no_output(t *testing.T) {
 func Test12731_a_request_stream_that_names_an_output_is_refused(t *testing.T) {
 	const capUrn = `cap:in="media:enc=utf8";echo-named;out="media:enc=utf8"`
 	run := func(named bool) (reply []Frame, handled []Frame) {
-		runtime, err := NewCartridgeRuntimeWithManifest(createTestManifest("Echo", "1.0.0", "Test", nil))
+		runtime, err := NewCartridgeRuntimeWithManifest(definedCaps(capUrn))
 		require.NoError(t, err)
 		returned := make(chan []Frame, 1)
 		runtime.Register(capUrn, func(frames <-chan Frame, emitter StreamEmitter, _ PeerInvoker) error {

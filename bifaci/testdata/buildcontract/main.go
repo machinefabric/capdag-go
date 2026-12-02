@@ -17,6 +17,7 @@ import (
 	"os"
 
 	capdag "github.com/machinefabric/capdag-go"
+	"github.com/machinefabric/capdag-go/cap"
 )
 
 // cartridgeChannel is set at link time via
@@ -61,19 +62,18 @@ func main() {
 	}
 	registryURL := capdag.RegistryURLFromBuildEnv(rawRegistry)
 
+	// Every cartridge advertises CAP_IDENTITY, as the library defines it.
+	identity, err := cap.IdentityCap()
+	if err != nil {
+		panic(fmt.Sprintf("the identity cap is invalid: %v", err))
+	}
 	manifest := capdag.NewCapManifest(
 		"buildcontract",
 		"1.0.0",
 		cartridgeChannel,
 		registryURL,
 		"Build-identity contract fixture",
-		[]capdag.CapGroup{capdag.DefaultGroup([]capdag.Cap{
-			{
-				Urn:     mustParseCapUrn(capdag.CapIdentity),
-				Title:   "Identity",
-				Aliases: []string{"identity"},
-			},
-		})},
+		[]capdag.CapGroup{capdag.DefaultGroup([]capdag.Cap{*identity})},
 	)
 
 	runtime, err := capdag.NewCartridgeRuntimeWithManifest(manifest)
@@ -87,12 +87,4 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Runtime error: %v\n", err)
 		os.Exit(1)
 	}
-}
-
-func mustParseCapUrn(urnStr string) *capdag.CapUrn {
-	urn, err := capdag.NewCapUrnFromString(urnStr)
-	if err != nil {
-		panic(fmt.Sprintf("invalid URN: %s - %v", urnStr, err))
-	}
-	return urn
 }

@@ -122,7 +122,7 @@ type responseOutput struct {
 	// than the main one — what its STREAM_START names.
 	urn *urn.MediaUrn
 	// name is what a failure names the output by: its declared name, or its
-	// media URN for a cap served without a definition.
+	// media URN for the void `out=` of a cap that declares no output.
 	name string
 	// required: whether the cap requires this output. When the handler
 	// returns without writing to it, a required sequence is sent empty (a
@@ -148,20 +148,24 @@ type responseOutputs struct {
 	others         []responseOutput
 }
 
-// responseOutputsForCap returns the outputs of `capUrn` as `manifest` defines
-// it.
+// responseOutputsForCap returns the outputs of `capUrn` as `definition`
+// declares them: the definition the runtime serves the request's cap with
+// (definitionFor), the runtime's own for its built-in caps and the
+// manifest's for every other. `implementation` is what a failure names the
+// cartridge by.
 //
 // `open` builds one stream from the default label its STREAM_START carries,
 // the output it names (nil for the main output) and the rule a label its
 // handler states is held to. The main output's default is the label the cap
 // URN's effect derives (DeriveResponseMedia) and it names no output; another
 // output's is its own media URN, or the cap's declared input when it carries
-// the input, and it names itself. A cap served without a definition in the
-// manifest (a built-in the cartridge did not advertise) answers on the one
-// output its URN states.
+// the input, and it names itself. A cap whose `out=` is void has no output:
+// its main stream exists for progress and logs, and is never opened on the
+// handler's behalf.
 func responseOutputsForCap(
 	capUrn string,
-	manifest *CapManifest,
+	definition *cap.Cap,
+	implementation string,
 	open func(label string, output *string, rule labelRule) outputStream,
 ) (*responseOutputs, error) {
 	parsed, err := urn.NewCapUrnFromString(capUrn)
@@ -175,20 +179,7 @@ func responseOutputsForCap(
 		}
 		return media, nil
 	}
-	var definition *cap.Cap
-	if manifest != nil {
-		advertised := manifest.AllCaps()
-		for i := range advertised {
-			if advertised[i].Urn.Equals(parsed) {
-				definition = &advertised[i]
-				break
-			}
-		}
-	}
-	var declaredMain *cap.CapOutput
-	if definition != nil {
-		declaredMain = definition.MainOutput()
-	}
+	declaredMain := definition.MainOutput()
 
 	outSpec, err := parse(parsed.OutSpec())
 	if err != nil {
@@ -203,30 +194,30 @@ func responseOutputsForCap(
 		return nil, err
 	}
 
-	outputs := &responseOutputs{capUrn: capUrn, implementation: "the cartridge"}
-	if manifest != nil {
-		outputs.implementation = manifest.Name
-	}
-	outputs.main = responseOutput{
-		urn:  outSpec,
-		name: parsed.OutSpec(),
-		// A cap whose `out=` is void has no output: its stream exists for
-		// progress and logs, and is never opened on the handler's behalf.
-		required: !outSpec.IsEquivalent(void),
-		stream:   open(mainLabel, nil, labelRuleForMainOutput(parsed)),
-	}
-	if declaredMain != nil {
-		if outputs.main.urn, err = parse(declaredMain.MediaUrn); err != nil {
+	outputs := &responseOutputs{capUrn: capUrn, implementation: implementation}
+	switch {
+	case declaredMain != nil:
+		mainUrn, err := parse(declaredMain.MediaUrn)
+		if err != nil {
 			return nil, err
 		}
-		outputs.main.name = declaredMain.Name
-		outputs.main.required = outputs.main.required && !declaredMain.Optional
-		outputs.main.isSequence = declaredMain.IsSequence
+		outputs.main = responseOutput{
+			urn:        mainUrn,
+			name:       declaredMain.Name,
+			required:   !declaredMain.Optional,
+			isSequence: declaredMain.IsSequence,
+			stream:     open(mainLabel, nil, labelRuleForMainOutput(parsed)),
+		}
+	case outSpec.IsEquivalent(void):
+		outputs.main = responseOutput{
+			urn:    outSpec,
+			name:   parsed.OutSpec(),
+			stream: open(mainLabel, nil, labelRuleForMainOutput(parsed)),
+		}
+	default:
+		return nil, fmt.Errorf("the definition of cap '%s' declares no output for its out= '%s'", definition.UrnString(), parsed.OutSpec())
 	}
 
-	if definition == nil {
-		return outputs, nil
-	}
 	for i := range definition.Outputs {
 		output := &definition.Outputs[i]
 		if output == declaredMain {
@@ -252,6 +243,136 @@ func responseOutputsForCap(
 		})
 	}
 	return outputs, nil
+}
+
+// runtimeDefinitions are the definitions of the caps the runtime serves
+// itself — identity, discard and adapter selection — which it holds whether
+// or not a manifest declares them.
+var runtimeDefinitions = func() []*cap.Cap {
+	identity, err := cap.IdentityCap()
+	if err != nil {
+		panic(fmt.Sprintf("BUG: the identity cap is invalid: %v", err))
+	}
+	discard, err := cap.DiscardCap()
+	if err != nil {
+		panic(fmt.Sprintf("BUG: the discard cap is invalid: %v", err))
+	}
+	adapterSelection, err := cap.AdapterSelectionCap()
+	if err != nil {
+		panic(fmt.Sprintf("BUG: the adapter-selection cap is invalid: %v", err))
+	}
+	return []*cap.Cap{identity, discard, adapterSelection}
+}()
+
+// definitionFor returns the definition `served` is served with: the
+// runtime's own for one of its built-in caps, else the manifest's. nil for a
+// cap with neither, which no handler serves.
+func definitionFor(manifest *CapManifest, served *urn.CapUrn) *cap.Cap {
+	for _, definition := range runtimeDefinitions {
+		if definition.Urn.IsEquivalent(served) {
+			return definition
+		}
+	}
+	if manifest != nil {
+		advertised := manifest.AllCaps()
+		for i := range advertised {
+			if advertised[i].Urn.IsEquivalent(served) {
+				return &advertised[i]
+			}
+		}
+	}
+	return nil
+}
+
+// implementationName is what a failure names the cartridge by: its
+// manifest's name.
+func implementationName(manifest *CapManifest) string {
+	if manifest == nil {
+		return "the cartridge"
+	}
+	return manifest.Name
+}
+
+// outputContract is an output's contract, as a person reads it.
+func outputContract(output *cap.CapOutput) string {
+	need := "required"
+	if output.Optional {
+		need = "optional"
+	}
+	shape := "as one value"
+	if output.IsSequence {
+		shape = "as a sequence"
+	}
+	carries := ""
+	if output.Carries != nil {
+		carries = ", carrying the input"
+	}
+	return fmt.Sprintf("'%s' (%s), %s %s%s", output.Name, output.MediaUrn, need, shape, carries)
+}
+
+// anotherOutputContract says why `declared`, a manifest's definition of one
+// of the runtime's built-in caps, does not have the output contract of `own`,
+// the runtime's: "" when it does.
+func anotherOutputContract(own *cap.Cap, declared *cap.Cap) string {
+	sameUrn := func(a, b string) bool {
+		left, errA := urn.NewMediaUrnFromString(a)
+		right, errB := urn.NewMediaUrnFromString(b)
+		return errA == nil && errB == nil && left.IsEquivalent(right)
+	}
+	sameCarries := func(a, b *cap.OutputCarries) bool {
+		return (a == nil) == (b == nil) && (a == nil || *a == *b)
+	}
+	for i := range own.Outputs {
+		output := &own.Outputs[i]
+		var found *cap.CapOutput
+		for j := range declared.Outputs {
+			if sameUrn(declared.Outputs[j].MediaUrn, output.MediaUrn) {
+				found = &declared.Outputs[j]
+				break
+			}
+		}
+		if found == nil {
+			return "without the output " + outputContract(output)
+		}
+		if found.Optional != output.Optional || found.IsSequence != output.IsSequence || !sameCarries(found.Carries, output.Carries) {
+			return fmt.Sprintf("with the output %s, where the runtime serves it as %s", outputContract(found), outputContract(output))
+		}
+	}
+	for j := range declared.Outputs {
+		extra := &declared.Outputs[j]
+		known := false
+		for i := range own.Outputs {
+			if sameUrn(own.Outputs[i].MediaUrn, extra.MediaUrn) {
+				known = true
+				break
+			}
+		}
+		if !known {
+			return fmt.Sprintf("with the output %s, which the runtime's definition does not have", outputContract(extra))
+		}
+	}
+	return ""
+}
+
+// refuseAnotherBuiltInContract refuses a manifest that declares one of the
+// runtime's built-in caps with another output contract than the runtime
+// serves it with, naming the cap and the output.
+func refuseAnotherBuiltInContract(manifest *CapManifest) error {
+	for _, own := range runtimeDefinitions {
+		advertised := manifest.AllCaps()
+		for i := range advertised {
+			if !advertised[i].Urn.IsEquivalent(own.Urn) {
+				continue
+			}
+			if why := anotherOutputContract(own, &advertised[i]); why != "" {
+				return fmt.Errorf(
+					"the manifest of '%s' declares the runtime's cap '%s' %s; the runtime serves it with its own definition",
+					manifest.Name, own.UrnString(), why,
+				)
+			}
+		}
+	}
+	return nil
 }
 
 func (o *responseOutputs) all() []*responseOutput {

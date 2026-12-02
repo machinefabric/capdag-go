@@ -146,7 +146,7 @@ func Test248_register_and_find_handler(t *testing.T) {
 
 // TEST249: Test register_op handler echoes bytes directly
 func Test249_raw_handler(t *testing.T) {
-	runtime, err := NewCartridgeRuntime([]byte(testManifest))
+	runtime, err := NewCartridgeRuntimeWithManifest(definedCaps(`cap:in="media:void";raw;out="media:void"`))
 	if err != nil {
 		t.Fatalf("Failed to create runtime: %v", err)
 	}
@@ -266,7 +266,7 @@ func Test252_find_handler_unknown_cap(t *testing.T) {
 
 // TEST253: Test OpFactory can be cloned via Arc and sent across tasks (Send + Sync)
 func Test253_handler_is_send_sync(t *testing.T) {
-	runtime, err := NewCartridgeRuntime([]byte(testManifest))
+	runtime, err := NewCartridgeRuntimeWithManifest(definedCaps(`cap:in="media:void";threaded;out="media:void"`))
 	if err != nil {
 		t.Fatalf("Failed to create runtime: %v", err)
 	}
@@ -495,7 +495,7 @@ func Test264_extract_effective_payload_cbor_not_array(t *testing.T) {
 
 // TEST270: Test registering multiple Op handlers for different caps and finding each independently
 func Test270_multiple_handlers(t *testing.T) {
-	runtime, err := NewCartridgeRuntime([]byte(testManifest))
+	runtime, err := NewCartridgeRuntimeWithManifest(definedCaps(`cap:in="media:void";alpha;out="media:void"`, `cap:in="media:void";beta;out="media:void"`, `cap:in="media:void";gamma;out="media:void"`))
 	if err != nil {
 		t.Fatalf("Failed to create runtime: %v", err)
 	}
@@ -753,13 +753,41 @@ func createTestManifest(name, version, description string, caps []*cap.Cap) *Cap
 		}
 	}
 	if !hasIdentity {
-		capSlice = append(capSlice, cap.Cap{
-			Urn:     identity,
-			Title:   "Identity",
-			Aliases: []string{"identity"},
-		})
+		identityCap, err := cap.IdentityCap()
+		if err != nil {
+			panic(fmt.Sprintf("Invalid identity cap: %v", err))
+		}
+		capSlice = append(capSlice, *identityCap)
 	}
 	return NewCapManifest(name, version, "release", nil, description, []CapGroup{DefaultGroup(capSlice)})
+}
+
+// definedCaps returns a manifest whose caps besides identity are `capUrns`,
+// each taking its `in=` and declaring its `out=` as one required value (no
+// output when `out=` is void).
+func definedCaps(capUrns ...string) *CapManifest {
+	void, err := urn.NewMediaUrnFromString(standard.MediaVoid)
+	if err != nil {
+		panic(err)
+	}
+	caps := make([]*cap.Cap, 0, len(capUrns))
+	for i, capUrn := range capUrns {
+		parsed, err := urn.NewCapUrnFromString(capUrn)
+		if err != nil {
+			panic(fmt.Sprintf("'%s' is not a cap URN: %v", capUrn, err))
+		}
+		defined := cap.NewCap(parsed, fmt.Sprintf("Defined %d", i), []string{fmt.Sprintf("defined-%d", i)})
+		in, out := parsed.InSpec(), parsed.OutSpec()
+		if inUrn, err := urn.NewMediaUrnFromString(in); err == nil && !inUrn.IsEquivalent(void) {
+			stdin := in
+			defined.Args = []cap.CapArg{cap.NewCapArg(in, "input", true, []cap.ArgSource{{Stdin: &stdin}})}
+		}
+		if outUrn, err := urn.NewMediaUrnFromString(out); err == nil && !outUrn.IsEquivalent(void) {
+			defined.AddOutput(*cap.NewCapOutput(out, "output", "What it makes"))
+		}
+		caps = append(caps, defined)
+	}
+	return createTestManifest("Defined", "1.0.0", "Test", caps)
 }
 
 // firstCap returns the first cap from the manifest's cap groups (for test convenience).
@@ -3226,7 +3254,8 @@ func Test845_progress_sender_independent_of_emitter(t *testing.T) {
 
 // TEST1282: AdapterSelectionOp is auto-registered by CartridgeRuntime
 func Test1282_adapter_selection_auto_registered(t *testing.T) {
-	identity := createTestCap(standard.CapIdentity, "Identity", "identity", nil)
+	identity, err := cap.IdentityCap()
+	require.NoError(t, err)
 	manifest := createTestManifest("TestCartridge", "1.0.0", "Test", []*cap.Cap{identity})
 	rt, err := NewCartridgeRuntimeWithManifest(manifest)
 	if err != nil {
@@ -3240,7 +3269,8 @@ func Test1282_adapter_selection_auto_registered(t *testing.T) {
 
 // TEST1283: Custom adapter selection Op overrides the default
 func Test1283_adapter_selection_custom_override(t *testing.T) {
-	identity := createTestCap(standard.CapIdentity, "Identity", "identity", nil)
+	identity, err := cap.IdentityCap()
+	require.NoError(t, err)
 	manifest := createTestManifest("TestCartridge", "1.0.0", "Test", []*cap.Cap{identity})
 	rt, err := NewCartridgeRuntimeWithManifest(manifest)
 	if err != nil {
@@ -3475,7 +3505,7 @@ func Test6757_handler_ties_go_to_first_registered(t *testing.T) {
 
 	for _, order := range [][2]string{{x, y}, {y, x}} {
 		for i := 0; i < 64; i++ {
-			rt, err := NewCartridgeRuntime([]byte(testManifest))
+			rt, err := NewCartridgeRuntimeWithManifest(definedCaps(order[0], order[1]))
 			require.NoError(t, err)
 			rt.Register(order[0], noop)
 			rt.Register(order[1], noop)
