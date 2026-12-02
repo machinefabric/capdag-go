@@ -164,7 +164,7 @@ func Test066_is_json(t *testing.T) {
 	assert.False(t, nonJson.IsJson())
 }
 
-// TEST67: A media is characters iff it declares an encoding (`enc=`). Every textual value carries it — free text and the textual serializations alike (a JSON record is UTF-8) — while a boolean, a number, an image and the top type do not. Whether text is written to be read is `plain-text`'s to say (TEST1973), never enc's.
+// TEST67: A media is characters iff it declares an encoding (`enc=`). Every textual value carries it — free text and the textual serializations alike (a JSON record is UTF-8) — while a boolean, a number, an image and the top type do not. What a text is for is `text`'s to say (TEST1973), never enc's.
 func Test067_is_text(t *testing.T) {
 	// Has enc= → characters
 	stringUrn, err := NewMediaUrnFromString(standard.MediaString) // media:enc=utf8
@@ -297,7 +297,7 @@ func Test073_extension_helpers(t *testing.T) {
 	assert.Equal(t, standard.MediaHTML, TextMediaUrnForExt("html"))
 }
 
-// TEST1973: Plain text is UTF-8 text written to be read. Every prose file type and the kinds of plain text conform to MEDIA_PLAIN_TEXT; a bare UTF-8 string, markup and serialized data do not. Every textual value — plain text and the textual serializations alike — is a UTF-8 string and conforms to MEDIA_STRING.
+// TEST1973: Prose is UTF-8 text written to be read. Every prose file type, a document page and the kinds of prose conform to MEDIA_PLAIN_TEXT; a bare UTF-8 string, markup, serialized data and pip requirements do not. Every textual value — prose and the textual serializations alike — is a UTF-8 string and conforms to MEDIA_STRING.
 func Test1973_plain_text_and_utf8_strings(t *testing.T) {
 	parse := func(s string) *MediaUrn {
 		u, err := NewMediaUrnFromString(s)
@@ -311,10 +311,14 @@ func Test1973_plain_text_and_utf8_strings(t *testing.T) {
 		"media:enc=utf8;text=prose;text-kind=digitized",
 		"media:enc=utf8;text=prose;text-kind=image-description",
 	} {
-		assert.True(t, parse(u).ConformsTo(plain), "%s is plain text", u)
+		assert.True(t, parse(u).ConformsTo(plain), "%s is prose", u)
 	}
-	for _, u := range []string{standard.MediaString, standard.MediaHTML, standard.MediaJSON, standard.MediaYAML, standard.MediaCSV, "media:code;enc=utf8;python"} {
-		assert.False(t, parse(u).ConformsTo(plain), "%s is not plain text", u)
+	for _, u := range []string{
+		standard.MediaString, standard.MediaHTML, standard.MediaJSON, standard.MediaYAML, standard.MediaCSV,
+		"media:code;enc=utf8;python",
+		"media:enc=utf8;ext=txt;text=pip-requirements",
+	} {
+		assert.False(t, parse(u).ConformsTo(plain), "%s is not prose", u)
 	}
 	for _, u := range []string{standard.MediaPlainText, standard.MediaTXT, standard.MediaHTML, standard.MediaJSON, standard.MediaJSONList, standard.MediaYAML, standard.MediaCSV} {
 		assert.True(t, parse(u).ConformsTo(str), "%s is a UTF-8 string", u)

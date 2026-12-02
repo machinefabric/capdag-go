@@ -2,8 +2,10 @@ package media
 
 import (
 	"fmt"
+	"testing"
 
 	"github.com/machinefabric/capdag-go/urn"
+	"github.com/stretchr/testify/require"
 )
 
 // testMediaDefSource is a media-def lookup backed by a plain map.
@@ -44,7 +46,28 @@ func (s *testMediaDefSource) GetCachedMediaDef(urnOrAlias string) (*StoredMediaD
 	}
 	spec, ok := s.specs[normalized]
 	if !ok {
-		return nil, fmt.Errorf("media URN '%s' not found in the test source", urnOrAlias)
+		return nil, absentFromTestSource{urnOrAlias}
 	}
 	return &spec, nil
+}
+
+// absentFromTestSource is the test source's answer that it holds no
+// definition of urn, as the registry's not-found is.
+type absentFromTestSource struct{ urn string }
+
+func (a absentFromTestSource) Error() string {
+	return fmt.Sprintf("media URN '%s' not found in the test source", a.urn)
+}
+
+func (a absentFromTestSource) HoldsNone() bool { return true }
+
+// oneDefinition takes what a resolution of a URN of one kind gave and is its
+// one definition, failing the test on an error or on any other count.
+func oneDefinition(t *testing.T) func([]*ResolvedMediaDef, error) *ResolvedMediaDef {
+	return func(definitions []*ResolvedMediaDef, err error) *ResolvedMediaDef {
+		t.Helper()
+		require.NoError(t, err)
+		require.Len(t, definitions, 1, "a URN of one kind resolves to one definition")
+		return definitions[0]
+	}
 }

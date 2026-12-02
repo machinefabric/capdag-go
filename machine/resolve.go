@@ -694,7 +694,7 @@ func checkConstant(
 	var refusals []string
 	for _, definition := range definitions {
 		if refusal := constantRefusal(definition, value); refusal != "" {
-			refusals = append(refusals, refusal)
+			refusals = append(refusals, fmt.Sprintf("media def '%s': %s", definition.Urn, refusal))
 		}
 	}
 	if len(refusals) < len(definitions) {

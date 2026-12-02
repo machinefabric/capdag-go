@@ -176,24 +176,21 @@ func Test0183_IntegrationMediaUrnResolution(t *testing.T) {
 	}
 
 	// Test string media URN resolution
-	resolved, err := media.ResolveMediaUrn(standard.MediaString, registry)
-	require.NoError(t, err)
+	resolved := oneDefinition(t)(media.ResolveMediaUrn(standard.MediaString, registry))
 	assert.Equal(t, "text/plain", resolved.MediaType)
 	assert.Equal(t, media.ProfileStr, resolved.ProfileURI)
 	assert.True(t, resolved.HasEncoding(), "string media is text-representable")
 	assert.False(t, resolved.IsJSON())
 
 	// Test JSON media URN
-	resolved, err = media.ResolveMediaUrn(standard.MediaJSON, registry)
-	require.NoError(t, err)
+	resolved = oneDefinition(t)(media.ResolveMediaUrn(standard.MediaJSON, registry))
 	assert.Equal(t, "application/json", resolved.MediaType)
 	assert.True(t, resolved.IsRecord())
 	assert.True(t, resolved.IsStructured())
 	assert.True(t, resolved.IsJSON()) // MediaJSON has json marker tag
 
 	// Test opaque-bytes media URN (no enc= tag)
-	resolved, err = media.ResolveMediaUrn(standard.MediaIdentity, registry)
-	require.NoError(t, err)
+	resolved = oneDefinition(t)(media.ResolveMediaUrn(standard.MediaIdentity, registry))
 	assert.False(t, resolved.HasEncoding(), "identity media carries no enc= tag")
 
 	// Test custom media URN resolution
@@ -205,13 +202,12 @@ func Test0183_IntegrationMediaUrnResolution(t *testing.T) {
 		panic(err)
 	}
 
-	resolved, err = media.ResolveMediaUrn("media:custom;enc=utf8", registry)
-	require.NoError(t, err)
+	resolved = oneDefinition(t)(media.ResolveMediaUrn("media:custom;enc=utf8", registry))
 	assert.Equal(t, "text/html", resolved.MediaType)
 	assert.Equal(t, "https://example.com/schema/html", resolved.ProfileURI)
 
 	// Test unknown media URN fails
-	_, err = media.ResolveMediaUrn("media:unknown", registry)
+	_, err := media.ResolveMediaUrn("media:unknown", registry)
 	assert.Error(t, err)
 }
 
