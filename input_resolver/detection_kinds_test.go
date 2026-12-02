@@ -202,6 +202,64 @@ func Test7339_ExtensionMediaListsEveryKindOfTheExtension(t *testing.T) {
 }
 
 const (
+	kindTSCode  = "media:code;enc=utf8;ext=typescript;typescript"
+	kindTSVideo = "media:ext=ts;video"
+)
+
+// TEST7411: a file known by its name alone is the join of its extension's
+// kinds, never one of them: a .txt that may be prose, which nothing rules, or
+// pip requirements, which a pattern proves, is either, and so
+// text=prose|pip-requirements, whose every shape is a file type. Of the two
+// equally specific kinds no order picks one. A single kind is itself.
+func Test7411_AFileByItsExtensionAloneIsTheJoinOfItsKinds(t *testing.T) {
+	registry := registryOf(t, "txt", kindProse)
+	pattern := pipPattern
+	require.NoError(t, registry.AddSpec(media.StoredMediaDef{
+		Urn: kindPip, MediaType: "application/octet-stream", Title: kindPip, Extensions: []string{"txt"},
+		Validation: &media.MediaValidation{Pattern: &pattern},
+	}))
+	require.NoError(t, registry.AddSpec(media.StoredMediaDef{
+		Urn: kindJSON, MediaType: "application/octet-stream", Title: kindJSON, Extensions: []string{"json"},
+	}))
+
+	txt, err := ExtensionType("TXT", registry)
+	require.NoError(t, err)
+	require.True(t, txt.IsEquivalent(kindOf(t, "media:enc=utf8;ext=txt;text=prose|pip-requirements")), "%s", txt)
+	require.False(t, txt.IsEquivalent(kindOf(t, kindProse)) || txt.IsEquivalent(kindOf(t, kindPip)),
+		"neither kind is what it is: %s", txt)
+	jsonType, err := ExtensionType("json", registry)
+	require.NoError(t, err)
+	require.True(t, jsonType.IsEquivalent(kindOf(t, kindJSON)), "%s", jsonType)
+	_, err = ExtensionType("zzzz", registry)
+	unknown, ok := err.(*InputResolverError)
+	require.True(t, ok, "%v", err)
+	require.Equal(t, InputErrUnknownExtension, unknown.Kind)
+	require.Equal(t, "zzzz", unknown.Extension)
+}
+
+// TEST7412: an extension whose kinds join to a type with a shape that is no
+// file type names no source, and is refused naming its kinds: a .ts is
+// TypeScript or an MPEG transport stream, and their join is open at every key
+// where the two differ, so one of its shapes is UTF-8 text with ext=ts, which
+// no file type is.
+func Test7412_AnExtensionWhoseJoinIsNoFileTypeNamesNoSource(t *testing.T) {
+	registry := registryOf(t, "ts", kindTSCode, kindTSVideo)
+
+	_, err := ExtensionType("ts", registry)
+	refused, ok := err.(*InputResolverError)
+	require.True(t, ok, "%v", err)
+	require.Equal(t, InputErrNamesNoSource, refused.Kind, "a .ts file is refused as naming no source: %v", err)
+	require.Equal(t, "ts", refused.Extension)
+	require.Equal(t, []string{kindTSCode, kindTSVideo}, refused.Kinds)
+	join := urn.LeastUpperBound([]*urn.MediaUrn{kindOf(t, kindTSCode), kindOf(t, kindTSVideo)})
+	require.True(t, kindOf(t, refused.Join).IsEquivalent(join), "%s", refused.Join)
+	require.Equal(t,
+		fmt.Sprintf("a .ts file names no source: by its extension alone it is one of '%s' and '%s', "+
+			"whose join '%s' has a shape that is no file type", kindTSCode, kindTSVideo, refused.Join),
+		err.Error())
+}
+
+const (
 	kindDatText   = "media:enc=utf8;ext=dat"
 	kindDatBinary = "media:ext=dat;packed"
 )

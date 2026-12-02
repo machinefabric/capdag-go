@@ -166,19 +166,25 @@ const (
 	// file is at once: nothing in its bytes proves either, or its bytes prove
 	// both.
 	InputErrTwoKinds InputResolverErrorKind = iota
+	// InputErrNamesNoSource: a file known only by its extension is the join
+	// of the extension's kinds, and this join has a shape that is no file
+	// type, so no plan begins on it: the extension names no source.
+	InputErrNamesNoSource InputResolverErrorKind = iota
 )
 
 // InputResolverError is an error that can occur during input resolution.
 type InputResolverError struct {
 	Kind      InputResolverErrorKind
-	Path      string // for NotFound, PermissionDenied, IoError, InspectionFailed, SymlinkCycle, NoExtension, UnknownExtension, FabricUnavailable
-	Pattern   string // for InvalidGlob
-	Reason    string // for InvalidGlob, InspectionFailed and FabricUnavailable
-	Extension string // for UnknownExtension
-	Cause     error  // for IoError — the underlying OS error
-	First     string // for TwoKinds: the first of the two kinds
-	Second    string // for TwoKinds: the second of the two kinds
-	Proven    bool   // for TwoKinds: whether the file's bytes prove both
+	Path      string   // for NotFound, PermissionDenied, IoError, InspectionFailed, SymlinkCycle, NoExtension, UnknownExtension, FabricUnavailable
+	Pattern   string   // for InvalidGlob
+	Reason    string   // for InvalidGlob, InspectionFailed and FabricUnavailable
+	Extension string   // for UnknownExtension and NamesNoSource
+	Cause     error    // for IoError — the underlying OS error
+	First     string   // for TwoKinds: the first of the two kinds
+	Second    string   // for TwoKinds: the second of the two kinds
+	Proven    bool     // for TwoKinds: whether the file's bytes prove both
+	Kinds     []string // for NamesNoSource: the kinds the extension names
+	Join      string   // for NamesNoSource: their join, which is no source
 }
 
 // Error implements the error interface.
@@ -212,6 +218,16 @@ func (e *InputResolverError) Error() string {
 			why = "its bytes prove both"
 		}
 		return fmt.Sprintf("%s could be '%s' or '%s': %s, and no file is both", e.Path, e.First, e.Second, why)
+	case InputErrNamesNoSource:
+		named := make([]string, 0, len(e.Kinds))
+		for _, kind := range e.Kinds {
+			named = append(named, "'"+kind+"'")
+		}
+		listed := named[0]
+		if len(named) > 1 {
+			listed = "one of " + strings.Join(named[:len(named)-1], ", ") + " and " + named[len(named)-1]
+		}
+		return fmt.Sprintf("a .%s file names no source: by its extension alone it is %s, whose join '%s' has a shape that is no file type", e.Extension, listed, e.Join)
 	default:
 		return fmt.Sprintf("InputResolverError(%d)", int(e.Kind))
 	}
@@ -278,6 +294,11 @@ func UnknownExtensionError(path, extension string) *InputResolverError {
 // TwoKindsError creates a TwoKinds InputResolverError.
 func TwoKindsError(path, first, second string, proven bool) *InputResolverError {
 	return &InputResolverError{Kind: InputErrTwoKinds, Path: path, First: first, Second: second, Proven: proven}
+}
+
+// NamesNoSourceError creates a NamesNoSource InputResolverError.
+func NamesNoSourceError(extension string, kinds []string, join string) *InputResolverError {
+	return &InputResolverError{Kind: InputErrNamesNoSource, Extension: extension, Kinds: kinds, Join: join}
 }
 
 // FabricUnavailableError creates a FabricUnavailable InputResolverError.
