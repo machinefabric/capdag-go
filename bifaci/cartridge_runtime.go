@@ -846,61 +846,34 @@ func isIdentityRequest(capUrn string) bool {
 	return identity.IsEquivalent(requested)
 }
 
-// NewCartridgeRuntime creates a new cartridge runtime with the required manifest JSON
-func NewCartridgeRuntime(manifestJSON []byte) (*CartridgeRuntime, error) {
-	// Try to parse the manifest for CLI mode support
-	var manifest CapManifest
-	parseErr := json.Unmarshal(manifestJSON, &manifest)
-
-	runtime := &CartridgeRuntime{
-		manifestData:      manifestJSON,
-		limits:            DefaultLimits(),
-		pools:             &poolsCell{},
-		dropCounters:      NewDropCounters(),
-		stragglerCounters: NewStragglerCounters(),
-		policy:            NewLivePolicy(),
-	}
-
-	if parseErr == nil {
-		if err := refuseAnotherBuiltInContract(&manifest); err != nil {
-			return nil, err
-		}
-		runtime.manifest = &manifest
-	}
-
-	// Auto-register standard handlers (identity, discard, adapter-selection),
-	// mirroring Rust's CartridgeRuntime::new which calls register_standard_caps
-	// unconditionally on construction. A cartridge author can override any of
-	// them later by calling Register with the same cap URN.
-	runtime.autoRegisterIdentity()
-	runtime.autoRegisterDiscard()
-	runtime.autoRegisterAdapterSelection()
-
-	return runtime, nil
+// invalidManifest is the refusal of a manifest a runtime cannot be built
+// with, naming the fault (matches Rust's refuse_invalid_manifest).
+func invalidManifest(reason error) error {
+	return fmt.Errorf("the cartridge's manifest is invalid: %w", reason)
 }
 
-// NewCartridgeRuntimeWithManifest creates a new cartridge runtime with a pre-built CapManifest
-// IMPORTANT: Manifest MUST declare CAP_IDENTITY - fails hard if missing
+// NewCartridgeRuntime creates a new cartridge runtime with the required
+// manifest JSON. A manifest that does not parse, lacks a required field, or
+// is invalid (CAP_IDENTITY missing among them) is refused before anything is
+// sent: "the cartridge's manifest is invalid: <reason>".
+func NewCartridgeRuntime(manifestJSON []byte) (*CartridgeRuntime, error) {
+	var manifest CapManifest
+	if err := json.Unmarshal(manifestJSON, &manifest); err != nil {
+		return nil, invalidManifest(err)
+	}
+	return NewCartridgeRuntimeWithManifest(&manifest)
+}
+
+// NewCartridgeRuntimeWithManifest creates a new cartridge runtime with a
+// pre-built CapManifest. A manifest that is invalid (CAP_IDENTITY missing
+// among them) or cannot be serialized is refused before anything is sent:
+// "the cartridge's manifest is invalid: <reason>".
 func NewCartridgeRuntimeWithManifest(manifest *CapManifest) (*CartridgeRuntime, error) {
-	// Validate manifest - FAIL HARD if CAP_IDENTITY not declared
-	identityUrn, err := urn.NewCapUrnFromString(standard.CapIdentity)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse CAP_IDENTITY URN: %w", err)
+	if manifest == nil {
+		return nil, invalidManifest(fmt.Errorf("no manifest was given"))
 	}
-
-	hasIdentity := false
-	for _, cap := range manifest.AllCaps() {
-		if identityUrn.IsEquivalent(cap.Urn) {
-			hasIdentity = true
-			break
-		}
-	}
-
-	if !hasIdentity {
-		return nil, fmt.Errorf(
-			"manifest validation failed - cartridge MUST declare CAP_IDENTITY (cap:effect=none). " +
-				"All cartridges must explicitly declare capabilities, no implicit fallbacks allowed",
-		)
+	if err := manifest.Validate(); err != nil {
+		return nil, invalidManifest(err)
 	}
 
 	if err := refuseAnotherBuiltInContract(manifest); err != nil {
@@ -909,7 +882,7 @@ func NewCartridgeRuntimeWithManifest(manifest *CapManifest) (*CartridgeRuntime, 
 
 	manifestData, err := json.Marshal(manifest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal manifest: %w", err)
+		return nil, invalidManifest(fmt.Errorf("it cannot be serialized: %w", err))
 	}
 
 	runtime := &CartridgeRuntime{
@@ -1463,7 +1436,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 	}
 	pr.mu.RUnlock()
 	declarations := &PoolDeclarations{}
-	if pr.manifest != nil && pr.manifest.PoolDeclarations != nil {
+	if pr.manifest.PoolDeclarations != nil {
 		declarations = pr.manifest.PoolDeclarations
 	}
 	materialized, err := newRuntimePools(patterns, declarations)
@@ -2393,9 +2366,6 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 
 // runCLIMode runs in CLI mode - parse arguments and invoke handler
 func (pr *CartridgeRuntime) runCLIMode(args []string) error {
-	if pr.manifest == nil {
-		return errors.New("failed to parse manifest for CLI mode")
-	}
 	// No host: the person running the command decides for themselves
 	// (12.2 §Policy), so a cartridge run from a command line is under `full`.
 	pr.policy.Set(HostPolicy{Network: NetworkPolicyFull})
@@ -2572,9 +2542,6 @@ func (pr *CartridgeRuntime) dispatchCliPayload(capDef *cap.Cap, handler HandlerF
 // findCapByAlias finds a cap by one of its aliases (the CLI subcommand).
 // Aliases are globally unique, so at most one cap matches.
 func (pr *CartridgeRuntime) findCapByAlias(alias string) *cap.Cap {
-	if pr.manifest == nil {
-		return nil
-	}
 	for i := range pr.manifest.CapGroups {
 		for j := range pr.manifest.CapGroups[i].Caps {
 			if pr.manifest.CapGroups[i].Caps[j].HasAlias(alias) {
@@ -2587,10 +2554,6 @@ func (pr *CartridgeRuntime) findCapByAlias(alias string) *cap.Cap {
 
 // printHelp prints help message showing all available subcommands
 func (pr *CartridgeRuntime) printHelp() {
-	if pr.manifest == nil {
-		return
-	}
-
 	fmt.Fprintf(os.Stderr, "%s v%s\n", pr.manifest.Name, pr.manifest.Version)
 	fmt.Fprintf(os.Stderr, "%s\n\n", pr.manifest.Description)
 	fmt.Fprintf(os.Stderr, "USAGE:\n")

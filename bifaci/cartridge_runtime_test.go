@@ -341,18 +341,47 @@ func Test256_new_cartridge_runtime_with_valid_json(t *testing.T) {
 	}
 }
 
-// TEST257: Test CartridgeRuntime::new with invalid JSON still creates runtime (manifest is None)
+// TEST257: A runtime built from a manifest that is not JSON is refused at
+// construction, naming the parse fault; no runtime exists to send HELLO
 func Test257_new_cartridge_runtime_with_invalid_json(t *testing.T) {
 	runtime, err := NewCartridgeRuntime([]byte("not json"))
-	if err != nil {
-		t.Fatalf("Failed to create runtime: %v", err)
+	if err == nil {
+		t.Fatal("a manifest that is not JSON must be refused at construction")
+	}
+	if runtime != nil {
+		t.Fatal("a refused construction gives no runtime")
+	}
+	if !strings.HasPrefix(err.Error(), "the cartridge's manifest is invalid: ") {
+		t.Fatalf("the refusal names the manifest: %v", err)
+	}
+	if !strings.Contains(err.Error(), "invalid character") {
+		t.Fatalf("the refusal carries the parser's reason: %v", err)
+	}
+}
+
+// TEST7426: A runtime built from a manifest lacking a required field is
+// refused at construction, naming the field; one without the identity cap
+// is refused the same way
+func Test7426_manifest_missing_required_field_refused(t *testing.T) {
+	withoutRegistryURL := strings.Replace(testManifest, `"registry_url":null,`, "", 1)
+	if withoutRegistryURL == testManifest {
+		t.Fatal("the fixture must carry registry_url for the test to take it out")
+	}
+	runtime, err := NewCartridgeRuntime([]byte(withoutRegistryURL))
+	if err == nil || runtime != nil {
+		t.Fatal("a manifest lacking registry_url must be refused at construction")
+	}
+	if !strings.HasPrefix(err.Error(), "the cartridge's manifest is invalid: ") || !strings.Contains(err.Error(), "registry_url") {
+		t.Fatalf("the refusal names the manifest and the missing field: %v", err)
 	}
 
-	if len(runtime.manifestData) == 0 {
-		t.Fatal("Expected manifest data to be stored even if invalid")
+	withoutIdentity := `{"name":"TestCartridge","version":"1.0.0","channel":"release","registry_url":null,"description":"Test cartridge","cap_groups":[{"name":"default","caps":[{"urn":"cap:in=\"media:void\";test;out=\"media:void\"","title":"Test","aliases":["test"]}],"adapter_urns":[]}]}`
+	runtime, err = NewCartridgeRuntime([]byte(withoutIdentity))
+	if err == nil || runtime != nil {
+		t.Fatal("a manifest without the identity cap must be refused at construction")
 	}
-	if runtime.manifest != nil {
-		t.Fatal("Expected manifest to be nil for invalid JSON")
+	if !strings.HasPrefix(err.Error(), "the cartridge's manifest is invalid: ") || !strings.Contains(err.Error(), "CAP_IDENTITY") {
+		t.Fatalf("the refusal names the manifest and the identity cap: %v", err)
 	}
 }
 

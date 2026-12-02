@@ -1658,7 +1658,7 @@ func Test1141_write_stream_chunked_exact_fit_produces_single_chunk(t *testing.T)
 }
 
 // identityManifest is the minimum valid manifest declaring only CAP_IDENTITY.
-const identityManifest = `{"name":"Test","version":"1.0","channel":"release","description":"Test","cap_groups":[{"name":"default","caps":[{"urn":"cap:effect=none","title":"Identity","aliases":["identity"],"args":[{"media_urn":"media:","name":"input","required":true,"sources":[{"stdin":"media:"}]}],"outputs":[{"media_urn":"media:","name":"output","output_description":"output"}]}]}]}`
+const identityManifest = `{"name":"Test","version":"1.0","channel":"release","registry_url":null,"description":"Test","cap_groups":[{"name":"default","caps":[{"urn":"cap:effect=none","title":"Identity","aliases":["identity"],"args":[{"media_urn":"media:","name":"input","required":true,"sources":[{"stdin":"media:"}]}],"outputs":[{"media_urn":"media:","name":"output","output_description":"output"}]}]}]}`
 
 // drainIdentityRequest reads the identity REQ and its request body
 // (STREAM_START → CHUNK(s) → STREAM_END → END), returning the REQ frame and the
@@ -1900,7 +1900,7 @@ func Test483_verify_identity_fails_on_close(t *testing.T) {
 // =============================================================================
 
 // v4TestManifest is the cartridge manifest used by the v4 handshake parity tests.
-const v4TestManifest = `{"name":"test","version":"1.0","channel":"release","description":"Test","cap_groups":[{"name":"default","caps":[{"urn":"cap:effect=none","title":"Identity","aliases":["identity"],"args":[{"media_urn":"media:","name":"input","required":true,"sources":[{"stdin":"media:"}]}],"outputs":[{"media_urn":"media:","name":"output","output_description":"output"}]}]}]}`
+const v4TestManifest = `{"name":"test","version":"1.0","channel":"release","registry_url":null,"description":"Test","cap_groups":[{"name":"default","caps":[{"urn":"cap:effect=none","title":"Identity","aliases":["identity"],"args":[{"media_urn":"media:","name":"input","required":true,"sources":[{"stdin":"media:"}]}],"outputs":[{"media_urn":"media:","name":"output","output_description":"output"}]}]}]}`
 
 // runV4Handshake runs a real host<->cartridge handshake over a bidirectional
 // net.Pipe. The cartridge side proposes cartridgeLimits in its HELLO and

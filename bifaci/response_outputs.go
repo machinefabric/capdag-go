@@ -273,12 +273,10 @@ func definitionFor(manifest *CapManifest, served *urn.CapUrn) *cap.Cap {
 			return definition
 		}
 	}
-	if manifest != nil {
-		advertised := manifest.AllCaps()
-		for i := range advertised {
-			if advertised[i].Urn.IsEquivalent(served) {
-				return &advertised[i]
-			}
+	advertised := manifest.AllCaps()
+	for i := range advertised {
+		if advertised[i].Urn.IsEquivalent(served) {
+			return &advertised[i]
 		}
 	}
 	return nil
@@ -287,9 +285,6 @@ func definitionFor(manifest *CapManifest, served *urn.CapUrn) *cap.Cap {
 // implementationName is what a failure names the cartridge by: its
 // manifest's name.
 func implementationName(manifest *CapManifest) string {
-	if manifest == nil {
-		return "the cartridge"
-	}
 	return manifest.Name
 }
 
