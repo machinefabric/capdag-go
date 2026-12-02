@@ -1924,43 +1924,93 @@ type LiveSourceDef struct {
 	Title   string
 }
 
-// LiveSourceDefs is every live media definition the pinned manifest
-// declares, with the content its feed delivers, in URN order. They are
-// enumerated from the manifest's media listing, never the cache alone: no cap
-// names a live reference, so nothing warms the cache with one. The listing is
-// read through the manifest's media index, read once for the manifest
-// (loadMediaIndex): asking again parses none of the manifest's media URNs.
-// Each is had with GetMediaDef, which fetches what is not cached. A live
-// definition with no `metadata.content`, or one that is no media URN, is a
-// fabric defect and an error naming it, and so is a manifest entry that is no
-// media URN.
-// Matches Rust: FabricRegistry::live_source_defs
-func (r *FabricRegistry) LiveSourceDefs() ([]LiveSourceDef, error) {
+// liveDefs is every live media definition the pinned manifest declares, with
+// the content its feed carries (`metadata.content`) and the way it runs
+// (`metadata.direction`: "in" for a live source, "out" for a live output), in
+// URN order. They are enumerated from the manifest's media listing, never the
+// cache alone: no cap names a live reference, so nothing warms the cache with
+// one. The listing is read through the manifest's media index, read once for
+// the manifest (loadMediaIndex). Each is had with GetMediaDef, which fetches
+// what is not cached. A live definition with no `metadata.content`, one that
+// is no media URN, or one that says no direction or another than "in" or
+// "out" is a fabric defect and an error naming it, and so is a manifest entry
+// that is no media URN.
+// Matches Rust: FabricRegistry::live_defs
+func (r *FabricRegistry) liveDefs() ([]LiveSourceDef, []string, error) {
 	index, err := r.loadMediaIndex()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defs := make([]LiveSourceDef, 0, len(index.LiveFeeds))
+	directions := make([]string, 0, len(index.LiveFeeds))
 	for _, live := range index.LiveFeeds {
 		spec, err := r.GetMediaDef(live.urn)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		content, ok := spec.Metadata["content"].(string)
 		if !ok {
-			return nil, errf(ErrCache,
+			return nil, nil, errf(ErrCache,
 				"live media def '%s' declares no metadata.content pairing — a live reference is "+
-					"unusable as a machine source without the content urn its feed delivers; fix the "+
-					"fabric definition", spec.Urn)
+					"unusable without the content urn its feed carries; fix the fabric definition", spec.Urn)
 		}
 		if _, err := urn.NewMediaUrnFromString(content); err != nil {
-			return nil, errf(ErrCache, "live media def '%s' has an unparseable metadata.content '%s': %v",
+			return nil, nil, errf(ErrCache, "live media def '%s' has an unparseable metadata.content '%s': %v",
 				spec.Urn, content, err)
 		}
+		direction, said := spec.Metadata["direction"]
+		if direction != "in" && direction != "out" {
+			shown := "absent"
+			if said {
+				shown = fmt.Sprintf("%q", direction)
+			}
+			return nil, nil, errf(ErrCache,
+				"live media def '%s' says no direction its feed runs: metadata.direction is %s, where it is 'in' or 'out'",
+				spec.Urn, shown)
+		}
 		defs = append(defs, LiveSourceDef{Urn: spec.Urn, Content: content, Title: spec.Title})
+		directions = append(directions, direction.(string))
 	}
-	sort.Slice(defs, func(i, j int) bool { return defs[i].Urn < defs[j].Urn })
-	return defs, nil
+	order := make([]int, len(defs))
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(a, b int) bool { return defs[order[a]].Urn < defs[order[b]].Urn })
+	sortedDefs := make([]LiveSourceDef, len(defs))
+	sortedDirections := make([]string, len(defs))
+	for i, at := range order {
+		sortedDefs[i] = defs[at]
+		sortedDirections[i] = directions[at]
+	}
+	return sortedDefs, sortedDirections, nil
+}
+
+// LiveSourceDefs is every live source the pinned manifest declares (liveDefs
+// whose direction is "in"), with the content its feed delivers, in URN order.
+// Matches Rust: FabricRegistry::live_source_defs
+func (r *FabricRegistry) LiveSourceDefs() ([]LiveSourceDef, error) {
+	return r.liveDefsRunning("in")
+}
+
+// LiveOutputDefs is every live output the pinned manifest declares (liveDefs
+// whose direction is "out"), with the content it takes, in URN order.
+// Matches Rust: FabricRegistry::live_output_defs
+func (r *FabricRegistry) LiveOutputDefs() ([]LiveSourceDef, error) {
+	return r.liveDefsRunning("out")
+}
+
+func (r *FabricRegistry) liveDefsRunning(direction string) ([]LiveSourceDef, error) {
+	defs, directions, err := r.liveDefs()
+	if err != nil {
+		return nil, err
+	}
+	running := make([]LiveSourceDef, 0, len(defs))
+	for i, def := range defs {
+		if directions[i] == direction {
+			running = append(running, def)
+		}
+	}
+	return running, nil
 }
 
 // FileMediaForExtension is the file media types a file with this extension

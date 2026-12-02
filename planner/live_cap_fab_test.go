@@ -867,7 +867,7 @@ func Test7283_the_fabrics_file_types_are_the_definitions_that_list_extensions(t 
 		MediaType: "application/x-live-feed-reference",
 		Title:     "Market Quotes Feed",
 		Version:   1,
-		Metadata:  map[string]interface{}{"content": "media:enc=utf8;fmt=json;market-quote;record"},
+		Metadata:  map[string]interface{}{"direction": "in", "content": "media:enc=utf8;fmt=json;market-quote;record"},
 	}); err != nil {
 		panic(err)
 	}

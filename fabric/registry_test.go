@@ -1850,7 +1850,7 @@ func Test7404_the_live_feeds_of_a_manifest_are_read_from_it_once(t *testing.T) {
 			Version:   1,
 			MediaType: "application/x-live-feed-reference",
 			Title:     mediaURN + " feed",
-			Metadata:  map[string]any{"content": content},
+			Metadata:  map[string]any{"direction": "in", "content": content},
 		}
 	}
 	content := func(mediaURN string, extensions ...string) media.StoredMediaDef {
