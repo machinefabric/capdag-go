@@ -130,6 +130,52 @@ func Test774_get_reachable_targets_finds_all_targets(t *testing.T) {
 	assert.True(t, reaches(mediaD), "D should be reachable")
 }
 
+// TEST7439: a route ends on a live output's content when what it gives is
+// wholly inside that content and arrives as a sequence: a CSV file's JSON
+// records, a sequence, reach the live output taking JSON records, marked as
+// feeding it, with no file type; JSON that may be anything (not wholly
+// records) does not; one record, not a sequence, does not.
+func Test7439_a_route_ends_on_a_live_outputs_content_as_a_sequence(t *testing.T) {
+	const csvUrn = "media:enc=utf8;ext=csv;fmt=csv;list;record"
+	const recordUrn = "media:enc=utf8;fmt=json;record"
+	const anyJSON = "media:enc=utf8;fmt=json"
+	const one = "media:enc=utf8;fmt=json;one-record;record"
+	parse := func(s string) *urn.MediaUrn {
+		u, err := urn.NewMediaUrnFromString(s)
+		require.NoError(t, err)
+		return u
+	}
+	sequenceOf := func(c *cap.Cap) *cap.Cap {
+		output := cap.NewCapOutput(c.Urn.OutSpec(), "output", "o")
+		output.IsSequence = true
+		c.Outputs = []cap.CapOutput{*output}
+		return c
+	}
+	graph := NewLiveCapFab()
+	graph.AddCap(sequenceOf(makeTestCapForGraph(csvUrn, recordUrn, "rows", "Rows")))
+	graph.AddCap(sequenceOf(makeTestCapForGraph(csvUrn, anyJSON, "jsonify", "Jsonify")))
+	graph.AddCap(makeTestCapForGraph(csvUrn, one, "first-row", "First row"))
+	csv := parse(csvUrn)
+	graph.SetBookends([]*urn.MediaUrn{csv})
+	socket := parse("media:live;socket")
+	require.NoError(t, graph.SetLiveOutputs([]*urn.MediaUrn{socket}, []*urn.MediaUrn{parse(recordUrn)}))
+
+	targets := admitted(graph.GetReachableTargets(csv, false, 4))
+	require.Len(t, targets, 1, "only the records, a sequence, end on the output")
+	assert.True(t, targets[0].MediaDef.IsEquivalent(parse(recordUrn)))
+	require.NotNil(t, targets[0].Output)
+	assert.True(t, targets[0].Output.IsEquivalent(socket), "marked as feeding the output")
+	assert.Empty(t, targets[0].Bookends, "with no file type")
+	assert.True(t, graph.arrives(parse(recordUrn), true, parse(recordUrn)))
+	assert.False(t, graph.arrives(parse(recordUrn), false, parse(recordUrn)), "one value does not end on a live output")
+	assert.False(t, graph.arrives(parse(anyJSON), true, parse(anyJSON)))
+	// A target naming the output is its content, reached only by a route
+	// ending on it.
+	assert.True(t, graph.arrives(parse(recordUrn), true, socket))
+	assert.False(t, graph.arrives(parse(recordUrn), false, socket))
+	assert.False(t, graph.arrives(csv, true, socket), "a file type is no route to the output")
+}
+
 // TEST777: Tests type checking prevents using PDF-specific cap with PNG input Verifies that media type compatibility is enforced during pathfinding
 func Test777_type_mismatch_pdf_cap_does_not_match_png_input(t *testing.T) {
 	graph := NewLiveCapFab()

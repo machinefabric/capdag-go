@@ -309,8 +309,13 @@ type ReachableTargetInfo struct {
 	// MediaDef is the target: the media its routes give.
 	MediaDef *urn.MediaUrn
 	// Bookends are the file types the target ends on, in structural order:
-	// one, or one for each shape it may have.
-	Bookends      []*urn.MediaUrn
+	// one, or one for each shape it may have; empty for a target that ends
+	// on a live output alone.
+	Bookends []*urn.MediaUrn
+	// Output is the live output the target feeds, by its reference: a route
+	// reaching the target as a sequence ends on that output's content. Nil
+	// when it feeds none.
+	Output        *urn.MediaUrn
 	DisplayName   string
 	MinPathLength int
 	PathCount     int
@@ -376,6 +381,17 @@ type LiveCapFab struct {
 	// live media definition's metadata.content), in structural order: a plan
 	// begins on one as a sequence (AdmitsSource).
 	liveContents []*urn.MediaUrn
+	// liveOutputs is each live output of the fabric, its reference and the
+	// content it takes (a live output definition's metadata.content), in
+	// reference order: a route whose node is wholly inside one output's
+	// content, arriving as a sequence, ends there.
+	liveOutputs []liveOutput
+}
+
+// liveOutput is one live output: its reference and the content it takes.
+type liveOutput struct {
+	reference *urn.MediaUrn
+	content   *urn.MediaUrn
 }
 
 // NewLiveCapFab creates a new empty capability graph.
@@ -399,6 +415,7 @@ func (g *LiveCapFab) Clear() {
 	g.bookendNodes = make(map[string][]*urn.MediaUrn)
 	g.bookends = nil
 	g.liveContents = nil
+	g.liveOutputs = nil
 }
 
 // IsBookend reports whether the given node ends on bookends: every shape it
@@ -436,13 +453,72 @@ func reaches(node, target *urn.MediaUrn) bool {
 	return node.Satisfies(target)
 }
 
-// arrives reports whether a route arrives at target at node: the node is
-// inside the target (reaches) and ends on bookends (IsBookend). A plan ends on
-// a file type, so a node inside the target that ends on none (content no file
-// holds, such as JSON a save cap has yet to write) is a step on the way,
-// searched past like any other. Mirrors Rust's LiveCapFab::arrives.
-func (g *LiveCapFab) arrives(node, target *urn.MediaUrn) bool {
-	return reaches(node, target) && g.IsBookend(node)
+// arrives reports whether a route arrives at target at node, holding a
+// sequence when isSequence: the node is inside the target (reaches) and ends a
+// plan, all one way: it ends on bookends (IsBookend), or, arriving as a
+// sequence, it is wholly inside one live output's content (OutputFed). A node
+// inside the target that ends neither way (content no file holds, such as
+// JSON a save cap has yet to write) is a step on the way, searched past like
+// any other. A target that names a live output's reference is that output's
+// content, and only a route ending on that output arrives at it. Mirrors
+// Rust's LiveCapFab::arrives.
+func (g *LiveCapFab) arrives(node *urn.MediaUrn, isSequence bool, target *urn.MediaUrn) bool {
+	for _, output := range g.liveOutputs {
+		if output.reference.IsEquivalent(target) {
+			fed := g.OutputFed(node)
+			return isSequence && fed != nil && fed.IsEquivalent(target)
+		}
+	}
+	return reaches(node, target) && (g.IsBookend(node) || (isSequence && g.OutputFed(node) != nil))
+}
+
+// OutputFed is the live output a route ending at node feeds, by its
+// reference: the one live output whose content node, read complete, is
+// wholly inside. Nil when no output's content holds it, or when several do: a
+// node inside different outputs' contents is a step on the way. Mirrors
+// Rust's LiveCapFab::output_fed.
+func (g *LiveCapFab) OutputFed(node *urn.MediaUrn) *urn.MediaUrn {
+	var fed *urn.MediaUrn
+	for _, output := range g.liveOutputs {
+		if node.Satisfies(output.content) {
+			if fed != nil {
+				return nil
+			}
+			fed = output.reference
+		}
+	}
+	return fed
+}
+
+// SetLiveOutputs sets the fabric's live outputs, each its reference and the
+// content it takes (FabricRegistry.LiveOutputDefs). A route may end on one's
+// content as a sequence. A graph knows none until it is told. Mirrors Rust's
+// LiveCapFab::set_live_outputs.
+func (g *LiveCapFab) SetLiveOutputs(references, contents []*urn.MediaUrn) error {
+	if len(references) != len(contents) {
+		return fmt.Errorf("%d live output references were given with %d contents", len(references), len(contents))
+	}
+	outputs := make([]liveOutput, 0, len(references))
+	for i, reference := range references {
+		duplicate := false
+		for _, known := range outputs {
+			if known.reference.IsEquivalent(reference) && known.content.IsEquivalent(contents[i]) {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			outputs = append(outputs, liveOutput{reference: reference, content: contents[i]})
+		}
+	}
+	sort.Slice(outputs, func(i, j int) bool {
+		if c := outputs[i].reference.StructuralCmp(outputs[j].reference); c != 0 {
+			return c < 0
+		}
+		return outputs[i].content.StructuralCmp(outputs[j].content) < 0
+	})
+	g.liveOutputs = outputs
+	return nil
 }
 
 // Stats returns (node_count, edge_count).
@@ -702,6 +778,32 @@ func LiveContentsOf(registry *fabric.FabricRegistry) ([]*urn.MediaUrn, error) {
 	return contents, nil
 }
 
+// LiveOutputsOf is each live output of registry's fabric, its reference and
+// the content it takes (FabricRegistry.LiveOutputDefs), in the same order.
+// Matches Rust: LiveCapFab::live_outputs_of
+func LiveOutputsOf(registry *fabric.FabricRegistry) ([]*urn.MediaUrn, []*urn.MediaUrn, error) {
+	defs, err := registry.LiveOutputDefs()
+	if err != nil {
+		return nil, nil, err
+	}
+	references := make([]*urn.MediaUrn, 0, len(defs))
+	contents := make([]*urn.MediaUrn, 0, len(defs))
+	for _, def := range defs {
+		reference, err := urn.NewMediaUrnFromString(def.Urn)
+		if err != nil {
+			return nil, nil, fmt.Errorf("the live output '%s' is no media URN: %w", def.Urn, err)
+		}
+		content, err := urn.NewMediaUrnFromString(def.Content)
+		if err != nil {
+			return nil, nil, fmt.Errorf("the live output '%s' names '%s', which is no media URN: %w",
+				def.Urn, def.Content, err)
+		}
+		references = append(references, reference)
+		contents = append(contents, content)
+	}
+	return references, contents, nil
+}
+
 // NewLiveCapFabFromFabric is the graph of the whole fabric: every cap the
 // registry's pinned manifest names (FabricRegistry.ManifestCaps), each node
 // marked with the bookends it ends on: for each shape it may have, the bookend
@@ -734,6 +836,13 @@ func NewLiveCapFabFromFabric(registry *fabric.FabricRegistry) (*LiveCapFab, erro
 		return nil, err
 	}
 	fab.SetLiveContents(contents)
+	references, outputContents, err := LiveOutputsOf(registry)
+	if err != nil {
+		return nil, err
+	}
+	if err := fab.SetLiveOutputs(references, outputContents); err != nil {
+		return nil, err
+	}
 	return fab, nil
 }
 
@@ -912,6 +1021,9 @@ func (g *LiveCapFab) GetReachableTargets(source *urn.MediaUrn, isSequence bool, 
 	}
 
 	visited := make(map[string]*ReachableTargetInfo)
+	// The targets some route reaches as a sequence, not waiting on a ForEach:
+	// they may end on a live output.
+	reachedSequence := make(map[string]bool)
 	visitedNodes := make(map[visitKey]bool)
 	queue := []queueItem{}
 
@@ -956,6 +1068,9 @@ func (g *LiveCapFab) GetReachableTargets(source *urn.MediaUrn, isSequence bool, 
 
 		if !item.pendingForEach {
 			key := item.urn.String()
+			if item.isSequence {
+				reachedSequence[key] = true
+			}
 			if info, ok := visited[key]; ok {
 				info.PathCount++
 				if item.depth < info.MinPathLength {
@@ -999,11 +1114,17 @@ func (g *LiveCapFab) GetReachableTargets(source *urn.MediaUrn, isSequence bool, 
 			continue
 		}
 		bookends := g.EndsOn(reached.MediaDef)
-		if len(bookends) == 0 {
+		// A route reaching it as a sequence may end on a live output.
+		var output *urn.MediaUrn
+		if reachedSequence[reached.MediaDef.String()] {
+			output = g.OutputFed(reached.MediaDef)
+		}
+		if len(bookends) == 0 && output == nil {
 			continue
 		}
 		target := *reached
 		target.Bookends = append([]*urn.MediaUrn(nil), bookends...)
+		target.Output = output
 		results = append(results, target)
 	}
 	sort.Slice(results, func(i, j int) bool {
@@ -1059,7 +1180,7 @@ func (g *LiveCapFab) distancesToExactTarget(source, target *urn.MediaUrn, isSequ
 			stepsInto[next] = append(stepsInto[next], from)
 			// The target: a node inside it that ends on bookends, reached by a
 			// step, not waiting on a ForEach's cap.
-			if !next.pendingForEach && g.arrives(edge.ToSpec, target) {
+			if !next.pendingForEach && g.arrives(edge.ToSpec, next.isSequence, target) {
 				targetStates[next] = true
 			}
 			if !seen[next] {
@@ -1316,7 +1437,7 @@ func (g *LiveCapFab) iddfsFind(
 	// A route arrives where its node is inside the target and ends on bookends
 	// (arrives); not at the starting node (a route takes a step), and not on a
 	// ForEach, whose scalar cap must come next.
-	if len(path) > 0 && !pendingForEach && g.arrives(current, target) {
+	if len(path) > 0 && !pendingForEach && g.arrives(current, isSequence, target) {
 		// Only record the path when it exactly fills the depth budget for this IDDFS
 		// iteration (depthLimit == 0). This mirrors Rust's `current_path.len() == depth_limit`
 		// check and ensures each path is found exactly once — at the shallowest depth that
