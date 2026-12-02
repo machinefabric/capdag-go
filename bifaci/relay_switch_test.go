@@ -383,6 +383,123 @@ func Test7193_peer_request_takes_no_admission_permit(t *testing.T) {
 	}
 }
 
+// TEST7420: one master carries two cartridges that serve one cap. Each call
+// is addressed to the cartridge the router chooses, the first attached, by its
+// full identity, and admitted against that cartridge's pools: with its `all`
+// pool of one held, a second call waits, though the other cartridge's pool is
+// free.
+func Test7420_two_cartridges_on_one_master_serve_one_cap_and_each_call_is_addressed_and_admitted_on_the_chosen_one(t *testing.T) {
+	const served = `cap:in="media:void";stamp;out="media:void"`
+	cartridge := func(id, sha string, all int) map[string]interface{} {
+		pools := testPoolStatesJSON([]string{testCapIdentity, served})
+		pools[PoolAll] = map[string]interface{}{"declared": all, "configured": all, "active": 0, "queued": 0}
+		return map[string]interface{}{
+			"registry_url": nil,
+			"channel":      "release",
+			"id":           id,
+			"version":      "1.0.0",
+			"sha256":       sha,
+			"runtime_stats": map[string]interface{}{
+				"running": true,
+				"pools":   pools,
+			},
+			"cap_groups": []interface{}{
+				map[string]interface{}{
+					"name": "stamp",
+					"caps": []interface{}{
+						map[string]interface{}{"urn": testCapIdentity, "title": "identity", "aliases": []interface{}{"identity"}, "args": []interface{}{}},
+						map[string]interface{}{"urn": served, "title": "stamp", "aliases": []interface{}{"stamp"}, "args": []interface{}{}},
+					},
+					"adapter_urns": []interface{}{},
+				},
+			},
+		}
+	}
+	firstSha := strings.Repeat("a", 64)
+	roster := map[string]interface{}{
+		"installed_cartridges": []interface{}{
+			cartridge("stamper-a", firstSha, 1),
+			cartridge("stamper-b", strings.Repeat("b", 64), 8),
+		},
+	}
+
+	engineRead, slaveWrite := net.Pipe()
+	slaveRead, engineWrite := net.Pipe()
+	reqs := make(chan *Frame, 4)
+	go func() {
+		reader := NewFrameReader(slaveRead)
+		writer := NewFrameWriter(slaveWrite)
+		if !serveRelayHandshakeWith(t, reader, writer, roster, true) {
+			return
+		}
+		for {
+			frame, err := reader.ReadFrame()
+			if err != nil || frame == nil {
+				return
+			}
+			if frame.FrameType == FrameTypeReq {
+				reqs <- frame
+			}
+		}
+	}()
+
+	sw, err := NewRelaySwitch([]SocketPair{{ID: "host", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
+	require.NoError(t, err)
+
+	require.NoError(t, sw.SendToMaster(NewReq(NewMessageIdRandom(), served, nil, "application/cbor"), nil))
+	var first *Frame
+	select {
+	case first = <-reqs:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first call never reached the master")
+	}
+	target, named, err := takeTargetCartridge(first)
+	require.NoError(t, err)
+	require.True(t, named, "the switch names the cartridge the call is addressed to")
+	assert.True(t, target.Equal(CartridgeAddress{Channel: CartridgeChannelRelease, Id: "stamper-a", Version: "1.0.0", Sha256: firstSha}),
+		"the call is addressed to the first attached cartridge, got %s", target)
+
+	secondDone := make(chan error, 1)
+	go func() {
+		secondDone <- sw.SendToMaster(NewReq(NewMessageIdRandom(), served, nil, "application/cbor"), nil)
+	}()
+	select {
+	case err := <-secondDone:
+		t.Fatalf("the second call must wait for the chosen cartridge's one permit, though the other cartridge is free; it returned %v", err)
+	case <-reqs:
+		t.Fatal("no second call reaches the master while the chosen cartridge's permit is held")
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// TEST7424: a master's identity probe is addressed to its first attached
+// cartridge in attach order. A cartridge its host refused — a twin of another
+// artifact of one identity among them — is not attached and is passed over; a
+// master with no attached cartridge is not probed.
+func Test7424_the_identity_probe_is_addressed_to_the_first_attached_cartridge(t *testing.T) {
+	record := func(id, sha string, refused CartridgeAttachmentErrorKind) InstalledCartridgeRecord {
+		record := InstalledCartridgeRecord{Id: id, Channel: "release", Version: "1.0.0", Sha256: sha}
+		if refused != "" {
+			record.AttachmentError = &CartridgeAttachmentError{Kind: refused, Message: id + " is refused"}
+		}
+		return record
+	}
+	twin := record("twin", strings.Repeat("a", 64), CartridgeAttachmentErrorKindDuplicate)
+	first := record("first", strings.Repeat("b", 64), "")
+	second := record("second", strings.Repeat("c", 64), "")
+
+	target, ok := identityProbeTarget([]InstalledCartridgeRecord{twin, twin, first, second})
+	require.True(t, ok, "an attached cartridge is probed")
+	assert.True(t, target.Equal(CartridgeAddressOf(&first)), "the first attached, past the refused twins: got %s", target)
+
+	target, ok = identityProbeTarget([]InstalledCartridgeRecord{second, first})
+	require.True(t, ok)
+	assert.True(t, target.Equal(CartridgeAddressOf(&second)), "attach order decides: got %s", target)
+
+	_, ok = identityProbeTarget([]InstalledCartridgeRecord{twin, twin})
+	assert.False(t, ok, "nothing attached is probed")
+}
+
 // TEST426: Single master REQ/response routing
 func Test426_relay_switch_single_master_req_response(t *testing.T) {
 	// Create socket pairs

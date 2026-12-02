@@ -377,6 +377,18 @@ type InProcessHostIdentity struct {
 	Sha256 string
 }
 
+// Address is the identity the switch addresses this host's calls to: an
+// in-process host is one cartridge.
+func (i InProcessHostIdentity) Address() CartridgeAddress {
+	return CartridgeAddress{
+		RegistryURL: i.RegistryURL,
+		Channel:     i.Channel,
+		Id:          i.Id,
+		Version:     i.Version,
+		Sha256:      i.Sha256,
+	}
+}
+
 // InProcessHostIdentityForTest returns identity values for unit/integration
 // tests. Carries a fixed-bytes sha256 so the engine's non-empty-hash assertion
 // passes; channel and version are stable test defaults.
@@ -631,6 +643,34 @@ readLoop:
 			if err != nil {
 				errFrame := NewErr(rid, "INVALID_REQUEST", AttributionClassInternal,
 					fmt.Sprintf("REQ cap '%s' is no cap URN: %v", capUrn, err), nil)
+				errFrame.RoutingId = xid
+				writeTx <- *errFrame
+				continue
+			}
+
+			// The switch addresses every call to the cartridge it chose, the
+			// identity probe included; this host is one, and serves only
+			// calls addressed to it. A REQ naming none, or naming one in
+			// words that are no address, did not come from a switch.
+			target, named, err := takeTargetCartridge(frame)
+			refusalCode, refusal := "", ""
+			switch {
+			case err != nil:
+				refusalCode = "PROTOCOL_VIOLATION"
+				refusal = fmt.Sprintf("request for '%s' %v: the switch addresses every call to its cartridge", capUrn, err)
+			case !named:
+				refusalCode = "PROTOCOL_VIOLATION"
+				refusal = fmt.Sprintf("request for '%s' names no cartridge ('%s'): the switch addresses every call to its cartridge", capUrn, TargetCartridgeMeta)
+			case !target.Equal(h.identity.Address()):
+				refusalCode = "CARTRIDGE_NOT_FOUND"
+				refusal = fmt.Sprintf("Cartridge '%s' not found on this host", target)
+			}
+			if refusalCode != "" {
+				class := AttributionClassInternal
+				if refusalCode == "CARTRIDGE_NOT_FOUND" {
+					class = AttributionClassEnvironment
+				}
+				errFrame := NewErr(rid, refusalCode, class, refusal, nil)
 				errFrame.RoutingId = xid
 				writeTx <- *errFrame
 				continue

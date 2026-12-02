@@ -76,10 +76,12 @@ func registerScript(t *testing.T, host *CartridgeHost, name, body, capUrn string
 	host.RegisterCartridge(entry, name, "1.0", CartridgeChannelRelease, nil, capGroupsFromURNs(t, capUrn))
 }
 
-// firstErr sends host one REQ for capUrn, stamped with the XID a relay switch
-// gives it, and returns the ERR it answers.
+// firstErr sends host one REQ for capUrn, addressed to its one cartridge and
+// stamped with the XID a relay switch gives it, and returns the ERR it
+// answers.
 func firstErr(t *testing.T, host *CartridgeHost, capUrn string) *Frame {
 	t.Helper()
+	target := addressOf(t, host, 0)
 	relayRead, engineWrite := net.Pipe()
 	engineRead, relayWrite := net.Pipe()
 	defer relayRead.Close()
@@ -91,6 +93,7 @@ func firstErr(t *testing.T, host *CartridgeHost, capUrn string) *Frame {
 		id := NewMessageIdRandom()
 		xid := NewMessageIdFromUint(1)
 		req := NewReq(id, capUrn, []byte{}, "application/cbor")
+		target.Stamp(req)
 		req.RoutingId = &xid
 		end := NewEnd(id, nil)
 		end.RoutingId = &xid

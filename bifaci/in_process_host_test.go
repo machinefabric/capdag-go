@@ -85,6 +85,7 @@ func Test7201_ResponseStreamsStateIsSequence(t *testing.T) {
 	for _, c := range cases {
 		rid := NewMessageIdRandom()
 		req := NewReq(rid, c.cap, []byte{}, "application/cbor")
+		InProcessHostIdentityForTest("in-process-test").Address().Stamp(req)
 		xid := NewMessageIdFromUint(c.xid)
 		req.RoutingId = &xid
 		require.NoError(t, writer.WriteFrame(req))
@@ -158,6 +159,7 @@ func Test7274_InProcessHandlerStatesItsLabelInsideTheCap(t *testing.T) {
 
 		rid := NewMessageIdRandom()
 		req := NewReq(rid, capUrn, []byte{}, "application/cbor")
+		InProcessHostIdentityForTest("in-process-test").Address().Stamp(req)
 		xid := NewMessageIdFromUint(1)
 		req.RoutingId = &xid
 		payload := cborBytesPayload(t, []byte("[]"))
@@ -255,6 +257,7 @@ func Test6748_RoutesReqToHandler(t *testing.T) {
 	// Send a REQ + STREAM_START + CHUNK (CBOR-encoded) + STREAM_END + END
 	rid := NewMessageIdRandom()
 	req := NewReq(rid, capUrn, []byte{}, "application/cbor")
+	InProcessHostIdentityForTest("in-process-test").Address().Stamp(req)
 	xid := NewMessageIdFromUint(1)
 	req.RoutingId = &xid
 	require.NoError(t, writer.WriteFrame(req))
@@ -330,6 +333,7 @@ func Test1961_cancel_terminal_carries_its_attribution(t *testing.T) {
 		// handler is active when the control frame arrives.
 		rid := NewMessageIdRandom()
 		req := NewReq(rid, capUrn, []byte{}, "application/cbor")
+		InProcessHostIdentityForTest("in-process-test").Address().Stamp(req)
 		xid := NewMessageIdFromUint(1)
 		req.RoutingId = &xid
 		require.NoError(t, writer.WriteFrame(req))
@@ -428,6 +432,7 @@ func Test6749_IdentityVerification(t *testing.T) {
 	// Send identity verification
 	rid := NewMessageIdRandom()
 	req := NewReq(rid, standard.CapIdentity, []byte{}, "application/cbor")
+	InProcessHostIdentityForTest("in-process-test").Address().Stamp(req)
 	xid := NewMessageIdFromUint(0)
 	req.RoutingId = &xid
 	require.NoError(t, writer.WriteFrame(req))
@@ -491,6 +496,7 @@ func Test7197_IdentityRequestRecognisedByEquivalence(t *testing.T) {
 
 	rid := NewMessageIdRandom()
 	req := NewReq(rid, "cap:effect=none;in=media:;out=media:", []byte{}, "application/cbor")
+	InProcessHostIdentityForTest("in-process-test").Address().Stamp(req)
 	xid := NewMessageIdFromUint(0)
 	req.RoutingId = &xid
 	require.NoError(t, writer.WriteFrame(req))
@@ -516,6 +522,7 @@ func Test7197_IdentityRequestRecognisedByEquivalence(t *testing.T) {
 
 	bad := NewMessageIdRandom()
 	badReq := NewReq(bad, "cap:in=", []byte{}, "application/cbor")
+	InProcessHostIdentityForTest("in-process-test").Address().Stamp(badReq)
 	badXid := NewMessageIdFromUint(1)
 	badReq.RoutingId = &badXid
 	require.NoError(t, writer.WriteFrame(badReq))
@@ -552,6 +559,7 @@ func Test6750_NoHandlerReturnsErr(t *testing.T) {
 
 	rid := NewMessageIdRandom()
 	req := NewReq(rid, `cap:in="media:document;ext=pdf";unknown;out="media:text"`, []byte{}, "application/cbor")
+	InProcessHostIdentityForTest("in-process-test").Address().Stamp(req)
 	xid := NewMessageIdFromUint(1)
 	req.RoutingId = &xid
 	require.NoError(t, writer.WriteFrame(req))
@@ -562,6 +570,57 @@ func Test6750_NoHandlerReturnsErr(t *testing.T) {
 	assert.Equal(t, FrameTypeErr, errFrame.FrameType)
 	assert.True(t, errFrame.Id.Equals(rid))
 	assert.Equal(t, "NO_HANDLER", errFrame.ErrorCode())
+
+	testConn.Close()
+	require.NoError(t, <-hostDone)
+}
+
+// TEST7422: an in-process host serves only calls addressed to it. A REQ
+// addressed to another cartridge is answered CARTRIDGE_NOT_FOUND naming it,
+// and one that names no cartridge PROTOCOL_VIOLATION (internal); neither
+// reaches a handler, and the host keeps serving.
+func Test7422_an_in_process_host_refuses_a_call_not_addressed_to_it(t *testing.T) {
+	host := NewInProcessCartridgeHost(InProcessHostIdentityForTest("in-process-test"), nil)
+
+	hostConn, testConn := createSocketPair(t)
+	defer hostConn.Close()
+	defer testConn.Close()
+
+	hostDone := make(chan error, 1)
+	go func() { hostDone <- host.Run(hostConn, hostConn) }()
+
+	reader := NewFrameReader(testConn)
+	writer := NewFrameWriter(testConn)
+	require.NoError(t, writer.WriteFrame(NewPolicyFrame(HostPolicy{Network: NetworkPolicyFull})))
+	_, err := reader.ReadFrame()
+	require.NoError(t, err)
+
+	elsewhere := NewMessageIdRandom()
+	req := NewReq(elsewhere, standard.CapIdentity, []byte{}, "application/cbor")
+	InProcessHostIdentityForTest("another-cartridge").Address().Stamp(req)
+	xid := NewMessageIdFromUint(1)
+	req.RoutingId = &xid
+	require.NoError(t, writer.WriteFrame(req))
+	refused, err := reader.ReadFrame()
+	require.NoError(t, err)
+	assert.Equal(t, FrameTypeErr, refused.FrameType)
+	assert.True(t, refused.Id.Equals(elsewhere))
+	assert.Equal(t, "CARTRIDGE_NOT_FOUND", refused.ErrorCode())
+	assert.Contains(t, refused.ErrorMessage(), "another-cartridge")
+
+	unaddressed := NewMessageIdRandom()
+	req = NewReq(unaddressed, standard.CapIdentity, []byte{}, "application/cbor")
+	xid2 := NewMessageIdFromUint(2)
+	req.RoutingId = &xid2
+	require.NoError(t, writer.WriteFrame(req))
+	refused, err = reader.ReadFrame()
+	require.NoError(t, err)
+	assert.Equal(t, FrameTypeErr, refused.FrameType)
+	assert.True(t, refused.Id.Equals(unaddressed))
+	assert.Equal(t, "PROTOCOL_VIOLATION", refused.ErrorCode())
+	class, err := refused.AttributionClass()
+	require.NoError(t, err)
+	assert.Equal(t, AttributionClassInternal, class)
 
 	testConn.Close()
 	require.NoError(t, <-hostDone)
@@ -692,6 +751,7 @@ func Test659_HandlerErrorReturnsErrFrame(t *testing.T) {
 	// Send REQ + END (no streams, void input)
 	rid := NewMessageIdRandom()
 	req := NewReq(rid, capUrn, []byte{}, "application/cbor")
+	InProcessHostIdentityForTest("fail-host").Address().Stamp(req)
 	xid := NewMessageIdFromUint(1)
 	req.RoutingId = &xid
 	require.NoError(t, writer.WriteFrame(req))
@@ -871,6 +931,7 @@ func Test345_a_request_ends_once(t *testing.T) {
 
 		rid := NewMessageIdRandom()
 		req := NewReq(rid, capUrn, []byte{}, "application/cbor")
+		InProcessHostIdentityForTest("in-process-test").Address().Stamp(req)
 		req.RoutingId = &xid
 		require.NoError(t, writer.WriteFrame(req))
 		require.NoError(t, writer.WriteFrame(NewStreamStart(rid, "arg0", "media:text", nil)))
