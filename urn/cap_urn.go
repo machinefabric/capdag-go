@@ -689,24 +689,31 @@ func (c *CapUrn) IsDispatchable(request *CapUrn) bool {
 // serve it, the one whose ranking key is least, and of equal keys the first.
 // The second result is false when none serves it.
 func Select(candidates []*CapUrn, request *CapUrn) (int, bool) {
+	return SelectRoute(candidates, request, nil)
+}
+
+// SelectRoute returns the position in candidates, in the order they were
+// registered, of the cap a router sends request to (CapDAG.Exec.selectRoute):
+// the first that serves the request and is equivalent to preferred, when
+// preferred is not nil and one is there; otherwise the one the proved ranking
+// chooses (Select). The second result is false when none serves it.
+func SelectRoute(candidates []*CapUrn, request *CapUrn, preferred *CapUrn) (int, bool) {
 	formals := make([]capformal.WfCap, len(candidates))
 	for i, candidate := range candidates {
 		formals[i] = candidate.formal
 	}
-	chosen := decided(capformal.Select(formals, request.formal))
+	wanted := lungo.None[capformal.WfCap]()
+	if preferred != nil {
+		wanted = lungo.Some(preferred.formal)
+	}
+	chosen := decided(capformal.SelectRoute(formals, request.formal, wanted))
 	if !chosen.Valid {
 		return 0, false
 	}
-	// The model returns the cap it chose; it is the first candidate that
-	// serves the request with the chosen cap's key, since the model keeps the
-	// first of equal keys.
-	key := decided(capformal.RankingKey(chosen.Value, request.formal))
-	for i, candidate := range candidates {
-		if candidate.IsDispatchable(request) && compareRankingKeys(candidate.rankingKey(request), key) == 0 {
-			return i, true
-		}
+	if !chosen.Value.IsInt64() || chosen.Value.Int64() >= int64(len(candidates)) {
+		panic(fmt.Sprintf("capdag: the model chose position %s of %d candidates to serve %s", chosen.Value, len(candidates), request))
 	}
-	panic(fmt.Sprintf("capdag: the model chose a cap to serve %s that is none of the candidates", request))
+	return int(chosen.Value.Int64()), true
 }
 
 // rankingKey is this candidate's key in the proved ranking for request

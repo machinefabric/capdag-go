@@ -18,6 +18,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// parsedCap is a cap URN a test names.
+func parsedCap(text string) *urn.CapUrn {
+	parsed, err := urn.NewCapUrnFromString(text)
+	if err != nil {
+		panic(fmt.Sprintf("a test's cap is a cap URN: %v", err))
+	}
+	return parsed
+}
+
 // testManifestWithCaps builds a RelayNotify-shaped manifest JSON map
 // from a flat list of cap-URN strings. The wire schema embeds caps
 // inside `installed_cartridges[*].cap_groups`, so this helper wraps
@@ -752,17 +761,17 @@ func Test429_relay_switch_find_master_for_cap(t *testing.T) {
 	defer sw.mu.Unlock()
 
 	// Verify routing
-	idx1, err := sw.findMasterForCap(testCapEcho, nil)
+	idx1, err := sw.findMasterForCap(parsedCap(testCapEcho), nil)
 	if err != nil || idx1 != 0 {
 		t.Errorf("Expected master 0 for echo, got %d (err=%v)", idx1, err)
 	}
 
-	idx2, err := sw.findMasterForCap(`cap:in="media:void";double;out="media:void"`, nil)
+	idx2, err := sw.findMasterForCap(parsedCap(`cap:in="media:void";double;out="media:void"`), nil)
 	if err != nil || idx2 != 1 {
 		t.Errorf("Expected master 1 for double, got %d (err=%v)", idx2, err)
 	}
 
-	_, err = sw.findMasterForCap(`cap:in="media:void";unknown;out="media:void"`, nil)
+	_, err = sw.findMasterForCap(parsedCap(`cap:in="media:void";unknown;out="media:void"`), nil)
 	if err == nil {
 		t.Error("Expected error for unknown cap")
 	}
@@ -1188,22 +1197,86 @@ func Test437_preferred_cap_routes_to_generic(t *testing.T) {
 	defer sw.mu.Unlock()
 
 	// Without preference: routes to master 1 (specific, closest-specificity wins)
-	idx, err := sw.findMasterForCap(request, nil)
+	idx, err := sw.findMasterForCap(parsedCap(request), nil)
 	if err != nil || idx != 1 {
 		t.Errorf("Without preference: expected master 1 (specific), got %d (err=%v)", idx, err)
 	}
 
 	// With preference for generic cap: routes to master 0 (generic is IsEquivalent to preference)
-	idx, err = sw.findMasterForCap(request, &genericCap)
+	idx, err = sw.findMasterForCap(parsedCap(request), parsedCap(genericCap))
 	if err != nil || idx != 0 {
 		t.Errorf("With generic preference: expected master 0, got %d (err=%v)", idx, err)
 	}
 
 	// With preference for specific cap: routes to master 1 (specificCap on master 1 is IsEquivalent)
-	idx, err = sw.findMasterForCap(request, &specificCap)
+	idx, err = sw.findMasterForCap(parsedCap(request), parsedCap(specificCap))
 	if err != nil || idx != 1 {
 		t.Errorf("With specific preference: expected master 1, got %d (err=%v)", idx, err)
 	}
+}
+
+// TEST7431: the router chooses by the proved rule, on parsed caps: of two masters whose caps tie, the first registered, every time; a request whose cap is no cap URN, and one whose preferred cap is none, is a malformed request, never one nothing serves; and a master that advertises a cap that is no cap URN is routed to no more, marked unhealthy, its error naming the cap.
+func Test7431_the_router_routes_parsed_caps_by_the_proved_choice(t *testing.T) {
+	shared := `cap:in="media:void";shared;out="media:void"`
+	engineRead0, slaveWrite0 := net.Pipe()
+	slaveRead0, engineWrite0 := net.Pipe()
+	engineRead1, slaveWrite1 := net.Pipe()
+	slaveRead1, engineWrite1 := net.Pipe()
+	spawnSlave := func(r, w net.Conn) {
+		go func() {
+			reader := NewFrameReader(r)
+			writer := NewFrameWriter(w)
+			if !serveRelayHandshake(t, reader, writer, []string{testCapIdentity, shared}) {
+				return
+			}
+			for {
+				if _, err := reader.ReadFrame(); err != nil {
+					return
+				}
+			}
+		}()
+	}
+	spawnSlave(slaveRead0, slaveWrite0)
+	spawnSlave(slaveRead1, slaveWrite1)
+	sw, err := NewRelaySwitch([]SocketPair{
+		{ID: "test-master-7431-a", Read: engineRead0, Write: engineWrite0},
+		{ID: "test-master-7431-b", Read: engineRead1, Write: engineWrite1},
+	}, HostPolicy{Network: NetworkPolicyFull})
+	require.NoError(t, err)
+
+	sw.mu.Lock()
+	for i := 0; i < 16; i++ {
+		idx, err := sw.findMasterForCap(parsedCap(shared), nil)
+		require.NoError(t, err)
+		assert.Equal(t, 0, idx, "of caps that tie, the first registered is chosen, every time")
+	}
+	sw.mu.Unlock()
+
+	_, err = sw.AdmissionCapacityForCap("not-a-cap")
+	var switchErr *RelaySwitchError
+	require.ErrorAs(t, err, &switchErr)
+	assert.Equal(t, RelaySwitchErrorTypeInvalidRequest, switchErr.Type)
+	assert.True(t, strings.HasPrefix(switchErr.Message, "'not-a-cap' is no cap URN: "), switchErr.Message)
+
+	notACap := "not-a-cap"
+	err = sw.SendToMaster(NewReq(NewMessageIdRandom(), shared, nil, "application/cbor"), &notACap)
+	require.ErrorAs(t, err, &switchErr)
+	assert.Equal(t, RelaySwitchErrorTypeInvalidRequest, switchErr.Type)
+	assert.True(t, strings.HasPrefix(switchErr.Message, "the preferred cap 'not-a-cap' is no cap URN: "), switchErr.Message)
+
+	malformed, _ := json.Marshal(testManifestWithCaps([]string{testCapIdentity, shared, "not-a-cap"}))
+	limits := DefaultLimits()
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	_, err = sw.handleMasterFrame(0, NewRelayNotify(malformed, limits.MaxFrame, limits.MaxChunk, limits.MaxReorderBuffer, limits.InitialCredit))
+	require.Error(t, err, "a RelayNotify naming a cap that is no cap URN is refused")
+	assert.Contains(t, err.Error(), "advertises 'not-a-cap', which is no cap URN")
+	assert.False(t, sw.masters[0].healthy, "the master is unhealthy")
+	require.NotNil(t, sw.masters[0].lastError)
+	assert.Contains(t, *sw.masters[0].lastError, "'not-a-cap'", "its error names the cap")
+	idx, err := sw.findMasterForCap(parsedCap(shared), nil)
+	require.NoError(t, err)
+	assert.Equal(t, 1, idx, "the malformed master is routed to no more")
 }
 
 // TEST438: find_master_for_cap with preference falls back to closest-specificity when preferred cap is not in the comparable set
@@ -1238,7 +1311,7 @@ func Test438_preferred_cap_falls_back_when_not_comparable(t *testing.T) {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 
-	idx, err := sw.findMasterForCap(request, &unrelated)
+	idx, err := sw.findMasterForCap(parsedCap(request), parsedCap(unrelated))
 	if err != nil || idx != 0 {
 		t.Errorf("Expected fallback to master 0 for unrelated preference, got %d (err=%v)", idx, err)
 	}
@@ -1275,7 +1348,7 @@ func Test439_generic_candidate_can_dispatch_specific_request(t *testing.T) {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 
-	idx, err := sw.findMasterForCap(request, nil)
+	idx, err := sw.findMasterForCap(parsedCap(request), nil)
 	if err != nil || idx != 0 {
 		t.Errorf("Generic candidate should dispatch specific request: got %d (err=%v)", idx, err)
 	}
@@ -1689,11 +1762,11 @@ func Test487_relay_switch_identity_verification_succeeds(t *testing.T) {
 	defer sw.mu.Unlock()
 
 	// Construction succeeded — caps are populated and routable.
-	idx, err := sw.findMasterForCap(testCapIdentity, nil)
+	idx, err := sw.findMasterForCap(parsedCap(testCapIdentity), nil)
 	if err != nil || idx != 0 {
 		t.Errorf("expected master 0 for identity cap, got %d (err=%v)", idx, err)
 	}
-	idx, err = sw.findMasterForCap(`cap:in="media:void";test;out="media:void"`, nil)
+	idx, err = sw.findMasterForCap(parsedCap(`cap:in="media:void";test;out="media:void"`), nil)
 	if err != nil || idx != 0 {
 		t.Errorf("expected master 0 for test cap, got %d (err=%v)", idx, err)
 	}
@@ -2285,7 +2358,7 @@ func Test0131_runtime_identity_probe_required_on_empty_to_nonempty_transition(t 
 	// so dispatch to the unverified master's cap must fail. Proven via the
 	// dispatch path, not by string-comparing URNs.
 	sw.mu.Lock()
-	idx, ferr := sw.findMasterForCap(`cap:in="media:void";test;out="media:void"`, nil)
+	idx, ferr := sw.findMasterForCap(parsedCap(`cap:in="media:void";test;out="media:void"`), nil)
 	sw.mu.Unlock()
 	if ferr == nil {
 		t.Fatalf("unverified master's cap must NOT be routable, but findMasterForCap returned master %d", idx)
@@ -2322,7 +2395,7 @@ func Test0135_runtime_identity_probe_success_makes_caps_routable(t *testing.T) {
 	routable := false
 	for time.Now().Before(deadline) {
 		sw.mu.Lock()
-		idx, ferr := sw.findMasterForCap(`cap:in="media:void";test;out="media:void"`, nil)
+		idx, ferr := sw.findMasterForCap(parsedCap(`cap:in="media:void";test;out="media:void"`), nil)
 		sw.mu.Unlock()
 		if ferr == nil && idx == 0 {
 			routable = true
@@ -2379,7 +2452,7 @@ func Test1897_unhealthy_master_inventory_retained_but_not_routable(t *testing.T)
 
 	// ROUTING: the unhealthy master's caps are excluded.
 	sw.mu.Lock()
-	_, ferr := sw.findMasterForCap(`cap:in="media:void";test;out="media:void"`, nil)
+	_, ferr := sw.findMasterForCap(parsedCap(`cap:in="media:void";test;out="media:void"`), nil)
 	sw.mu.Unlock()
 	if ferr == nil {
 		t.Fatalf("an unhealthy master's caps must NOT be routable")
@@ -2452,7 +2525,7 @@ func Test1898_subscribe_capabilities_delivers_routable_set(t *testing.T) {
 	// (NOT a URN string comparison): a healthy, verified master makes its
 	// advertised cap dispatchable.
 	sw.mu.Lock()
-	idx, ferr := sw.findMasterForCap(`cap:in="media:void";test;out="media:void"`, nil)
+	idx, ferr := sw.findMasterForCap(parsedCap(`cap:in="media:void";test;out="media:void"`), nil)
 	sw.mu.Unlock()
 	if ferr != nil || idx != 0 {
 		t.Fatalf("the routable set the watch delivers must make the master's advertised cap dispatchable; got master %d (err=%v)", idx, ferr)
@@ -2530,7 +2603,7 @@ func Test1901_add_master_reattach_verifies_identity(t *testing.T) {
 
 	// ROUTING: its caps are NOT routable.
 	sw.mu.Lock()
-	_, ferr := sw.findMasterForCap(testCap, nil)
+	_, ferr := sw.findMasterForCap(parsedCap(testCap), nil)
 	sw.mu.Unlock()
 	if ferr == nil {
 		t.Fatalf("an unhealthy reattached master's caps must NOT be routable")

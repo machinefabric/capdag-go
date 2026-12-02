@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,6 +36,10 @@ const (
 	// the protocol — the deployment changed under a valid request, which is an
 	// `environment` failure, not an engine defect (docs/failure-taxonomy.md).
 	RelaySwitchErrorTypeCartridgeUnavailable
+	// RelaySwitchErrorTypeInvalidRequest: a request, or the cap it prefers,
+	// names no cap URN: the request is malformed, never one that nothing
+	// serves.
+	RelaySwitchErrorTypeInvalidRequest
 )
 
 func (e *RelaySwitchError) Error() string {
@@ -55,6 +58,8 @@ func (e *RelaySwitchError) Error() string {
 		return fmt.Sprintf("protocol violation: %s", e.Message)
 	case RelaySwitchErrorTypeAllMastersUnhealthy:
 		return "all masters are unhealthy"
+	case RelaySwitchErrorTypeInvalidRequest:
+		return e.Message
 	default:
 		return fmt.Sprintf("relay switch error: %s", e.Message)
 	}
@@ -498,7 +503,7 @@ type settledHold struct {
 // reaches it and the cartridge's full identity. The table holds one per cap
 // of every attached cartridge, in attach order.
 type CapTableEntry struct {
-	CapURN    string
+	Cap       *urn.CapUrn
 	MasterIdx int
 	Cartridge CartridgeAddress
 }
@@ -661,7 +666,7 @@ func NewRelaySwitch(sockets []SocketPair, policy HostPolicy) (*RelaySwitch, erro
 
 		payload, err := parseRelayNotifyPayload(manifest)
 		if err != nil {
-			return nil, err
+			return nil, notifyRefused(fmt.Sprintf("master %d", masterIdx), err)
 		}
 
 		caps := payload.CapURNs()
@@ -883,7 +888,7 @@ func (sw *RelaySwitch) AddMaster(sockPair SocketPair) (int, error) {
 	}
 	payload, err := parseRelayNotifyPayload(manifest)
 	if err != nil {
-		return 0, err
+		return 0, notifyRefused(fmt.Sprintf("new master %d", masterIdx), err)
 	}
 
 	caps := payload.CapURNs()
@@ -1695,8 +1700,16 @@ func (sw *RelaySwitch) ReadFromMasters() (*Frame, error) {
 // its admission slot, waiting for capacity. Called WITHOUT sw.mu held.
 // Mirrors Rust acquire_cap_admission.
 func (sw *RelaySwitch) acquireCapAdmission(capURN string, preferredCap *string) (*AdmissionPermit, route, error) {
+	request, err := requestCap(capURN)
+	if err != nil {
+		return nil, route{}, err
+	}
+	preferred, err := preferredCapOf(preferredCap)
+	if err != nil {
+		return nil, route{}, err
+	}
 	sw.mu.Lock()
-	chosen, err := sw.findRouteForCap(capURN, preferredCap)
+	chosen, err := sw.findRouteForCap(request, preferred)
 	if err != nil {
 		sw.mu.Unlock()
 		return nil, route{}, err
@@ -1920,9 +1933,13 @@ func admissionChain(install AdmissionKey, stats *CartridgeRuntimeStats, register
 // the permit represents actively owned pool slots. Mirrors Rust
 // admission_capacity_for_cap.
 func (sw *RelaySwitch) AdmissionCapacityForCap(capURN string) (uint64, error) {
+	request, err := requestCap(capURN)
+	if err != nil {
+		return 0, err
+	}
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
-	chosen, err := sw.findRouteForCap(capURN, nil)
+	chosen, err := sw.findRouteForCap(request, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -1944,121 +1961,68 @@ func (sw *RelaySwitch) AdmissionCapacityForCap(capURN string) (uint64, error) {
 
 // findMasterForCap is the master of the cartridge findRouteForCap chooses.
 // Caller must hold sw.mu.
-func (sw *RelaySwitch) findMasterForCap(capURN string, preferredCap *string) (int, error) {
-	chosen, err := sw.findRouteForCap(capURN, preferredCap)
+func (sw *RelaySwitch) findMasterForCap(request *urn.CapUrn, preferred *urn.CapUrn) (int, error) {
+	chosen, err := sw.findRouteForCap(request, preferred)
 	if err != nil {
 		return 0, err
 	}
 	return chosen.MasterIdx, nil
 }
 
-// findRouteForCap chooses the cartridge a call for capURN goes to, among
+// findRouteForCap chooses the cartridge a call for request goes to, among
 // the cap table's entries — one per cap of every attached cartridge, in
-// attach order. A preferred cap's equivalent wins; otherwise the ranking
-// takes a non-negative specificity distance before a negative one, then
-// the smaller distance, the first attached among equals. A route names the
-// master and the cartridge, so one identity attached on two masters is
-// addressed apart; two artifacts of one identity on one host are refused by
-// that host when they attach and are never in the table. Nothing serving
-// the call is a NoHandler error. Caller must hold sw.mu. Mirrors Rust
-// find_route_for_cap.
-func (sw *RelaySwitch) findRouteForCap(capURN string, preferredCap *string) (route, error) {
-	requestURN, err := urn.NewCapUrnFromString(capURN)
-	if err != nil {
-		return route{}, &RelaySwitchError{
-			Type:    RelaySwitchErrorTypeNoHandler,
-			Message: capURN,
-		}
-	}
-
-	requestSpecificity := requestURN.Specificity()
-
-	// Parse preferred cap URN if provided
-	var preferredURN *urn.CapUrn
-	if preferredCap != nil {
-		pURN, err := urn.NewCapUrnFromString(*preferredCap)
-		if err == nil {
-			preferredURN = pURN
-		}
-	}
-
-	// Collect ALL dispatchable entries with their signed distance scores
-	type match struct {
-		entry          int
-		signedDistance int
-		isPreferred    bool
-	}
-	var matches []match
-
+// attach order — by the proved rule (urn.SelectRoute): the first that
+// serves the call and is equivalent to preferred, when preferred is not nil
+// and one is there; otherwise the one the proved ranking chooses, the first
+// attached among equals. A route names the master and the cartridge, so one
+// identity attached on two masters is addressed apart; two artifacts of one
+// identity on one host are refused by that host when they attach and are
+// never in the table. Nothing serving the call is a NoHandler error. Caller
+// must hold sw.mu. Mirrors Rust find_route_for_cap.
+func (sw *RelaySwitch) findRouteForCap(request *urn.CapUrn, preferred *urn.CapUrn) (route, error) {
+	caps := make([]*urn.CapUrn, len(sw.capTable))
 	for i, entry := range sw.capTable {
-		registeredURN, err := urn.NewCapUrnFromString(entry.CapURN)
-		if err != nil {
-			continue
-		}
-
-		// Use is_dispatchable: can this candidate handle this request?
-		if registeredURN.IsDispatchable(requestURN) {
-			specificity := registeredURN.Specificity()
-			signedDistance := specificity - requestSpecificity
-			// Check if this registered cap is equivalent to the preferred cap
-			isPreferred := false
-			if preferredURN != nil {
-				isPreferred = preferredURN.IsEquivalent(registeredURN)
-			}
-			matches = append(matches, match{
-				entry:          i,
-				signedDistance: signedDistance,
-				isPreferred:    isPreferred,
-			})
-		}
+		caps[i] = entry.Cap
 	}
-
-	if len(matches) == 0 {
+	chosen, ok := urn.SelectRoute(caps, request, preferred)
+	if !ok {
 		return route{}, &RelaySwitchError{
 			Type:    RelaySwitchErrorTypeNoHandler,
-			Message: capURN,
+			Message: request.String(),
 		}
 	}
-
-	chosen := -1
-	// If any match is preferred, pick the first preferred match
-	for _, m := range matches {
-		if m.isPreferred {
-			chosen = m.entry
-			break
-		}
-	}
-
-	if chosen < 0 {
-		// Rank: non-negative distance (refinement/exact) before negative
-		// (fallback), then by smallest absolute distance
-		sort.SliceStable(matches, func(i, j int) bool {
-			iGroup := 0
-			if matches[i].signedDistance < 0 {
-				iGroup = 1
-			}
-			jGroup := 0
-			if matches[j].signedDistance < 0 {
-				jGroup = 1
-			}
-			if iGroup != jGroup {
-				return iGroup < jGroup
-			}
-			iAbs := matches[i].signedDistance
-			if iAbs < 0 {
-				iAbs = -iAbs
-			}
-			jAbs := matches[j].signedDistance
-			if jAbs < 0 {
-				jAbs = -jAbs
-			}
-			return iAbs < jAbs
-		})
-		chosen = matches[0].entry
-	}
-
 	entry := sw.capTable[chosen]
-	return route{MasterIdx: entry.MasterIdx, Cap: entry.CapURN, Cartridge: entry.Cartridge}, nil
+	return route{MasterIdx: entry.MasterIdx, Cap: entry.Cap.String(), Cartridge: entry.Cartridge}, nil
+}
+
+// requestCap is the cap a request names, parsed where the request arrives:
+// text that is no cap URN is a malformed request, never one that nothing
+// serves.
+func requestCap(text string) (*urn.CapUrn, error) {
+	request, err := urn.NewCapUrnFromString(text)
+	if err != nil {
+		return nil, &RelaySwitchError{
+			Type:    RelaySwitchErrorTypeInvalidRequest,
+			Message: fmt.Sprintf("'%s' is no cap URN: %v", text, err),
+		}
+	}
+	return request, nil
+}
+
+// preferredCapOf is the cap a request prefers, parsed as requestCap parses
+// its cap; nil when it prefers none.
+func preferredCapOf(text *string) (*urn.CapUrn, error) {
+	if text == nil {
+		return nil, nil
+	}
+	preferred, err := urn.NewCapUrnFromString(*text)
+	if err != nil {
+		return nil, &RelaySwitchError{
+			Type:    RelaySwitchErrorTypeInvalidRequest,
+			Message: fmt.Sprintf("the preferred cap '%s' is no cap URN: %v", *text, err),
+		}
+	}
+	return preferred, nil
 }
 
 // parentRidFromMeta extracts the "parent_rid" cancel-cascade link from a
@@ -2103,7 +2067,7 @@ func (sw *RelaySwitch) SetPeerProvider(provider PeerProvider, bound PeerHoldBoun
 // holdPeerRequestLocked holds peer REQ frame and starts bringing the
 // provider of its cap. The end of bringing it arrives on the inbound stream,
 // in order with every frame the caller sends. Called with sw.mu held.
-func (sw *RelaySwitch) holdPeerRequestLocked(sourceIdx int, frame *Frame) (*Frame, error) {
+func (sw *RelaySwitch) holdPeerRequestLocked(sourceIdx int, frame *Frame, request *urn.CapUrn) (*Frame, error) {
 	providing := sw.peerProviding
 	if errFrame := providing.holds.hold(sourceIdx, frame); errFrame != nil {
 		// The REQ alone is more than a hold keeps.
@@ -2115,7 +2079,7 @@ func (sw *RelaySwitch) holdPeerRequestLocked(sourceIdx int, frame *Frame) (*Fram
 	provider := providing.provider
 	deadline := providing.holds.bound.Deadline
 	go func() {
-		settlement := sw.bringProvider(provider, capURN, deadline)
+		settlement := sw.bringProvider(provider, capURN, request, deadline)
 		sw.frameRx <- inbound{settled: &settledHold{rid: rid, settlement: settlement}}
 	}()
 	return nil, nil
@@ -2170,11 +2134,21 @@ func (sw *RelaySwitch) releaseHeldRequestLocked(rid MessageId, settlement peerSe
 func (sw *RelaySwitch) routePeerRequestLocked(sourceIdx int, frame *Frame, replayed bool) (*Frame, error) {
 	xid := *frame.RoutingId
 
+	// A cap that is no cap URN is a malformed request, answered as one:
+	// never "no handler", and never held for a provider.
+	request, invalid := requestCap(*frame.Cap)
+	if invalid != nil {
+		errFrame := NewErr(frame.Id, "INVALID_REQUEST", AttributionClassInternal, invalid.Error(), nil)
+		errFrame.RoutingId = &xid
+		_ = sw.masters[sourceIdx].socketWriter.WriteFrame(errFrame)
+		return nil, nil
+	}
+
 	// Choose the cartridge (no preference for peer requests).
-	chosen, err := sw.findRouteForCap(*frame.Cap, nil)
+	chosen, err := sw.findRouteForCap(request, nil)
 	if err != nil {
 		if peerHolds(sw.peerProviding != nil, replayed) {
-			return sw.holdPeerRequestLocked(sourceIdx, frame)
+			return sw.holdPeerRequestLocked(sourceIdx, frame, request)
 		}
 		// No handler registered for this cap. Rather than erroring —
 		// which would abort the pump and leave the caller hanging
@@ -2418,7 +2392,22 @@ func (sw *RelaySwitch) handleMasterFrame(sourceIdx int, frame *Frame) (*Frame, e
 
 		payload, err := parseRelayNotifyPayload(manifest)
 		if err != nil {
-			return nil, err
+			// A master whose manifest is malformed (a cap that is no cap
+			// URN, caps without the identity) is routed to no more: it is
+			// unhealthy, and its error says why.
+			if sourceIdx < 0 || sourceIdx >= len(sw.masters) {
+				return nil, notifyRefused(fmt.Sprintf("master %d", sourceIdx), err)
+			}
+			master := sw.masters[sourceIdx]
+			refused := notifyRefused(fmt.Sprintf("master '%s'", master.id), err)
+			reason := refused.Error()
+			master.healthy = false
+			master.lastError = &reason
+			sw.rebuildCapTable()
+			sw.rebuildCapabilities()
+			sw.rebuildInstalledCartridges()
+			sw.rebuildLimits()
+			return nil, refused
 		}
 		newCaps := payload.CapURNs()
 
@@ -2572,12 +2561,23 @@ func (sw *RelaySwitch) rebuildCapTable() {
 				continue
 			}
 			address := CartridgeAddressOf(record)
-			for _, cap := range record.CapURNs() {
-				sw.capTable = append(sw.capTable, CapTableEntry{
-					CapURN:    cap,
-					MasterIdx: idx,
-					Cartridge: address,
-				})
+			// Each cap is the one its definition holds, parsed when the
+			// master's RelayNotify was read: a RelayNotify naming a cap that
+			// is no cap URN is refused whole, so none reaches the table.
+			seen := make(map[string]struct{})
+			for _, group := range record.CapGroups {
+				for _, c := range group.Caps {
+					key := c.Urn.String()
+					if _, ok := seen[key]; ok {
+						continue
+					}
+					seen[key] = struct{}{}
+					sw.capTable = append(sw.capTable, CapTableEntry{
+						Cap:       c.Urn,
+						MasterIdx: idx,
+						Cartridge: address,
+					})
+				}
 			}
 		}
 	}
@@ -2692,6 +2692,39 @@ func (sw *RelaySwitch) rebuildLimits() {
 	}
 }
 
+// notifyRefused is a refused RelayNotify, said of the master who sent it.
+func notifyRefused(who string, refusal error) error {
+	if switchErr, ok := refusal.(*RelaySwitchError); ok && switchErr.Type == RelaySwitchErrorTypeProtocol {
+		return &RelaySwitchError{Type: RelaySwitchErrorTypeProtocol, Message: who + " " + switchErr.Message}
+	}
+	return refusal
+}
+
+// malformedCap is the first cap an installed_cartridges array names that is
+// no cap URN, with why, read as JSON so a refusal can name it.
+func malformedCap(installed json.RawMessage) (string, error, bool) {
+	var records []struct {
+		CapGroups []struct {
+			Caps []struct {
+				Urn string `json:"urn"`
+			} `json:"caps"`
+		} `json:"cap_groups"`
+	}
+	if json.Unmarshal(installed, &records) != nil {
+		return "", nil, false
+	}
+	for _, record := range records {
+		for _, group := range record.CapGroups {
+			for _, c := range group.Caps {
+				if _, err := urn.NewCapUrnFromString(c.Urn); err != nil {
+					return c.Urn, err, true
+				}
+			}
+		}
+	}
+	return "", nil, false
+}
+
 // parseRelayNotifyPayload parses caps and installed_cartridges from a RelayNotify manifest payload.
 // The payload JSON must contain:
 //   - "installed_cartridges": []InstalledCartridgeRecord (required, may be empty)
@@ -2717,6 +2750,12 @@ func parseRelayNotifyPayload(manifest []byte) (*RelayNotifyCapabilitiesPayload, 
 
 	var installedCartridges []InstalledCartridgeRecord
 	if err := json.Unmarshal(icRaw, &installedCartridges); err != nil {
+		if cap, why, found := malformedCap(icRaw); found {
+			return nil, &RelaySwitchError{
+				Type:    RelaySwitchErrorTypeProtocol,
+				Message: fmt.Sprintf("advertises '%s', which is no cap URN: %v", cap, why),
+			}
+		}
 		return nil, &RelaySwitchError{
 			Type:    RelaySwitchErrorTypeProtocol,
 			Message: fmt.Sprintf("invalid installed_cartridges field: %v", err),

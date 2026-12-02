@@ -23,6 +23,7 @@ import (
 	"time"
 
 	model "github.com/machinefabric/capdag-go/formal"
+	"github.com/machinefabric/capdag-go/urn"
 )
 
 // PeerHoldOverflow is the ERR code of a held request that sent more than its
@@ -259,7 +260,7 @@ func (t *peerHoldTable) overflowRefusal(capURN string) PeerRefusal {
 // deadline: find it, wait for it to be ready, then for a master to serve the
 // cap. Bringing it goes on past the deadline — only the wait ends. Called
 // without sw.mu held.
-func (sw *RelaySwitch) bringProvider(provider PeerProvider, capURN string, deadline time.Duration) peerSettlement {
+func (sw *RelaySwitch) bringProvider(provider PeerProvider, capURN string, request *urn.CapUrn, deadline time.Duration) peerSettlement {
 	expiry := time.NewTimer(deadline)
 	defer expiry.Stop()
 
@@ -310,7 +311,7 @@ func (sw *RelaySwitch) bringProvider(provider PeerProvider, capURN string, deadl
 	defer poll.Stop()
 	for {
 		sw.mu.Lock()
-		_, err := sw.findMasterForCap(capURN, nil)
+		_, err := sw.findMasterForCap(request, nil)
 		sw.mu.Unlock()
 		if err == nil {
 			return peerProvided()
