@@ -96,7 +96,7 @@ anyhow = "1.0"
 # which is unpublishable, and cargo requires a version requirement on every
 # dependency. The tag is stamped from capdag's own version.txt, so it tracks
 # what capdag's next release tags instead of drifting until someone notices.
-capdag = { git = "https://github.com/machinefabric/capdag-rs", tag = "v1.1131.547" }
+capdag = { git = "https://github.com/machinefabric/capdag-rs", tag = "v1.1159.490" }
 ciborium = "0.2"
 serde_json = "1.0"
 tokio = { version = "1.0", features = ["full"] }
@@ -105,7 +105,7 @@ tokio = { version = "1.0", features = ["full"] }
 			},
 			{
 				Dest:       `.cargo/config.toml`,
-				Contents:   "# capdag's build script bakes two versions into the crate and treats both as\n# MANDATORY \u2014 a plain `cargo build` without them fails with a message telling\n# you to build through a workspace tool, which is MachineFabric's own and not\n# something a cartridge project has. Setting them here is what makes `cargo\n# build` work in a scaffolded project.\n#\n# They pin which fabric manifest and which cartridge registry regime this\n# cartridge is compiled against, and they must match the capdag version above.\n[env]\nMFR_FABRIC_MANIFEST_VERSION = \"19\"\nMFR_CARTRIDGE_REGISTRY_VERSION = \"4\"\n",
+				Contents:   "# capdag's build script bakes two versions into the crate and treats both as\n# MANDATORY \u2014 a plain `cargo build` without them fails with a message telling\n# you to build through a workspace tool, which is MachineFabric's own and not\n# something a cartridge project has. Setting them here is what makes `cargo\n# build` work in a scaffolded project.\n#\n# They pin which fabric manifest and which cartridge registry regime this\n# cartridge is compiled against, and they must match the capdag version above.\n[env]\nMFR_FABRIC_MANIFEST_VERSION = \"20\"\nMFR_CARTRIDGE_REGISTRY_VERSION = \"4\"\n",
 				Executable: false,
 			},
 			{
@@ -149,7 +149,7 @@ go 1.21
 // always ahead of the newest tag -- asked for one no tag satisfies and
 // resolved whatever older one it could, so every fix to the mirror stayed
 // invisible to the stub suite until a release happened to catch up.
-require github.com/machinefabric/capdag-go v1.672.170
+require github.com/machinefabric/capdag-go v1.688.190
 `,
 				Executable: false,
 			},
@@ -192,7 +192,7 @@ let package = Package(
         .macOS(.v13)
     ],
     dependencies: [
-        .package(url: "https://github.com/machinefabric/capdag-objc.git", from: "1.748.90"),
+        .package(url: "https://github.com/machinefabric/capdag-objc.git", from: "1.763.194"),
         .package(url: "https://github.com/jowharshamshiri/ops-objc.git", from: "1.19.17"),
     ],
     targets: [
