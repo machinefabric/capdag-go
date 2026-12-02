@@ -305,7 +305,11 @@ type Strand struct {
 
 // ReachableTargetInfo contains information about a reachable target.
 type ReachableTargetInfo struct {
-	MediaDef      *urn.MediaUrn
+	// MediaDef is the target: the media its routes give.
+	MediaDef *urn.MediaUrn
+	// Bookends are the file types the target ends on, in structural order:
+	// one, or one for each shape it may have.
+	Bookends      []*urn.MediaUrn
 	DisplayName   string
 	MinPathLength int
 	PathCount     int
@@ -429,6 +433,15 @@ func (g *LiveCapFab) Bookends() []*urn.MediaUrn {
 // does not reach it: a possibility is no guarantee.
 func reaches(node, target *urn.MediaUrn) bool {
 	return node.Satisfies(target)
+}
+
+// arrives reports whether a route arrives at target at node: the node is
+// inside the target (reaches) and ends on bookends (IsBookend). A plan ends on
+// a file type, so a node inside the target that ends on none (content no file
+// holds, such as JSON a save cap has yet to write) is a step on the way,
+// searched past like any other. Mirrors Rust's LiveCapFab::arrives.
+func (g *LiveCapFab) arrives(node, target *urn.MediaUrn) bool {
+	return reaches(node, target) && g.IsBookend(node)
 }
 
 // Stats returns (node_count, edge_count).
@@ -941,37 +954,26 @@ func (g *LiveCapFab) GetReachableTargets(source *urn.MediaUrn, isSequence bool, 
 		}
 	}
 
-	// The targets are the bookends the reached nodes end on. Reachability in
-	// the cap graph includes URNs that exist only as cap-input wildcards (e.g.
-	// `media:enc=utf8`, `media:integer;numeric`). Such URNs describe the value
-	// type a cap accepts, not a file format that can sit on disk, so they are
-	// never valid transmute targets. A node that may have several shapes
-	// reaches each bookend it ends on, one target each. The bookends are
-	// precomputed at sync time from the live media registry — no registry call
-	// here.
-	byBookend := make(map[string]*ReachableTargetInfo)
+	// The targets are the reached nodes that end on bookends, each one target
+	// however many file types it may be, carrying the bookends it ends on and
+	// every route to it. Reachability in the cap graph includes URNs that exist
+	// only as cap-input wildcards (e.g. `media:enc=utf8`,
+	// `media:integer;numeric`): such a node ends on no bookend and is no target.
+	// A node equivalent to the source is not listed: a round trip offers what
+	// the source already is. The bookends are precomputed at sync time from the
+	// live media registry — no registry call here.
+	results := make([]ReachableTargetInfo, 0, len(visited))
 	for _, reached := range visited {
-		for _, bookend := range g.EndsOn(reached.MediaDef) {
-			key := bookend.String()
-			if target, ok := byBookend[key]; ok {
-				if reached.MinPathLength < target.MinPathLength {
-					target.MinPathLength = reached.MinPathLength
-				}
-				target.PathCount += reached.PathCount
-				continue
-			}
-			byBookend[key] = &ReachableTargetInfo{
-				MediaDef:      bookend,
-				DisplayName:   key,
-				MinPathLength: reached.MinPathLength,
-				PathCount:     reached.PathCount,
-			}
+		if reached.MediaDef.IsEquivalent(source) {
+			continue
 		}
-	}
-
-	results := make([]ReachableTargetInfo, 0, len(byBookend))
-	for _, info := range byBookend {
-		results = append(results, *info)
+		bookends := g.EndsOn(reached.MediaDef)
+		if len(bookends) == 0 {
+			continue
+		}
+		target := *reached
+		target.Bookends = append([]*urn.MediaUrn(nil), bookends...)
+		results = append(results, target)
 	}
 	sort.Slice(results, func(i, j int) bool {
 		if results[i].MinPathLength != results[j].MinPathLength {
@@ -980,12 +982,6 @@ func (g *LiveCapFab) GetReachableTargets(source *urn.MediaUrn, isSequence bool, 
 		return results[i].DisplayName < results[j].DisplayName
 	})
 	return results, nil
-}
-
-// visitedKey is used to track (canonical_urn, isSequence) pairs during DFS.
-type visitedKey struct {
-	canonical  string
-	isSequence bool
 }
 
 // searchState is a state of the path search: the media reached, whether it is
@@ -1030,9 +1026,9 @@ func (g *LiveCapFab) distancesToExactTarget(source, target *urn.MediaUrn, isSequ
 			}
 			next := searchState{canonical: edge.ToSpec.String(), isSequence: outSeqs[i], pendingForEach: edge.Type == EdgeTypeForEach}
 			stepsInto[next] = append(stepsInto[next], from)
-			// The target: a node inside it, reached by a step, not waiting on
-			// a ForEach's cap.
-			if !next.pendingForEach && reaches(edge.ToSpec, target) {
+			// The target: a node inside it that ends on bookends, reached by a
+			// step, not waiting on a ForEach's cap.
+			if !next.pendingForEach && g.arrives(edge.ToSpec, target) {
 				targetStates[next] = true
 			}
 			if !seen[next] {
@@ -1064,8 +1060,10 @@ func (g *LiveCapFab) distancesToExactTarget(source, target *urn.MediaUrn, isSequ
 }
 
 // FindPathsToExactTarget performs iterative deepening DFS to find the routes to
-// target, read open: a route ends where its node, read complete, is inside the
-// target (reaches), and names what it gives as its TargetMediaUrn. It steps
+// target, read open: a route arrives where its node, read complete, is inside
+// the target and ends on bookends (arrives), and names what it gives as its
+// TargetMediaUrn. A route is loop-free and may pass through nodes inside the
+// target before its end. It steps
 // only into states the target is within reach of, and returns the routes in
 // inRouteOrder. A source a plan may not begin on is refused (AdmitsSource).
 func (g *LiveCapFab) FindPathsToExactTarget(
@@ -1087,7 +1085,7 @@ func (g *LiveCapFab) FindPathsToExactTarget(
 		if len(results) >= maxPaths {
 			break
 		}
-		visited := make(map[visitedKey]bool)
+		visited := make(map[searchState]bool)
 		g.iddfsFind(source, source, target, isSequence, distances, nil, visited, depth, maxPaths, &results)
 	}
 
@@ -1123,7 +1121,7 @@ func (g *LiveCapFab) FindPathsStreaming(
 			break
 		}
 
-		visited := make(map[visitedKey]bool)
+		visited := make(map[searchState]bool)
 		pathsBefore := len(results)
 
 		g.iddfsFind(source, source, target, isSequence, distances, nil, visited, depth, maxPaths, &results)
@@ -1266,7 +1264,7 @@ func (g *LiveCapFab) iddfsFind(
 	isSequence bool,
 	distances map[searchState]int,
 	path []*LiveMachinePlanEdge,
-	visited map[visitedKey]bool,
+	visited map[searchState]bool,
 	depthLimit int,
 	maxPaths int,
 	results *[]*Strand,
@@ -1276,15 +1274,23 @@ func (g *LiveCapFab) iddfsFind(
 	}
 	pendingForEach := len(path) > 0 && path[len(path)-1].Type == EdgeTypeForEach
 
-	// Check if we've reached the target: the node is inside it (reaches).
-	// Skip this check at the starting node (empty path) — when source==target,
-	// we still want to explore edges to find round-trip transformation paths.
-	if len(path) > 0 && reaches(current, target) {
+	// A route is loop-free: it never steps into a state equivalent to one it
+	// has been at, its start included, so it never returns to the source's own
+	// type.
+	vk := searchState{canonical: current.String(), isSequence: isSequence, pendingForEach: pendingForEach}
+	if visited[vk] {
+		return
+	}
+
+	// A route arrives where its node is inside the target and ends on bookends
+	// (arrives); not at the starting node (a route takes a step), and not on a
+	// ForEach, whose scalar cap must come next.
+	if len(path) > 0 && !pendingForEach && g.arrives(current, target) {
 		// Only record the path when it exactly fills the depth budget for this IDDFS
 		// iteration (depthLimit == 0). This mirrors Rust's `current_path.len() == depth_limit`
 		// check and ensures each path is found exactly once — at the shallowest depth that
 		// reaches it — preventing duplicates across outer loop iterations.
-		if depthLimit == 0 && !pendingForEach {
+		if depthLimit == 0 {
 			var steps []*StrandStep
 			capCount := 0
 			// A found cap's single input is its MAIN input, fed by the
@@ -1326,29 +1332,16 @@ func (g *LiveCapFab) iddfsFind(
 				})
 			}
 		}
-		// For round-trip paths (source==target), don't return early —
-		// continue exploring edges to find longer paths through this node.
-		if !pendingForEach && !originalSource.IsEquivalent(target) {
-			return
-		}
+		// The search goes on past a node that arrives while depth remains: a
+		// route may pass through nodes inside the target before its end.
 	}
 
 	if depthLimit == 0 {
 		return
 	}
 
-	// For round-trip paths (source==target), don't mark target-equivalent nodes
-	// as visited. This allows the DFS to return to the target through different
-	// intermediate paths. Cycle prevention is handled by depth_limit.
-	isRoundtrip := originalSource.IsEquivalent(target)
-	vk := visitedKey{canonical: current.String(), isSequence: isSequence}
-	if !(isRoundtrip && reaches(current, target)) {
-		if visited[vk] {
-			return
-		}
-		visited[vk] = true
-		defer func() { delete(visited, vk) }()
-	}
+	visited[vk] = true
+	defer func() { delete(visited, vk) }()
 
 	edges, outSeqs := g.getOutgoingEdges(current, isSequence)
 	for i, edge := range edges {

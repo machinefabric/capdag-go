@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -588,11 +589,11 @@ func Test1118_no_foreach_without_cap_consumers(t *testing.T) {
 	}
 }
 
-// TEST1289: BFS reachable targets includes the source itself when round-trip paths exist. A→B and B→A means A is reachable from A (via A→B→A).
-func Test1289_bfs_reachable_includes_source_roundtrip(t *testing.T) {
+// TEST1289: Reachable targets never list the source's own type: a round trip offers what the source already is. A→B and B→A list B from A, and not A.
+func Test1289_bfs_reachable_excludes_the_source_s_own_type(t *testing.T) {
 	graph := NewLiveCapFab()
 
-	// textable → integer (coerce)
+	// text → integer (coerce)
 	cap1 := makeTestCapForGraph(
 		"media:enc=utf8",
 		"media:integer;numeric",
@@ -600,7 +601,7 @@ func Test1289_bfs_reachable_includes_source_roundtrip(t *testing.T) {
 		"Coerce to Integer",
 	)
 	graph.AddCap(cap1)
-	// integer → textable (coerce back)
+	// integer → text (coerce back)
 	cap2 := makeTestCapForGraph(
 		"media:integer;numeric",
 		"media:enc=utf8",
@@ -612,31 +613,47 @@ func Test1289_bfs_reachable_includes_source_roundtrip(t *testing.T) {
 
 	source, err := urn.NewMediaUrnFromString("media:enc=utf8")
 	require.NoError(t, err)
+	integer, err := urn.NewMediaUrnFromString("media:integer;numeric")
+	require.NoError(t, err)
 
 	targets := admitted(graph.GetReachableTargets(source, false, 5))
-
-	hasSelf := false
+	hasSelf, hasInteger := false, false
 	for _, tgt := range targets {
-		if tgt.MediaDef.IsEquivalent(source) {
-			hasSelf = true
-			break
-		}
+		hasSelf = hasSelf || tgt.MediaDef.IsEquivalent(source)
+		hasInteger = hasInteger || tgt.MediaDef.IsEquivalent(integer)
 	}
-	assert.True(t, hasSelf, "BFS must find source as reachable target in round-trip graph")
+	assert.False(t, hasSelf, "the source's own type is no target")
+	assert.True(t, hasInteger, "what the source becomes is listed")
 }
 
-// TEST1290: IDDFS find_paths_to_exact_target finds round-trip paths when source == target.
-func Test1290_iddfs_finds_roundtrip_paths(t *testing.T) {
+// TEST1290: A route is loop-free: from a type to itself, A→B and B→A give no route, since every route back steps into the source.
+func Test1290_iddfs_finds_no_route_back_to_the_source(t *testing.T) {
+	graph := NewLiveCapFab()
+	graph.AddCap(makeTestCapForGraph("media:a", "media:b", "a_to_b", "A to B"))
+	graph.AddCap(makeTestCapForGraph("media:b", "media:a", "b_to_a", "B to A"))
+
+	source, err := urn.NewMediaUrnFromString("media:a")
+	require.NoError(t, err)
+	b, err := urn.NewMediaUrnFromString("media:b")
+	require.NoError(t, err)
+	graph.SetBookends([]*urn.MediaUrn{source, b})
+
+	paths := admitted(graph.FindPathsToExactTarget(source, source, false, 5, 100))
+	assert.Empty(t, paths, "no loop-free route returns to the source")
+}
+
+// TEST1291: Loop-freedom holds over a sequence too: through a ForEach, text → integer → text gives no route from a sequence of text back to text.
+func Test1291_iddfs_finds_no_route_back_with_sequence(t *testing.T) {
 	graph := NewLiveCapFab()
 
-	// textable → integer
+	// text → integer
 	graph.AddCap(makeTestCapForGraph(
 		"media:enc=utf8",
 		"media:integer;numeric",
 		"coerce_to_int",
 		"Coerce to Integer",
 	))
-	// integer → textable
+	// integer → text
 	graph.AddCap(makeTestCapForGraph(
 		"media:integer;numeric",
 		"media:enc=utf8",
@@ -646,109 +663,44 @@ func Test1290_iddfs_finds_roundtrip_paths(t *testing.T) {
 
 	source, err := urn.NewMediaUrnFromString("media:enc=utf8")
 	require.NoError(t, err)
-	target, err := urn.NewMediaUrnFromString("media:enc=utf8")
-	require.NoError(t, err)
 
 	graph.SetBookends([]*urn.MediaUrn{source})
-	paths := admitted(graph.FindPathsToExactTarget(source, target, false, 5, 100))
-	require.NotEmpty(t, paths, "IDDFS must find round-trip paths (textable→integer→textable). Got 0 paths.")
-
-	// The shortest round-trip should be 2 steps
-	shortest := paths[0]
-	for _, p := range paths {
-		if p.TotalSteps < shortest.TotalSteps {
-			shortest = p
-		}
-	}
-	assert.Equal(t, 2, shortest.TotalSteps, "Shortest round-trip should be 2 steps (coerce + coerce back)")
+	paths := admitted(graph.FindPathsToExactTarget(source, source, true, 5, 100))
+	assert.Empty(t, paths, "no loop-free route returns to the source's own type")
 }
 
-// TEST1291: IDDFS round-trip paths are also found with is_sequence=true. The ForEach/Collect edges must not block round-trip discovery.
-func Test1291_iddfs_roundtrip_with_sequence(t *testing.T) {
+// TEST1292: Reachable targets and the path search agree on a cycle: from A in A→B→C→A, B and C are listed and found, and A neither.
+func Test1292_bfs_iddfs_agree_on_a_cycle(t *testing.T) {
 	graph := NewLiveCapFab()
-
-	// textable → integer
-	graph.AddCap(makeTestCapForGraph(
-		"media:enc=utf8",
-		"media:integer;numeric",
-		"coerce_to_int",
-		"Coerce to Integer",
-	))
-	// integer → textable
-	graph.AddCap(makeTestCapForGraph(
-		"media:integer;numeric",
-		"media:enc=utf8",
-		"coerce_to_text",
-		"Coerce to Text",
-	))
-
-	source, err := urn.NewMediaUrnFromString("media:enc=utf8")
-	require.NoError(t, err)
-	target, err := urn.NewMediaUrnFromString("media:enc=utf8")
-	require.NoError(t, err)
-
-	// With is_sequence=true, the path goes through ForEach first
-	graph.SetBookends([]*urn.MediaUrn{source})
-	paths := admitted(graph.FindPathsToExactTarget(source, target, true, 5, 100))
-	assert.NotEmpty(t, paths, "IDDFS must find round-trip paths even with is_sequence=true. Got 0 paths.")
-}
-
-// TEST1292: BFS and IDDFS agree that round-trip targets exist. If BFS says target X is reachable from source X, IDDFS must find at least one path.
-func Test1292_bfs_iddfs_roundtrip_consistency(t *testing.T) {
-	graph := NewLiveCapFab()
-
-	// Build a small graph: A→B, B→C, C→A. Its media are declared bookends so
-	// they are valid transmute sources/targets — GetReachableTargets filters
-	// its results down to bookends only (the production wiring populates them
-	// from the live media registry; tests do it explicitly via SetBookends).
 	graph.AddCap(makeTestCapForGraph("media:a", "media:b", "a_to_b", "A to B"))
 	graph.AddCap(makeTestCapForGraph("media:b", "media:c", "b_to_c", "B to C"))
 	graph.AddCap(makeTestCapForGraph("media:c", "media:a", "c_to_a", "C to A"))
 
-	var bookends []*urn.MediaUrn
-	for _, s := range []string{"media:a", "media:b", "media:c"} {
-		bookend, err := urn.NewMediaUrnFromString(s)
+	media := func(s string) *urn.MediaUrn {
+		u, err := urn.NewMediaUrnFromString(s)
 		require.NoError(t, err)
-		bookends = append(bookends, bookend)
+		return u
 	}
-	graph.SetBookends(bookends)
+	graph.SetBookends([]*urn.MediaUrn{media("media:a"), media("media:b"), media("media:c")})
 
-	source, err := urn.NewMediaUrnFromString("media:a")
-	require.NoError(t, err)
-
-	// BFS should find source as reachable (via A→B→C→A)
-	bfsTargets := admitted(graph.GetReachableTargets(source, false, 5))
-	bfsHasSelf := false
-	for _, tgt := range bfsTargets {
-		if tgt.MediaDef.IsEquivalent(source) {
-			bfsHasSelf = true
-			break
-		}
+	source := media("media:a")
+	var listed []string
+	for _, tgt := range admitted(graph.GetReachableTargets(source, false, 5)) {
+		listed = append(listed, tgt.MediaDef.String())
 	}
-	assert.True(t, bfsHasSelf, "BFS must find A reachable from A in cyclic graph")
+	sort.Strings(listed)
+	assert.Equal(t, []string{"media:b", "media:c"}, listed, "the source's own type is no target")
 
-	// IDDFS must also find paths
-	target, err := urn.NewMediaUrnFromString("media:a")
-	require.NoError(t, err)
-	iddfsPaths := admitted(graph.FindPathsToExactTarget(source, target, false, 5, 100))
-	require.NotEmpty(t, iddfsPaths,
-		"IDDFS must find round-trip paths when BFS says target is reachable. BFS found %d targets including self, IDDFS found 0 paths.",
-		len(bfsTargets))
-
-	// Shortest path should be 3 steps (A→B→C→A)
-	shortest := iddfsPaths[0]
-	for _, p := range iddfsPaths {
-		if p.TotalSteps < shortest.TotalSteps {
-			shortest = p
-		}
+	for _, target := range []*urn.MediaUrn{media("media:b"), media("media:c")} {
+		assert.NotEmpty(t, admitted(graph.FindPathsToExactTarget(source, target, false, 5, 100)), "a listed target has a route: %s", target)
 	}
-	assert.Equal(t, 3, shortest.TotalSteps)
+	assert.Empty(t, admitted(graph.FindPathsToExactTarget(source, source, false, 5, 100)))
 }
 
 // TEST7229: a node that may have several shapes ends on the bookends its
 // shapes are, read complete. A save that gives JSON which may or may not be a
-// list and may or may not be a record ends on the four JSON file types, each a
-// target of a route through it; a search for the JSON file type, which holds
+// list and may or may not be a record ends on the four JSON file types, and is
+// one target carrying all four; a search for the JSON file type, which holds
 // all four, finds the route, and one for the JSON record file does not, since
 // the save may give a list or a value. A node one of whose shapes is no file
 // type ends on none.
@@ -792,14 +744,11 @@ func Test7229_a_node_of_several_shapes_ends_on_each_bookend_it_may_be(t *testing
 	assert.True(t, graph.IsBookend(media(saved)))
 	assert.Equal(t, texts(files), texts(graph.EndsOn(media(saved))), "one bookend for each shape")
 
-	var targets []*urn.MediaUrn
-	for _, target := range admitted(graph.GetReachableTargets(source, false, 3)) {
-		assert.Equal(t, 1, target.MinPathLength, "%s is one save away", target.MediaDef)
-		targets = append(targets, target.MediaDef)
-	}
-	assert.Equal(t, texts(files), texts(sortedDistinctMediaUrns(targets)),
-		"every file type the save may give is a target")
-	assert.Len(t, targets, 4, "one target for each file type")
+	targets := admitted(graph.GetReachableTargets(source, false, 3))
+	require.Len(t, targets, 1, "the save's result is one target, however many file types it may be")
+	assert.True(t, targets[0].MediaDef.IsEquivalent(media(saved)), "the target is what the save gives")
+	assert.Equal(t, 1, targets[0].MinPathLength, "one save away")
+	assert.Equal(t, texts(files), texts(targets[0].Bookends), "it carries every file type it may be")
 
 	paths := admitted(graph.FindPathsToExactTarget(source, media(fileTexts[0]), false, 3, 10))
 	require.Len(t, paths, 1, "the route through the save")
@@ -1197,6 +1146,87 @@ func Test7276_a_route_that_may_give_more_than_was_asked_does_not_reach_it(t *tes
 	assert.Contains(t, titles, "Save as JSON Record")
 	assert.NotContains(t, titles, "Save as JSON",
 		"the generic save may write a list or a value, so it does not reach a JSON record file")
+}
+
+// TEST7428: A route may pass through a node inside the target before its end: with a → t1 and t1 → t2, both inside the target and both file types, the route to t1 and the route on to t2 are both found, the shorter first
+func Test7428_a_route_passes_through_a_node_inside_the_target(t *testing.T) {
+	media := func(s string) *urn.MediaUrn {
+		u, err := urn.NewMediaUrnFromString(s)
+		require.NoError(t, err)
+		return u
+	}
+	graph := NewLiveCapFab()
+	graph.AddCap(makeTestCapForGraph("media:a", "media:t;one", "a_to_t1", "A to T1"))
+	graph.AddCap(makeTestCapForGraph("media:t;one", "media:t;two", "t1_to_t2", "T1 to T2"))
+	graph.SetBookends([]*urn.MediaUrn{media("media:a"), media("media:t;one"), media("media:t;two")})
+
+	routes := admitted(graph.FindPathsToExactTarget(media("media:a"), media("media:t"), false, 4, 10))
+	require.Len(t, routes, 2, "both routes are found")
+	assert.True(t, routes[0].TargetMediaUrn.IsEquivalent(media("media:t;one")))
+	assert.Equal(t, 1, routes[0].CapStepCount)
+	assert.True(t, routes[1].TargetMediaUrn.IsEquivalent(media("media:t;two")))
+	assert.Equal(t, 2, routes[1].CapStepCount)
+}
+
+// TEST7429: What a source can become is one target per node: from a YAML record, the generic JSON save's result is listed once, carrying the four JSON file types it may be, and its route is not counted toward the JSON record file, which only the record save gives
+func Test7429_a_reached_node_is_one_target_carrying_its_bookends(t *testing.T) {
+	media := func(s string) *urn.MediaUrn {
+		u, err := urn.NewMediaUrnFromString(s)
+		require.NoError(t, err)
+		return u
+	}
+	graph := jsonSavesGraph(t)
+	source := media("media:enc=utf8;ext=yaml;fmt=yaml;record")
+	targets := admitted(graph.GetReachableTargets(source, false, 4))
+
+	saved := media("media:enc=utf8;ext=json;fmt=json;?list;?record")
+	recordFile := media("media:enc=utf8;ext=json;fmt=json;record")
+	var generic, record []ReachableTargetInfo
+	for _, target := range targets {
+		if target.MediaDef.IsEquivalent(saved) {
+			generic = append(generic, target)
+		}
+		if target.MediaDef.IsEquivalent(recordFile) {
+			record = append(record, target)
+		}
+		assert.False(t, target.MediaDef.IsEquivalent(source), "the source's own type is no target")
+	}
+	require.Len(t, generic, 1, "the generic save's result is listed once")
+	files := sortedDistinctMediaUrns([]*urn.MediaUrn{
+		media("media:enc=utf8;ext=json;fmt=json"),
+		media("media:enc=utf8;ext=json;fmt=json;list"),
+		recordFile,
+		media("media:enc=utf8;ext=json;fmt=json;list;record"),
+	})
+	var bookendTexts, fileTexts []string
+	for _, b := range generic[0].Bookends {
+		bookendTexts = append(bookendTexts, b.String())
+	}
+	for _, f := range files {
+		fileTexts = append(fileTexts, f.String())
+	}
+	assert.Equal(t, fileTexts, bookendTexts, "with every JSON file type it may be")
+	require.Len(t, record, 1, "the record save's result is its own target")
+	assert.Equal(t, 1, record[0].PathCount, "only the record save's route reaches it")
+}
+
+// TEST7430: A route ends on a file type, whatever its target: from a YAML record to JSON content (media:enc=utf8;fmt=json), every route found ends in a save, giving a JSON file type, and none ends on the JSON record content the conversion gives, which no file holds
+func Test7430_a_route_to_content_ends_in_a_save(t *testing.T) {
+	media := func(s string) *urn.MediaUrn {
+		u, err := urn.NewMediaUrnFromString(s)
+		require.NoError(t, err)
+		return u
+	}
+	graph := jsonSavesGraph(t)
+	source := media("media:enc=utf8;ext=yaml;fmt=yaml;record")
+	routes := admitted(graph.FindPathsToExactTarget(source, media("media:enc=utf8;fmt=json"), false, 4, 50))
+	require.NotEmpty(t, routes, "the saves of the converted JSON reach the target")
+	content := media("media:enc=utf8;fmt=json;record;!ext")
+	for _, route := range routes {
+		assert.True(t, graph.IsBookend(route.TargetMediaUrn), "%s ends on a file type: %s", route.Description, route.TargetMediaUrn)
+		assert.True(t, strings.HasPrefix(route.Steps[len(route.Steps)-1].Title(), "Save as JSON"), "%s ends in a save", route.Description)
+		assert.False(t, route.TargetMediaUrn.IsEquivalent(content), "no route ends on JSON content no file holds")
+	}
 }
 
 // TEST1293: IDDFS round-trip does not produce paths with 0 cap steps. Identity-only round trips (no real transformation) must be excluded.
