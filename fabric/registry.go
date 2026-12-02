@@ -477,11 +477,26 @@ type FabricRegistry struct {
 	// pair via the manifest before fetching.
 	manifestVersion uint32
 	manifest        *media.Manifest
-	// manifestPath is the cached manifest file manifest was read from: the
-	// file types it names are kept beside it (fileTypesOf). Empty for a
-	// manifest made in memory, and once a test helper has changed manifest's
-	// media.
+	// manifestPath is the cached manifest file manifest was read from: its
+	// media index is kept beside it (mediaIndexOf). Empty for a manifest made
+	// in memory, and once a test helper has changed manifest's media.
 	manifestPath string
+	// mediaIndex is manifest's media index (its file types and its live
+	// feeds), once it has been read: it is read once for the manifest this
+	// registry is pinned at, and forgotten only when a test helper changes
+	// that manifest's media. nil until then.
+	mediaIndex *MediaIndex
+	// mediaChanges counts the test helpers' changes of manifest's media, so a
+	// media index read from a manifest that changed while it was read is not
+	// kept as the manifest's.
+	mediaChanges uint64
+	// mediaIndexReads is how many times mediaIndex was read from the
+	// manifest: what a test counts to tell that the manifest's media are read
+	// once.
+	mediaIndexReads int
+	// mediaIndexLoading is held while the media index is read, so it is read
+	// once.
+	mediaIndexLoading sync.Mutex
 
 	// fetchFailures keeps what the last failed fetch of each definition came
 	// to, until a fetch of it succeeds. A synchronous lookup says this rather
@@ -1912,25 +1927,22 @@ type LiveSourceDef struct {
 // LiveSourceDefs is every live media definition the pinned manifest
 // declares, with the content its feed delivers, in URN order. They are
 // enumerated from the manifest's media listing, never the cache alone: no cap
-// names a live reference, so nothing warms the cache with one. Each is had
-// with GetMediaDef, which fetches what is not cached. A live definition with
-// no `metadata.content`, or one that is no media URN, is a fabric defect and
-// an error naming it.
+// names a live reference, so nothing warms the cache with one. The listing is
+// read through the manifest's media index, read once for the manifest
+// (loadMediaIndex): asking again parses none of the manifest's media URNs.
+// Each is had with GetMediaDef, which fetches what is not cached. A live
+// definition with no `metadata.content`, or one that is no media URN, is a
+// fabric defect and an error naming it, and so is a manifest entry that is no
+// media URN.
 // Matches Rust: FabricRegistry::live_source_defs
 func (r *FabricRegistry) LiveSourceDefs() ([]LiveSourceDef, error) {
-	r.mu.RLock()
-	var liveUrns []string
-	for key := range r.manifest.Media {
-		mediaUrn, err := urn.NewMediaUrnFromString(key)
-		if err == nil && mediaUrn.IsLiveFeed() {
-			liveUrns = append(liveUrns, key)
-		}
+	index, err := r.loadMediaIndex()
+	if err != nil {
+		return nil, err
 	}
-	r.mu.RUnlock()
-	sort.Strings(liveUrns)
-	defs := make([]LiveSourceDef, 0, len(liveUrns))
-	for _, liveUrn := range liveUrns {
-		spec, err := r.GetMediaDef(liveUrn)
+	defs := make([]LiveSourceDef, 0, len(index.LiveFeeds))
+	for _, live := range index.LiveFeeds {
+		spec, err := r.GetMediaDef(live.urn)
 		if err != nil {
 			return nil, err
 		}
@@ -1996,24 +2008,18 @@ func (r *FabricRegistry) fileMediaIndex() (map[string][]media.StoredMediaDef, er
 		return index, nil
 	}
 
-	// What the manifest names, taken as it stands now: the file types are
-	// worked out (or read back) without holding the registry.
-	r.mu.RLock()
-	cacheDir := r.cacheDir
-	manifestPath := r.manifestPath
-	manifestVersion := r.manifestVersion
-	snapshot := &media.Manifest{Version: r.manifest.Version, Media: maps.Clone(r.manifest.Media)}
-	r.mu.RUnlock()
-
-	fileTypes, err := fileTypesOf(cacheDir, manifestPath, snapshot)
+	mediaIndex, err := r.loadMediaIndex()
 	if err != nil {
 		return nil, err
 	}
-
-	defs := make([]media.StoredMediaDef, 0, len(fileTypes))
-	var missing []fileType
 	r.mu.RLock()
-	for _, ft := range fileTypes {
+	manifestVersion := r.manifestVersion
+	r.mu.RUnlock()
+
+	defs := make([]media.StoredMediaDef, 0, len(mediaIndex.FileTypes))
+	var missing []pinnedMedia
+	r.mu.RLock()
+	for _, ft := range mediaIndex.FileTypes {
 		if def, ok := r.cachedSpecs[ft.urn]; ok {
 			defs = append(defs, def)
 		} else {
@@ -2032,7 +2038,7 @@ func (r *FabricRegistry) fileMediaIndex() (map[string][]media.StoredMediaDef, er
 	var fetches sync.WaitGroup
 	for _, ft := range missing {
 		fetches.Add(1)
-		go func(ft fileType) {
+		go func(ft pinnedMedia) {
 			defer fetches.Done()
 			gate <- struct{}{}
 			defer func() { <-gate }()
@@ -2080,116 +2086,201 @@ func (r *FabricRegistry) fileMediaIndex() (map[string][]media.StoredMediaDef, er
 	return index, nil
 }
 
-// fileType is one media definition of a manifest that is a file type: its
-// URN, as the manifest names it, and its pinned defver. Kept on disk as the
-// pair `[urn, defver]`.
-type fileType struct {
+// loadMediaIndex is the pinned manifest's media index (MediaIndex): read from
+// it the first time it is asked for (mediaIndexOf, which keeps it beside the
+// manifest file), and from memory after, so the manifest's media URNs are not
+// parsed again however often the file types or live feeds are asked for. The
+// manifest is read as it stands, without holding the registry. A manifest
+// entry that is no media URN, and a kept index that cannot be read, are the
+// errors naming them. Matches Rust: FabricRegistry::media_index
+func (r *FabricRegistry) loadMediaIndex() (*MediaIndex, error) {
+	r.mediaIndexLoading.Lock()
+	defer r.mediaIndexLoading.Unlock()
+	r.mu.Lock()
+	if r.mediaIndex != nil {
+		index := r.mediaIndex
+		r.mu.Unlock()
+		return index, nil
+	}
+	r.mediaIndexReads++
+	cacheDir := r.cacheDir
+	manifestPath := r.manifestPath
+	changes := r.mediaChanges
+	snapshot := &media.Manifest{Version: r.manifest.Version, Media: maps.Clone(r.manifest.Media)}
+	r.mu.Unlock()
+
+	index, err := mediaIndexOf(cacheDir, manifestPath, snapshot)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	if r.mediaChanges == changes {
+		r.mediaIndex = index
+	}
+	r.mu.Unlock()
+	return index, nil
+}
+
+// MediaIndexReadsForTest is how many times the manifest's media index was read
+// from the manifest (test helper).
+func (r *FabricRegistry) MediaIndexReadsForTest() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.mediaIndexReads
+}
+
+// manifestMediaChanged is called by a test helper that changed the pinned
+// manifest's media, with r.mu held: the manifest is no longer the file it was
+// read from, and what was read from its media (the media index and the file
+// media loaded by it) is no longer its own.
+func (r *FabricRegistry) manifestMediaChanged() {
+	r.manifestPath = ""
+	r.mediaChanges++
+	r.mediaIndex = nil
+	r.fileMedia = nil
+}
+
+// pinnedMedia is one media definition of a manifest: its URN, as the manifest
+// names it, and its pinned defver. Kept on disk as the pair `[urn, defver]`.
+type pinnedMedia struct {
 	urn    string
 	defver uint32
 }
 
-// MarshalJSON writes a file type as the pair `[urn, defver]`.
-func (f fileType) MarshalJSON() ([]byte, error) {
-	return json.Marshal([]any{f.urn, f.defver})
+// MarshalJSON writes a pinned media definition as the pair `[urn, defver]`.
+func (p pinnedMedia) MarshalJSON() ([]byte, error) {
+	return json.Marshal([]any{p.urn, p.defver})
 }
 
-// UnmarshalJSON reads a file type from the pair `[urn, defver]`; anything else
-// is an error saying what it is not.
-func (f *fileType) UnmarshalJSON(data []byte) error {
+// UnmarshalJSON reads a pinned media definition from the pair `[urn, defver]`;
+// anything else is an error saying what it is not.
+func (p *pinnedMedia) UnmarshalJSON(data []byte) error {
 	var pair []json.RawMessage
 	if err := json.Unmarshal(data, &pair); err != nil {
-		return fmt.Errorf("a file type is a [urn, defver] pair: %w", err)
+		return fmt.Errorf("a media index entry is a [urn, defver] pair: %w", err)
 	}
 	if len(pair) != 2 {
-		return fmt.Errorf("a file type is a [urn, defver] pair, and this one has %d members", len(pair))
+		return fmt.Errorf("a media index entry is a [urn, defver] pair, and this one has %d members", len(pair))
 	}
-	if err := json.Unmarshal(pair[0], &f.urn); err != nil {
-		return fmt.Errorf("a file type's urn is a string: %w", err)
+	if err := json.Unmarshal(pair[0], &p.urn); err != nil {
+		return fmt.Errorf("a media index entry's urn is a string: %w", err)
 	}
-	if err := json.Unmarshal(pair[1], &f.defver); err != nil {
-		return fmt.Errorf("the file type '%s' has no valid defver: %w", f.urn, err)
+	if err := json.Unmarshal(pair[1], &p.defver); err != nil {
+		return fmt.Errorf("the media index entry '%s' has no valid defver: %w", p.urn, err)
 	}
 	return nil
 }
 
-// deriveFileTypes is the media definitions of manifest that are file types:
-// those whose URN carries the `ext=` file-type tag, each with its pinned
-// defver, in URN order. A manifest entry that is no media URN is an error
-// naming it. Matches Rust: fn derive_file_types
-func deriveFileTypes(manifest *media.Manifest) ([]fileType, error) {
-	fileTypes := make([]fileType, 0)
+// MediaIndex is what the media definitions of a manifest are, worked out from
+// their URNs, each a definition's URN with its pinned defver, in URN order:
+//
+//   - FileTypes are the definitions whose URN carries the `ext=` file-type tag.
+//     A definition is a file type when it lists extensions, and every
+//     definition that lists extensions carries an `ext` value, so reading only
+//     these drops none.
+//   - LiveFeeds are the definitions in the live reference family, whose URN
+//     carries the `live` marker (urn.MediaUrn.IsLiveFeed). No cap names them,
+//     so only the manifest can say which they are.
+//
+// Matches Rust: struct MediaIndex
+type MediaIndex struct {
+	FileTypes []pinnedMedia
+	LiveFeeds []pinnedMedia
+}
+
+// sortPinned orders pinned media definitions by URN, then defver.
+func sortPinned(pinned []pinnedMedia) {
+	sort.Slice(pinned, func(i, j int) bool {
+		if pinned[i].urn != pinned[j].urn {
+			return pinned[i].urn < pinned[j].urn
+		}
+		return pinned[i].defver < pinned[j].defver
+	})
+}
+
+// deriveMediaIndex is the MediaIndex of manifest, worked out by parsing every
+// media URN it names, once each. A manifest entry that is no media URN is an
+// error naming it: neither list could be told without it.
+// Matches Rust: fn derive_media_index
+func deriveMediaIndex(manifest *media.Manifest) (*MediaIndex, error) {
+	index := &MediaIndex{FileTypes: make([]pinnedMedia, 0), LiveFeeds: make([]pinnedMedia, 0)}
 	for entry, defver := range manifest.Media {
 		parsed, err := urn.NewMediaUrnFromString(entry)
 		if err != nil {
-			return nil, errf(ErrFileTypes,
+			return nil, errf(ErrParse,
 				"manifest v%d names '%s' as a media definition, and it is no media URN: %v",
 				manifest.Version, entry, err)
 		}
 		if parsed.HasTag("ext") {
-			fileTypes = append(fileTypes, fileType{urn: entry, defver: defver})
+			index.FileTypes = append(index.FileTypes, pinnedMedia{urn: entry, defver: defver})
+		}
+		if parsed.IsLiveFeed() {
+			index.LiveFeeds = append(index.LiveFeeds, pinnedMedia{urn: entry, defver: defver})
 		}
 	}
-	sort.Slice(fileTypes, func(i, j int) bool {
-		if fileTypes[i].urn != fileTypes[j].urn {
-			return fileTypes[i].urn < fileTypes[j].urn
-		}
-		return fileTypes[i].defver < fileTypes[j].defver
-	})
-	return fileTypes, nil
+	sortPinned(index.FileTypes)
+	sortPinned(index.LiveFeeds)
+	return index, nil
 }
 
-// keptFileTypes is the file types a manifest names, as they are kept beside
-// it (fileTypesFile): worked out from the manifest file whose bytes hash to
-// ManifestSha256. Matches Rust: struct KeptFileTypes
-type keptFileTypes struct {
-	ManifestSha256 string     `json:"manifest_sha256"`
-	FileTypes      []fileType `json:"file_types"`
+// keptMediaIndex is the media index of a manifest, as it is kept beside it
+// (mediaIndexFile): worked out from the manifest file whose bytes hash to
+// ManifestSha256. Matches Rust: struct KeptMediaIndex
+type keptMediaIndex struct {
+	ManifestSha256 string        `json:"manifest_sha256"`
+	FileTypes      []pinnedMedia `json:"file_types"`
+	LiveFeeds      []pinnedMedia `json:"live_feeds"`
 }
 
-// fileTypesOf is the file types of manifest, in the cache folder cacheDir of
-// its version. manifestPath is the cached manifest file manifest was read
-// from, empty for a manifest made in memory.
+// mediaIndexOf is the media index of manifest (MediaIndex), in the cache
+// folder cacheDir of its version. manifestPath is the cached manifest file
+// manifest was read from, empty for a manifest made in memory.
 //
-// Working them out parses every media URN the manifest names (32,890 in
-// manifest 13), which a command that reads a file would otherwise pay on every
-// run. So they are kept beside the manifest file, with the hash of its bytes,
-// and read back while that file is unchanged; a manifest fetched again has
-// other bytes and its file types are worked out afresh. Kept file types that
-// cannot be read are an error naming their file. A manifest with no file keeps
-// nothing. Matches Rust: fn file_types_of
-func fileTypesOf(cacheDir, manifestPath string, manifest *media.Manifest) ([]fileType, error) {
+// Working it out parses every media URN the manifest names (32,933 in
+// manifest 19), which a command that reads a file or plans from a live feed
+// would otherwise pay on every run. So it is kept beside the manifest file,
+// with the hash of its bytes, and read back while that file is unchanged; a
+// manifest fetched again has other bytes and its index is worked out afresh.
+// A kept index that cannot be read, or lacks one of its fields, is an error
+// naming its file. A manifest with no file keeps nothing.
+// Matches Rust: fn media_index_of
+func mediaIndexOf(cacheDir, manifestPath string, manifest *media.Manifest) (*MediaIndex, error) {
 	if manifestPath == "" {
-		return deriveFileTypes(manifest)
+		return deriveMediaIndex(manifest)
 	}
 	bytes, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return nil, errf(ErrCache, "the cached manifest %s cannot be read: %v", manifestPath, err)
 	}
 	manifestSha256 := fmt.Sprintf("%x", sha256.Sum256(bytes))
-	keptPath := filepath.Join(cacheDir, fileTypesFile)
-	kept, err := readEntry[keptFileTypes](keptPath, "file types")
+	keptPath := filepath.Join(cacheDir, mediaIndexFile)
+	kept, err := readEntry[keptMediaIndex](keptPath, "media index")
 	if err != nil {
 		return nil, err
 	}
 	if kept != nil {
 		if kept.ManifestSha256 == "" {
-			return nil, corrupt(keptPath, "file types", "it names no manifest_sha256")
+			return nil, corrupt(keptPath, "media index", "it names no manifest_sha256")
 		}
 		if kept.FileTypes == nil {
-			return nil, corrupt(keptPath, "file types", "it lists no file_types")
+			return nil, corrupt(keptPath, "media index", "it lists no file_types")
+		}
+		if kept.LiveFeeds == nil {
+			return nil, corrupt(keptPath, "media index", "it lists no live_feeds")
 		}
 		if kept.ManifestSha256 == manifestSha256 {
-			return kept.FileTypes, nil
+			return &MediaIndex{FileTypes: kept.FileTypes, LiveFeeds: kept.LiveFeeds}, nil
 		}
 	}
-	fileTypes, err := deriveFileTypes(manifest)
+	index, err := deriveMediaIndex(manifest)
 	if err != nil {
 		return nil, err
 	}
-	if err := storeEntry(keptPath, keptFileTypes{ManifestSha256: manifestSha256, FileTypes: fileTypes}, "file types"); err != nil {
+	entry := keptMediaIndex{ManifestSha256: manifestSha256, FileTypes: index.FileTypes, LiveFeeds: index.LiveFeeds}
+	if err := storeEntry(keptPath, entry, "media index"); err != nil {
 		return nil, err
 	}
-	return fileTypes, nil
+	return index, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -2615,7 +2706,7 @@ func (r *FabricRegistry) AddSpec(spec media.StoredMediaDef) error {
 	}
 	r.cachedSpecs[normalized] = spec
 	r.manifest.Media[normalized] = spec.Version
-	r.manifestPath = ""
+	r.manifestMediaChanged()
 	return nil
 }
 
@@ -2630,7 +2721,7 @@ func (r *FabricRegistry) PinMediaDefForTest(mediaURN string, defver uint32) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.manifest.Media[normalized] = defver
-	r.manifestPath = ""
+	r.manifestMediaChanged()
 }
 
 // PinAliasForTest names an alias in the pinned manifest at defver without
