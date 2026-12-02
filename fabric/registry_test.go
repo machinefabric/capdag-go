@@ -1679,81 +1679,205 @@ func Test1993_clearing_empties_one_version_and_removes_the_old_shared_folders(t 
 	assert.FileExists(t, filepath.Join(registryDir, "charter.json"), "the charter stays")
 }
 
-// keptManifest is a manifest at 13 naming a file type and a content-only JSON
-// record, kept in cacheDir as a fetched manifest is, and the file it is kept
-// in.
+// mediaIndexLibraries are the capdag libraries whose written media index of
+// the fixture manifest is in testdata/media_index, by name.
+var mediaIndexLibraries = []string{"rs", "go", "py", "objc"}
+
+// mediaIndexFixture is a file of testdata/media_index: the manifest file every
+// capdag library's media index fixture was written for (manifest 13, naming a
+// file type, two live feeds and a content-only JSON record), or the index one
+// library wrote for it.
+func mediaIndexFixture(t *testing.T, name string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "media_index", name))
+	require.NoError(t, err)
+	return data
+}
+
+// keptManifest is the fixture manifest, kept in cacheDir as a fetched manifest
+// is, as read from there, and the file it is kept in.
 func keptManifest(t *testing.T, cacheDir string) (*media.Manifest, string) {
 	t.Helper()
 	require.NoError(t, os.MkdirAll(cacheDir, 0o755))
-	manifest := media.EmptyManifest(13)
-	manifest.Media["media:enc=utf8;ext=csv;fmt=csv;list;record"] = 2
-	manifest.Media["media:download-result;enc=utf8;fmt=json;record"] = 1
+	body := mediaIndexFixture(t, "manifest.json")
 	file := filepath.Join(cacheDir, manifestFile)
-	body, err := json.Marshal(manifest)
-	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(file, body, 0o644))
-	return manifest, file
+	var manifest media.Manifest
+	require.NoError(t, json.Unmarshal(body, &manifest))
+	return &manifest, file
 }
 
-// TEST7186: the file types a manifest names are worked out once and kept
-// beside it, in its version's folder; read back while that manifest file is
-// unchanged, its media URNs are not parsed again; a manifest file that changed
-// (fetched again) is read afresh; a manifest made in memory, with no file,
-// leaves nothing behind
-func Test7186_file_types_are_kept_beside_the_manifest_they_were_read_from(t *testing.T) {
+// keptManifestIndex is the media index of the fixture manifest.
+func keptManifestIndex() *MediaIndex {
+	return &MediaIndex{
+		FileTypes: []pinnedMedia{{urn: "media:enc=utf8;ext=csv;fmt=csv;list;record", defver: 2}},
+		LiveFeeds: []pinnedMedia{
+			{urn: "media:audio;live;microphone", defver: 1},
+			{urn: "media:live;market-quotes", defver: 3},
+		},
+	}
+}
+
+// withMedia is manifest with one more media entry.
+func withMedia(manifest *media.Manifest, entry string, defver uint32) *media.Manifest {
+	more := media.EmptyManifest(manifest.Version)
+	for name, pinned := range manifest.Media {
+		more.Media[name] = pinned
+	}
+	more.Media[entry] = defver
+	return more
+}
+
+// TEST7186: the media index of a manifest (its file types and its live feeds)
+// is worked out once and kept beside it, in its version's folder; read back
+// while that manifest file is unchanged, its media URNs are not parsed again; a
+// manifest file that changed (fetched again) is read afresh and its index
+// replaced; a manifest made in memory, with no file, leaves nothing behind;
+// the file types an older release kept are neither read nor removed
+func Test7186_the_media_index_is_kept_beside_the_manifest_it_was_read_from(t *testing.T) {
 	cacheDir := versionDir(t.TempDir(), 13)
 	manifest, file := keptManifest(t, cacheDir)
-	indexFile := filepath.Join(cacheDir, fileTypesFile)
-	csv := []fileType{{urn: "media:enc=utf8;ext=csv;fmt=csv;list;record", defver: 2}}
+	indexFile := filepath.Join(cacheDir, mediaIndexFile)
+	older := filepath.Join(cacheDir, "file_types.json")
+	require.NoError(t, os.WriteFile(older, []byte("an older release's file types"), 0o644))
 
-	got, err := fileTypesOf(cacheDir, file, manifest)
+	got, err := mediaIndexOf(cacheDir, file, manifest)
 	require.NoError(t, err)
-	assert.Equal(t, csv, got)
-	assert.FileExists(t, indexFile, "the file types are kept beside the manifest")
+	assert.Equal(t, keptManifestIndex(), got)
+	assert.FileExists(t, indexFile, "the media index is kept beside the manifest")
 
 	// The same manifest file, with an entry that is no media URN in the
 	// manifest held in memory: the kept answer is given, so no URN of the
 	// manifest was parsed.
-	unparsable := media.EmptyManifest(13)
-	for entry, defver := range manifest.Media {
-		unparsable.Media[entry] = defver
-	}
-	unparsable.Media["not a media urn"] = 1
-	got, err = fileTypesOf(cacheDir, file, unparsable)
+	unparsable := withMedia(manifest, "not a media urn", 1)
+	got, err = mediaIndexOf(cacheDir, file, unparsable)
 	require.NoError(t, err)
-	assert.Equal(t, csv, got)
+	assert.Equal(t, keptManifestIndex(), got)
 
-	// The manifest file changed: the kept file types are not its own.
-	body, err := json.Marshal(unparsable)
+	// The manifest file changed: the kept index is not its own, and is worked
+	// out again and replaced.
+	more := withMedia(manifest, "media:live;random-numbers", 4)
+	body, err := json.Marshal(more)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(file, body, 0o644))
-	_, err = fileTypesOf(cacheDir, file, unparsable)
+	got, err = mediaIndexOf(cacheDir, file, more)
+	require.NoError(t, err, "read afresh")
+	assert.Len(t, got.LiveFeeds, 3)
+	var kept map[string]any
+	require.NoError(t, json.Unmarshal(mediaIndexFileBytes(t, indexFile), &kept))
+	assert.Len(t, kept["live_feeds"], 3, "the kept index is replaced")
+	body, err = json.Marshal(unparsable)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(file, body, 0o644))
+	_, err = mediaIndexOf(cacheDir, file, unparsable)
 	require.Error(t, err, "a manifest file that changed is read afresh")
-	assert.Equal(t, ErrFileTypes, kindOf(err), "%v", err)
+	assert.Equal(t, ErrParse, kindOf(err), "%v", err)
 	assert.Contains(t, err.Error(), "'not a media urn'")
+	assert.Equal(t, "an older release's file types", string(mediaIndexFileBytes(t, older)), "left alone")
 
 	memoryDir := versionDir(t.TempDir(), 13)
 	require.NoError(t, os.MkdirAll(memoryDir, 0o755))
-	got, err = fileTypesOf(memoryDir, "", manifest)
+	got, err = mediaIndexOf(memoryDir, "", manifest)
 	require.NoError(t, err)
-	assert.Equal(t, csv, got)
-	assert.NoFileExists(t, filepath.Join(memoryDir, fileTypesFile), "nothing is kept for a manifest with no file")
+	assert.Equal(t, keptManifestIndex(), got)
+	assert.NoFileExists(t, filepath.Join(memoryDir, mediaIndexFile), "nothing is kept for a manifest with no file")
 }
 
-// TEST7187: kept file types that cannot be read are an error naming their
-// file, never worked out again in silence
-func Test7187_corrupt_kept_file_types_are_an_error_naming_the_file(t *testing.T) {
+// mediaIndexFileBytes is the content of the file at path.
+func mediaIndexFileBytes(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	return data
+}
+
+// TEST7187: a kept media index that cannot be read is an error naming its
+// file, never worked out again in silence: one that does not parse, and one
+// that lacks a field (as the file types an older release kept do)
+func Test7187_a_corrupt_kept_media_index_is_an_error_naming_the_file(t *testing.T) {
 	cacheDir := versionDir(t.TempDir(), 13)
 	manifest, file := keptManifest(t, cacheDir)
-	indexFile := filepath.Join(cacheDir, fileTypesFile)
-	require.NoError(t, os.WriteFile(indexFile, []byte(`{"manifest_sha256": "ab`), 0o644))
+	indexFile := filepath.Join(cacheDir, mediaIndexFile)
+	var written map[string]any
+	require.NoError(t, json.Unmarshal(mediaIndexFixture(t, "rs.json"), &written))
+	lacking, err := json.Marshal(map[string]any{"manifest_sha256": written["manifest_sha256"], "file_types": []any{}})
+	require.NoError(t, err)
+	for _, corrupt := range []string{`{"manifest_sha256": "ab`, string(lacking)} {
+		require.NoError(t, os.WriteFile(indexFile, []byte(corrupt), 0o644))
+		_, err := mediaIndexOf(cacheDir, file, manifest)
+		require.Error(t, err, "a corrupt file is an error")
+		assert.Equal(t, ErrCache, kindOf(err), "%v", err)
+		assert.Contains(t, err.Error(), indexFile, "names the file")
+		assert.Contains(t, err.Error(), "corrupt")
+		assert.Equal(t, corrupt, string(mediaIndexFileBytes(t, indexFile)), "the file is left for whoever reads the error")
+	}
+}
 
-	_, err := fileTypesOf(cacheDir, file, manifest)
-	require.Error(t, err, "a corrupt file is an error")
-	assert.Equal(t, ErrCache, kindOf(err), "%v", err)
-	assert.Contains(t, err.Error(), indexFile, "names the file")
-	assert.Contains(t, err.Error(), "corrupt")
-	assert.FileExists(t, indexFile, "the file is left for whoever reads the error")
+// TEST7405: every capdag library reads the media index any of them wrote: each
+// one's index of the fixture manifest is read back, not worked out again, and
+// gives the same file types and live feeds; and the index this library writes
+// is the one its fixture holds, byte for byte
+func Test7405_every_library_reads_the_media_index_any_of_them_wrote(t *testing.T) {
+	for _, library := range mediaIndexLibraries {
+		cacheDir := versionDir(t.TempDir(), 13)
+		manifest, file := keptManifest(t, cacheDir)
+		require.NoError(t, os.WriteFile(filepath.Join(cacheDir, mediaIndexFile), mediaIndexFixture(t, library+".json"), 0o644))
+		// An entry that is no media URN in the manifest held in memory: only
+		// an index read back answers.
+		got, err := mediaIndexOf(cacheDir, file, withMedia(manifest, "not a media urn", 1))
+		require.NoError(t, err, "the index %s wrote is read", library)
+		assert.Equal(t, keptManifestIndex(), got, "the index %s wrote", library)
+	}
+
+	cacheDir := versionDir(t.TempDir(), 13)
+	manifest, file := keptManifest(t, cacheDir)
+	_, err := mediaIndexOf(cacheDir, file, manifest)
+	require.NoError(t, err)
+	assert.Equal(t, string(mediaIndexFixture(t, "go.json")),
+		string(mediaIndexFileBytes(t, filepath.Join(cacheDir, mediaIndexFile))),
+		"the Go library writes the index its fixture holds")
+}
+
+// TEST7404: the media of the pinned manifest are read once to tell its live
+// feeds and its file types: asking for the live feeds and the file types
+// again, any number of times, reads none of them again. A manifest whose media
+// changed is read again, once, and answers with its new feed.
+func Test7404_the_live_feeds_of_a_manifest_are_read_from_it_once(t *testing.T) {
+	registry := NewForTest()
+	feed := func(mediaURN, content string) media.StoredMediaDef {
+		return media.StoredMediaDef{
+			Urn:       mediaURN,
+			Version:   1,
+			MediaType: "application/x-live-feed-reference",
+			Title:     mediaURN + " feed",
+			Metadata:  map[string]any{"content": content},
+		}
+	}
+	content := func(mediaURN string, extensions ...string) media.StoredMediaDef {
+		return media.StoredMediaDef{Urn: mediaURN, Version: 1, MediaType: "audio/x-raw", Title: mediaURN, Extensions: extensions}
+	}
+	require.NoError(t, registry.AddSpec(feed("media:audio;live;microphone", "media:audio;audio-frames;pcm")))
+	require.NoError(t, registry.AddSpec(content("media:audio;audio-frames;pcm")))
+	require.NoError(t, registry.AddSpec(content("media:enc=utf8;ext=csv;fmt=csv;list;record", "csv")))
+	assert.Equal(t, 0, registry.MediaIndexReadsForTest(), "nothing has asked yet")
+
+	for range 5 {
+		defs, err := registry.LiveSourceDefs()
+		require.NoError(t, err)
+		assert.Len(t, defs, 1)
+		bookends, err := registry.FileTypeBookends()
+		require.NoError(t, err)
+		assert.Len(t, bookends, 1)
+	}
+	assert.Equal(t, 1, registry.MediaIndexReadsForTest(), "the manifest's media are read once")
+
+	require.NoError(t, registry.AddSpec(feed("media:live;market-quotes", "media:audio;audio-frames;pcm")))
+	for range 5 {
+		defs, err := registry.LiveSourceDefs()
+		require.NoError(t, err)
+		assert.Len(t, defs, 2, "the new feed is the manifest's")
+	}
+	assert.Equal(t, 2, registry.MediaIndexReadsForTest(), "a manifest whose media changed is read again, once")
 }
 
 func seededAlias(name string) media.StoredAlias {
