@@ -1237,3 +1237,21 @@ func Test1983_TheDefaultModelIsTheModelSpecArgumentsDefault(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, spec, "a stored default is not the cap's")
 }
+
+// TEST7280: RULE13 holds each alias as written: one with an upper-case letter,
+// ASCII or not, is refused naming it, never lowered
+func Test7280_alias_with_upper_case_letter_refused(t *testing.T) {
+	body := func(alias string) []byte {
+		return []byte(`{"urn":"cap:effect=none","title":"Identity","aliases":["` + alias + `"]}`)
+	}
+	for _, alias := range []string{"JSONDoc", "Kind"} {
+		var c Cap
+		err := json.Unmarshal(body(alias), &c)
+		require.Error(t, err, "an alias with an upper-case letter is refused")
+		assert.Contains(t, err.Error(),
+			"RULE13: Capability 'cap:effect=none' has alias '"+alias+"', which is not lowercase [a-z0-9._-]+")
+	}
+	var c Cap
+	require.NoError(t, json.Unmarshal(body("json-doc"), &c), "a lowercase alias parses")
+	assert.Equal(t, []string{"json-doc"}, c.Aliases)
+}

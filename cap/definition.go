@@ -1285,6 +1285,21 @@ func (c *Cap) MarshalJSON() ([]byte, error) {
 	return json.Marshal(capData)
 }
 
+// isLowercaseAliasName is RULE13's test of one alias as written: non-empty, and
+// holding only a-z, 0-9, '.', '_' and '-'. An alias is a name, not a tagged URN,
+// and is never lowered, so one with an upper-case letter fails.
+func isLowercaseAliasName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, r := range name {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 // UnmarshalJSON implements custom JSON unmarshaling
 func (c *Cap) UnmarshalJSON(data []byte) error {
 	var raw map[string]any
@@ -1343,6 +1358,12 @@ func (c *Cap) UnmarshalJSON(data []byte) error {
 	}
 	if len(c.Aliases) == 0 {
 		return fmt.Errorf("cap %q must declare at least one alias (the 'aliases' field is required and non-empty)", c.Urn.ToString())
+	}
+	// RULE13: each alias is a name as written, never lowered.
+	for _, alias := range c.Aliases {
+		if !isLowercaseAliasName(alias) {
+			return fmt.Errorf("RULE13: Capability '%s' has alias '%s', which is not lowercase [a-z0-9._-]+", c.Urn.ToString(), alias)
+		}
 	}
 
 	// Abstract flag (optional; absent => false).
