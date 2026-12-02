@@ -2724,6 +2724,28 @@ func (r *FabricRegistry) PinMediaDefForTest(mediaURN string, defver uint32) {
 	r.manifestMediaChanged()
 }
 
+// PinCapForTest names a cap in the pinned manifest at defver without caching
+// it, so a lookup of it goes to the registry (test helper).
+func (r *FabricRegistry) PinCapForTest(capURN string, defver uint32) {
+	normalized, err := NormalizeCapURN(capURN)
+	if err != nil {
+		panic(fmt.Sprintf("a test cap URN parses: %v", err))
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.manifest.Caps[normalized] = defver
+}
+
+// CapCacheFileForTest is the file the cache keeps the cap capURN at defver
+// in (test helper).
+func (r *FabricRegistry) CapCacheFileForTest(capURN string, defver uint32) string {
+	normalized, err := NormalizeCapURN(capURN)
+	if err != nil {
+		panic(fmt.Sprintf("a test cap URN parses: %v", err))
+	}
+	return entryPath(r.cacheDir, "caps", normalized, defver)
+}
+
 // PinAliasForTest names an alias in the pinned manifest at defver without
 // caching it, so a lookup of it goes to the registry (test helper).
 func (r *FabricRegistry) PinAliasForTest(name string, defver uint32) {

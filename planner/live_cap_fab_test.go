@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 	"github.com/machinefabric/capdag-go/cap"
 	"github.com/machinefabric/capdag-go/fabric"
 	"github.com/machinefabric/capdag-go/media"
+	"github.com/machinefabric/capdag-go/standard"
 	"github.com/machinefabric/capdag-go/urn"
 	taggedurn "github.com/machinefabric/tagged-urn-go"
 	"github.com/stretchr/testify/assert"
@@ -951,6 +953,41 @@ func Test7292_a_graph_lists_its_bookends(t *testing.T) {
 		listed = append(listed, u.String())
 	}
 	assert.Equal(t, want, listed, "the definitions that list extensions, in structural order")
+}
+
+// TEST7434: a rebuild fetches every advertised cap's definition the cache does not hold before it builds the graph, and the fetch writes it to the cache: the graph holds the cap, its cache file is there for the next run, and a cap the manifest defines no definition of is dropped.
+func Test7434_a_rebuild_fetches_and_caches_the_definitions_it_lacks(t *testing.T) {
+	const inputUrn = "media:enc=utf8;fetch-7434-in"
+	const outputUrn = "media:enc=utf8;fetch-7434-out"
+	fetched := makeTestCapForGraph(inputUrn, outputUrn, "fetch-7434", "Fetched")
+	fetched.Outputs = []cap.CapOutput{*cap.NewCapOutput(outputUrn, "output", "the output")}
+	fetched.Version = 1
+	unknown := makeTestCapForGraph(inputUrn, outputUrn, "unknown-7434", "Unknown")
+	body, err := json.Marshal(fetched)
+	require.NoError(t, err)
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if !strings.Contains(req.URL.Path, "/caps/") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(stub.Close)
+
+	registry := fabric.NewForTestWithConfig(fabric.DefaultConfig().WithAnchor(stub.URL))
+	for _, mediaUrn := range []string{inputUrn, outputUrn} {
+		require.NoError(t, registry.AddSpec(media.StoredMediaDef{Urn: mediaUrn, MediaType: "text/plain", Title: mediaUrn, Version: 1}))
+	}
+	registry.PinCapForTest(fetched.Urn.String(), 1)
+	cacheFile := registry.CapCacheFileForTest(fetched.Urn.String(), 1)
+	_ = os.Remove(cacheFile)
+	t.Cleanup(func() { _ = os.Remove(cacheFile) })
+
+	graph := NewLiveCapFab()
+	require.NoError(t, graph.SyncFromCapUrns([]string{standard.CapIdentity, fetched.Urn.String(), unknown.Urn.String()}, registry))
+	assert.Equal(t, 1, len(graph.edges), "the fetched cap is in the graph, the one the manifest does not define is dropped")
+	_, statErr := os.Stat(cacheFile)
+	assert.NoError(t, statErr, "the fetched definition is in the cache for the next run")
 }
 
 // TEST7286: a graph synced from the caps cartridges advertise takes its

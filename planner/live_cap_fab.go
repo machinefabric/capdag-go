@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/google/uuid"
@@ -547,17 +548,16 @@ func sortedDistinctMediaUrns(urns []*urn.MediaUrn) []*urn.MediaUrn {
 //
 // Caps are matched by equivalence (IsEquivalent): the cartridge's reported URN
 // must have an exact semantic match in the registry. Identity caps are skipped.
-// Unmatched URNs are dropped from this pass — a subsequent refresh picks them up
-// once the registry cache contains them.
+// A definition the cache does not hold is fetched before the graph is built,
+// every one at once, and the fetch writes it to the cache, so this graph holds
+// it and a later one finds it cached. A cap the fabric manifest defines no
+// definition of is dropped; a fetch that fails otherwise is the error returned.
 //
 // Its bookends are read from the registry as the whole fabric's graph reads
 // them (BookendsIn), whatever the cache holds. When they cannot be had, the
 // registry's error is returned.
 //
-// Mirrors Rust's LiveCapFab::sync_from_cap_urns. The Rust fallback to an
-// in-memory registry hydration path has no synchronous Go analog; Go's
-// FabricRegistry.GetCachedCaps already returns the full cached set, so the
-// equivalence lookup over that set is the complete match path.
+// Mirrors Rust's LiveCapFab::sync_from_cap_urns.
 func (g *LiveCapFab) SyncFromCapUrns(capUrns []string, registry *fabric.FabricRegistry) error {
 	g.Clear()
 
@@ -565,6 +565,15 @@ func (g *LiveCapFab) SyncFromCapUrns(capUrns []string, registry *fabric.FabricRe
 
 	identityUrn, identityErr := urn.NewCapUrnFromString(standard.CapIdentity)
 
+	// Each advertised cap, in the order advertised: its definition when the
+	// cache holds it, or nil and the URN to fetch it by.
+	type advertised struct {
+		raw     string
+		held    *cap.Cap
+		fetched *cap.Cap
+		err     error
+	}
+	var entries []*advertised
 	for _, capUrnStr := range capUrns {
 		capUrn, err := urn.NewCapUrnFromString(capUrnStr)
 		if err != nil {
@@ -578,18 +587,40 @@ func (g *LiveCapFab) SyncFromCapUrns(capUrns []string, registry *fabric.FabricRe
 		}
 
 		// Find the exact matching Cap in the registry using IsEquivalent.
-		var matchingCap *cap.Cap
+		entry := &advertised{raw: capUrnStr}
 		for _, registryCap := range allCaps {
 			if capUrn.IsEquivalent(registryCap.Urn) {
-				matchingCap = registryCap
+				entry.held = registryCap
 				break
 			}
 		}
+		entries = append(entries, entry)
+	}
 
-		if matchingCap != nil {
-			g.AddCap(matchingCap)
+	var fetching sync.WaitGroup
+	for _, entry := range entries {
+		if entry.held != nil {
+			continue
 		}
-		// Unmatched URNs are dropped from this pass.
+		fetching.Add(1)
+		go func(entry *advertised) {
+			defer fetching.Done()
+			entry.fetched, entry.err = registry.GetCap(entry.raw)
+		}(entry)
+	}
+	fetching.Wait()
+
+	for _, entry := range entries {
+		switch {
+		case entry.held != nil:
+			g.AddCap(entry.held)
+		case entry.err == nil:
+			g.AddCap(entry.fetched)
+		case fabric.IsNotFound(entry.err):
+			// The fabric defines no definition of it: dropped.
+		default:
+			return fmt.Errorf("the definition of '%s' could not be fetched: %w", entry.raw, entry.err)
+		}
 	}
 
 	bookends, err := g.BookendsIn(registry)
