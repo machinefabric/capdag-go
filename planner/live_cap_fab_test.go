@@ -45,7 +45,12 @@ func makeTestCapForGraph(inSpec, outSpec, op, title string) *cap.Cap {
 func allBookends(t *testing.T, caps ...*cap.Cap) []*urn.MediaUrn {
 	var bookends []*urn.MediaUrn
 	for _, c := range caps {
-		for _, spec := range []string{c.Urn.InSpec(), c.Urn.OutSpec()} {
+		specs := []string{c.Urn.InSpec(), c.Urn.OutSpec()}
+		// Every output the cap gives, not only its main one.
+		for _, output := range c.Outputs {
+			specs = append(specs, output.MediaUrn)
+		}
+		for _, spec := range specs {
 			u, err := urn.NewMediaUrnFromString(spec)
 			require.NoError(t, err)
 			bookends = append(bookends, u)
@@ -69,7 +74,7 @@ func Test772_find_paths_finds_multi_step_paths(t *testing.T) {
 	target, err := urn.NewMediaUrnFromString("media:c")
 	require.NoError(t, err)
 
-	graph.SetBookends([]*urn.MediaUrn{source})
+	graph.SetBookends([]*urn.MediaUrn{source, target})
 	paths := admitted(graph.FindPathsToExactTarget(source, target, false, 5, 10))
 
 	assert.Equal(t, 1, len(paths), "Should find exactly one path through intermediate node")
@@ -262,7 +267,7 @@ func Test781_find_paths_respects_type_chain(t *testing.T) {
 	require.NoError(t, err)
 
 	// PNG should find path through resized-png to thumbnail
-	graph.SetBookends([]*urn.MediaUrn{pngSource, pdfSource})
+	graph.SetBookends([]*urn.MediaUrn{pngSource, pdfSource, thumbTarget})
 	pngPaths := admitted(graph.FindPathsToExactTarget(pngSource, thumbTarget, false, 5, 10))
 	assert.Equal(t, 1, len(pngPaths), "Should find 1 path from PNG to thumbnail")
 	if len(pngPaths) == 1 {
@@ -289,7 +294,7 @@ func Test787_find_paths_sorting_prefers_shorter(t *testing.T) {
 	target, err := urn.NewMediaUrnFromString("media:format-c")
 	require.NoError(t, err)
 
-	graph.SetBookends([]*urn.MediaUrn{source})
+	graph.SetBookends([]*urn.MediaUrn{source, target})
 	paths := admitted(graph.FindPathsToExactTarget(source, target, false, 5, 10))
 	assert.GreaterOrEqual(t, len(paths), 2, "Should find at least 2 paths")
 	if len(paths) >= 1 {
@@ -324,7 +329,7 @@ func Test7271_paths_of_as_many_steps_are_ordered_by_specificity(t *testing.T) {
 		for _, c := range caps {
 			graph.AddCap(c)
 		}
-		graph.SetBookends([]*urn.MediaUrn{source})
+		graph.SetBookends([]*urn.MediaUrn{source, target})
 		paths := admitted(graph.FindPathsToExactTarget(source, target, false, 5, 10))
 		require.Equal(t, 2, len(paths), "one path through each cap")
 		assert.True(t, paths[0].Steps[0].GetCapUrn().IsEquivalent(specific.Urn),
@@ -351,7 +356,7 @@ func Test7272_equal_paths_are_ordered_structurally_not_by_text(t *testing.T) {
 		for _, c := range caps {
 			graph.AddCap(c)
 		}
-		graph.SetBookends([]*urn.MediaUrn{source})
+		graph.SetBookends([]*urn.MediaUrn{source, target})
 		paths := admitted(graph.FindPathsToExactTarget(source, target, false, 5, 10))
 		require.Equal(t, 2, len(paths), "one path through each cap")
 		assert.Equal(t, "Zed", paths[0].Steps[0].Title())
@@ -420,7 +425,7 @@ func Test8064_sequence_consumer_never_follows_foreach_directly(t *testing.T) {
 	require.NoError(t, err)
 	target, err := urn.NewMediaUrnFromString("media:enc=utf8;ext=txt;text=prose")
 	require.NoError(t, err)
-	graph.SetBookends([]*urn.MediaUrn{source})
+	graph.SetBookends([]*urn.MediaUrn{source, target})
 	paths := admitted(graph.FindPathsToExactTarget(source, target, true, 4, 20))
 
 	require.NotEmpty(t, paths, "the direct sequence -> concat path must exist")
@@ -690,8 +695,12 @@ func Test1290_iddfs_finds_no_route_back_to_the_source(t *testing.T) {
 	assert.Empty(t, paths, "no loop-free route returns to the source")
 }
 
-// TEST1291: Loop-freedom holds over a sequence too: through a ForEach, text → integer → text gives no route from a sequence of text back to text.
-func Test1291_iddfs_finds_no_route_back_with_sequence(t *testing.T) {
+// TEST1291: a route back to the source's own type is a loop, and no route:
+// from one text value, text → integer → text is never found. From a sequence
+// of texts, the route that maps over its items gives each item back as text
+// inside a map, a node the source is not, so that route is loop-free and
+// found.
+func Test1291_a_route_back_to_the_sources_own_node_is_a_loop(t *testing.T) {
 	graph := NewLiveCapFab()
 
 	// text → integer
@@ -713,8 +722,17 @@ func Test1291_iddfs_finds_no_route_back_with_sequence(t *testing.T) {
 	require.NoError(t, err)
 
 	graph.SetBookends([]*urn.MediaUrn{source})
-	paths := admitted(graph.FindPathsToExactTarget(source, source, true, 5, 100))
-	assert.Empty(t, paths, "no loop-free route returns to the source's own type")
+	one := admitted(graph.FindPathsToExactTarget(source, source, false, 5, 100))
+	assert.Empty(t, one, "no loop-free route returns to one text value")
+	items := admitted(graph.FindPathsToExactTarget(source, source, true, 5, 100))
+	descriptions := make([]string, 0, len(items))
+	for _, path := range items {
+		descriptions = append(descriptions, path.Description)
+	}
+	assert.Equal(t, []string{"Coerce to Integer → Coerce to Text"}, descriptions,
+		"each item of the sequence, back as text inside the map")
+	require.Len(t, items, 1)
+	assert.Equal(t, StepTypeForEach, items[0].Steps[0].StepType, "the route maps over the items")
 }
 
 // TEST1292: Reachable targets and the path search agree on a cycle: from A in A→B→C→A, B and C are listed and found, and A neither.
@@ -872,7 +890,7 @@ func Test7281_a_source_that_is_no_file_type_and_no_feeds_content_is_refused(t *t
 	}
 
 	routes := admitted(graph.FindPathsToExactTarget(recordFile, recordFile, false, 4, 10))
-	assert.Len(t, routes, 1, "read, then saved")
+	assert.Empty(t, routes, "read, then saved, returns to the source's own type")
 	admitted(graph.GetReachableTargets(recordFile, false, 4))
 }
 
@@ -1104,7 +1122,19 @@ func Test7284_a_live_feeds_content_is_planned_as_a_sequence(t *testing.T) {
 	asASequence := admitted(graph.GetReachableTargets(quote, true, 4))
 	require.Len(t, asASequence, 1, "each quote saved as a JSON record file")
 	assert.True(t, asASequence[0].MediaDef.IsEquivalent(recordFile), "the target is %s", asASequence[0].MediaDef)
-	assert.Equal(t, asASequence, admitted(graph.GetReachableTargets(quote, false, 4)), "one quote is planned as a sequence")
+	// What a target is, told by its parsed URNs, never by the objects that hold them.
+	described := func(targets []ReachableTargetInfo) []string {
+		var texts []string
+		for _, target := range targets {
+			var bookends []string
+			for _, bookend := range target.Bookends {
+				bookends = append(bookends, bookend.String())
+			}
+			texts = append(texts, fmt.Sprintf("%s %v %v %d %d", target.MediaDef, bookends, target.Output, target.MinPathLength, target.PathCount))
+		}
+		return texts
+	}
+	assert.Equal(t, described(asASequence), described(admitted(graph.GetReachableTargets(quote, false, 4))), "one quote is planned as a sequence")
 
 	routes := admitted(graph.FindPathsToExactTarget(quote, recordFile, true, 4, 10))
 	assert.Len(t, routes, 1, "each quote is saved")
@@ -1453,7 +1483,7 @@ func Test7219_search_skips_branches_that_cannot_reach_the_target(t *testing.T) {
 	require.NoError(t, err)
 	finish, err := urn.NewMediaUrnFromString("media:finish")
 	require.NoError(t, err)
-	graph.SetBookends([]*urn.MediaUrn{start})
+	graph.SetBookends([]*urn.MediaUrn{start, finish})
 	paths := admitted(graph.FindPathsToExactTarget(start, finish, false, 8, 10))
 	require.Len(t, paths, 1, "the one route is found")
 	assert.Equal(t, 6, paths[0].CapStepCount)
@@ -1504,7 +1534,7 @@ func Test1151_a_target_is_reached_by_every_route_inside_it(t *testing.T) {
 	// reach it, the one giving exactly what was asked first.
 	targetSingular, err := urn.NewMediaUrnFromString("media:analysis-result")
 	require.NoError(t, err)
-	graph.SetBookends([]*urn.MediaUrn{source})
+	graph.SetBookends([]*urn.MediaUrn{source, singular, list})
 	assert.Equal(t, []string{"Analyze PDF", "Analyze PDF Multi"},
 		firstTitles(admitted(graph.FindPathsToExactTarget(source, targetSingular, false, 5, 10))), "the nearest route first")
 
@@ -1530,7 +1560,7 @@ func Test1152_multi_step_path(t *testing.T) {
 	target, err := urn.NewMediaUrnFromString("media:summary-text")
 	require.NoError(t, err)
 
-	graph.SetBookends([]*urn.MediaUrn{source})
+	graph.SetBookends([]*urn.MediaUrn{source, target})
 	paths := admitted(graph.FindPathsToExactTarget(source, target, false, 5, 10))
 	require.Equal(t, 1, len(paths))
 	assert.Equal(t, 2, paths[0].TotalSteps)

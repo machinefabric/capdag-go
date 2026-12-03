@@ -1264,7 +1264,13 @@ func Test7431_the_router_routes_parsed_caps_by_the_proved_choice(t *testing.T) {
 	assert.Equal(t, RelaySwitchErrorTypeInvalidRequest, switchErr.Type)
 	assert.True(t, strings.HasPrefix(switchErr.Message, "the preferred cap 'not-a-cap' is no cap URN: "), switchErr.Message)
 
-	malformed, _ := json.Marshal(testManifestWithCaps([]string{testCapIdentity, shared, "not-a-cap"}))
+	// A cartridge whose cap group advertises a cap that is no cap URN.
+	manifest := testManifestWithCaps([]string{testCapIdentity, shared})
+	group := manifest["installed_cartridges"].([]interface{})[0].(map[string]interface{})["cap_groups"].([]interface{})[0].(map[string]interface{})
+	group["caps"] = append(group["caps"].([]map[string]interface{}), map[string]interface{}{
+		"urn": "not-a-cap", "title": "test", "aliases": []interface{}{"test"}, "args": []interface{}{},
+	})
+	malformed, _ := json.Marshal(manifest)
 	limits := DefaultLimits()
 	sw.mu.Lock()
 	defer sw.mu.Unlock()

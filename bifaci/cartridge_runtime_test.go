@@ -737,16 +737,25 @@ func (e *CartridgeRuntimeError) Error() string {
 
 // Helper to create test caps for file-path tests
 func createTestCap(urnStr, title, command string, args []cap.CapArg) *cap.Cap {
-	urn, err := urn.NewCapUrnFromString(urnStr)
+	parsed, err := urn.NewCapUrnFromString(urnStr)
 	if err != nil {
 		panic(fmt.Sprintf("Invalid cap URN: %v", err))
 	}
-	return &cap.Cap{
-		Urn:     urn,
+	defined := &cap.Cap{
+		Urn:     parsed,
 		Title:   title,
 		Aliases: []string{command},
 		Args:    args,
 	}
+	// A cap that gives something declares its main output.
+	out, err := urn.NewMediaUrnFromString(parsed.OutSpec())
+	if err != nil {
+		panic(fmt.Sprintf("Invalid out spec: %v", err))
+	}
+	if !out.IsVoid() {
+		defined.Outputs = []cap.CapOutput{*cap.NewCapOutput(parsed.OutSpec(), "output", "The output")}
+	}
+	return defined
 }
 
 // Helper to create cap.ArgSource with stdin
@@ -956,6 +965,7 @@ func Test336_FilePathReadsFilePassesBytes(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:file-path;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:document;ext=pdf"),
@@ -1035,6 +1045,7 @@ func Test337_FilePathWithoutStdinPassesString(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:file-path;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					positionSource(0), // NO stdin source!
@@ -1076,6 +1087,7 @@ func Test338_FilePathViaCliFlag(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:file-path;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:document;ext=pdf"),
@@ -1127,6 +1139,7 @@ func Test339_FilePathArrayGlobExpansion(t *testing.T) {
 
 	batchArg := cap.CapArg{
 		MediaUrn:   "media:file-path;enc=utf8",
+		Name:       "input",
 		Required:   true,
 		IsSequence: true,
 		Sources: []cap.ArgSource{
@@ -1202,6 +1215,7 @@ func Test340_FileNotFoundClearError(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:file-path;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:document;ext=pdf"),
@@ -1250,6 +1264,7 @@ func Test341_StdinPrecedenceOverFilePath(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:file-path;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:"), // First
@@ -1292,6 +1307,7 @@ func Test342_FilePathPositionZeroReadsFirstArg(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:file-path;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:"),
@@ -1338,12 +1354,13 @@ func Test342_FilePathPositionZeroReadsFirstArg(t *testing.T) {
 // TEST343: Non-file-path args are not affected by file reading
 func Test343_NonFilePathArgsUnaffected(t *testing.T) {
 	capDef := createTestCap(
-		`cap:in="media:void";test;out="media:void"`,
+		`cap:in="media:model-spec;enc=utf8";test;out="media:void"`,
 		"Test",
 		"test",
 		[]cap.CapArg{
 			{
-				MediaUrn: "media:model-spec;enc=utf8", // NOT file-path
+				MediaUrn: "media:model-spec;enc=utf8",
+				Name:     "input", // NOT file-path
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:model-spec;enc=utf8"),
@@ -1382,6 +1399,7 @@ func Test6586_FilePathArrayInvalidJSONFails(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:file-path;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:"),
@@ -1427,6 +1445,7 @@ func Test6587_FilePathArrayOneFileMissingFailsHard(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:file-path;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:"),
@@ -1478,6 +1497,7 @@ func Test346_LargeFileReadsSuccessfully(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:file-path;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:"),
@@ -1522,6 +1542,7 @@ func Test347_EmptyFileReadsAsEmptyBytes(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:file-path;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:"),
@@ -1567,6 +1588,7 @@ func Test348_FilePathConversionRespectsSourceOrder(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:file-path;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					positionSource(0),     // First
@@ -1606,6 +1628,8 @@ func Test349_FilePathMultipleSourcesFallback(t *testing.T) {
 		t.Fatalf("Failed to create temp file: %v", err)
 	}
 
+	// A flag and a position on one argument is refused by RULE7, so the
+	// order is shown over the two an argument may hold together.
 	capDef := createTestCap(
 		`cap:in="media:";test;out="media:void"`,
 		"Test",
@@ -1613,11 +1637,11 @@ func Test349_FilePathMultipleSourcesFallback(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:file-path;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					cliFlagSource("--file"), // First (not provided)
-					positionSource(0),       // Second (provided)
-					stdinSource("media:"),   // Third (not used)
+					stdinSource("media:"),   // Second (provided)
 				},
 			},
 		},
@@ -1628,20 +1652,25 @@ func Test349_FilePathMultipleSourcesFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create runtime: %v", err)
 	}
+	argDef := &firstCap(manifest).Args[0]
 
-	// Only provide position arg, no --file flag
-	cliArgs := []string{tempFile}
-	rawPayload, err := runtime.buildPayloadFromCLI(firstCap(manifest), cliArgs)
+	// No --file flag: the first source yields nothing and the second is
+	// consulted.
+	value, fromStdin, err := runtime.extractArgValue(argDef, []string{}, []byte("piped 349"))
 	if err != nil {
-		t.Fatalf("Failed to build payload: %v", err)
+		t.Fatalf("extractArgValue failed: %v", err)
 	}
-	effective, err := extractEffectivePayload(rawPayload, "application/cbor", firstCap(manifest), true)
+	if string(value) != "piped 349" || !fromStdin {
+		t.Errorf("Expected to fall back to stdin, got %q (from stdin: %v)", value, fromStdin)
+	}
+
+	// The flag given: the first source wins, and stdin is not taken.
+	value, fromStdin, err = runtime.extractArgValue(argDef, []string{"--file", tempFile}, []byte("piped 349"))
 	if err != nil {
-		t.Fatalf("Failed to extract payload: %v", err)
+		t.Fatalf("extractArgValue failed: %v", err)
 	}
-	val := mustExtractFirstArgValueBytes(t, effective)
-	if string(val) != "content 349" {
-		t.Errorf("Expected to fall back to position source, got: %s", string(val))
+	if string(value) != tempFile || fromStdin {
+		t.Errorf("Expected the flag's path, got %q (from stdin: %v)", value, fromStdin)
 	}
 }
 
@@ -1660,6 +1689,7 @@ func Test350_FullCLIModeWithFilePathIntegration(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:file-path;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:document;ext=pdf"),
@@ -1729,6 +1759,7 @@ func Test350_FullCLIModeWithFilePathIntegration(t *testing.T) {
 func Test6588_FilePathArrayEmptyArray(t *testing.T) {
 	batchArg := cap.CapArg{
 		MediaUrn:   "media:file-path;enc=utf8",
+		Name:       "input",
 		Required:   false,
 		IsSequence: true,
 		Sources: []cap.ArgSource{
@@ -1803,6 +1834,7 @@ func Test352_FilePermissionDeniedClearError(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:file-path;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:"),
@@ -1841,6 +1873,7 @@ func Test353_CBORPayloadFormatConsistency(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:text;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:text;enc=utf8"),
@@ -1901,6 +1934,7 @@ func Test354_GlobPatternNoMatchesEmptyArray(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:file-path;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:"),
@@ -1954,6 +1988,7 @@ func Test355_GlobPatternSkipsDirectories(t *testing.T) {
 
 	batchArg := cap.CapArg{
 		MediaUrn:   "media:file-path;enc=utf8",
+		Name:       "input",
 		Required:   true,
 		IsSequence: true,
 		Sources: []cap.ArgSource{
@@ -2025,6 +2060,7 @@ func Test356_MultipleGlobPatternsCombined(t *testing.T) {
 
 	batchArg := cap.CapArg{
 		MediaUrn:   "media:file-path;enc=utf8",
+		Name:       "input",
 		Required:   true,
 		IsSequence: true,
 		Sources: []cap.ArgSource{
@@ -2113,6 +2149,7 @@ func Test357_SymlinksFollowed(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:file-path;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:"),
@@ -2158,6 +2195,7 @@ func Test358_BinaryFileNonUTF8(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:file-path;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:"),
@@ -2197,6 +2235,7 @@ func Test358_BinaryFileNonUTF8(t *testing.T) {
 func Test359_InvalidGlobPatternFails(t *testing.T) {
 	batchArg := cap.CapArg{
 		MediaUrn:   "media:file-path;enc=utf8",
+		Name:       "input",
 		Required:   true,
 		IsSequence: true,
 		Sources: []cap.ArgSource{
@@ -2247,6 +2286,7 @@ func Test360_ExtractEffectivePayloadWithFileData(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:file-path;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:document;ext=pdf"),
@@ -2330,6 +2370,7 @@ func Test361_CLIModeFilePath(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:file-path;enc=utf8",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:document;ext=pdf"),
@@ -2379,6 +2420,7 @@ func Test362_CLIModePipedBinary(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:document;ext=pdf",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:document;ext=pdf"),
@@ -2501,6 +2543,7 @@ func Test363_CBORModeChunkedContent(t *testing.T) {
 		[]cap.CapArg{
 			{
 				MediaUrn: "media:document;ext=pdf",
+				Name:     "input",
 				Required: true,
 				Sources: []cap.ArgSource{
 					stdinSource("media:document;ext=pdf"),
@@ -2657,8 +2700,8 @@ func Test395_BuildPayloadSmall(t *testing.T) {
 		[]cap.CapArg{},
 	)
 
-	manifest := createTestManifest("TestCartridge", "1.0.0", "Test", []*cap.Cap{capDef})
-	runtime, err := NewCartridgeRuntimeWithManifest(manifest)
+	// The cap is given to the payload builder; the runtime is any valid one.
+	runtime, err := NewCartridgeRuntime([]byte(testManifest))
 	if err != nil {
 		t.Fatalf("Failed to create runtime: %v", err)
 	}
@@ -2706,8 +2749,8 @@ func Test396_BuildPayloadLarge(t *testing.T) {
 		[]cap.CapArg{},
 	)
 
-	manifest := createTestManifest("TestCartridge", "1.0.0", "Test", []*cap.Cap{capDef})
-	runtime, err := NewCartridgeRuntimeWithManifest(manifest)
+	// The cap is given to the payload builder; the runtime is any valid one.
+	runtime, err := NewCartridgeRuntime([]byte(testManifest))
 	if err != nil {
 		t.Fatalf("Failed to create runtime: %v", err)
 	}
@@ -2750,8 +2793,8 @@ func Test397_BuildPayloadEmpty(t *testing.T) {
 		[]cap.CapArg{},
 	)
 
-	manifest := createTestManifest("TestCartridge", "1.0.0", "Test", []*cap.Cap{capDef})
-	runtime, err := NewCartridgeRuntimeWithManifest(manifest)
+	// The cap is given to the payload builder; the runtime is any valid one.
+	runtime, err := NewCartridgeRuntime([]byte(testManifest))
 	if err != nil {
 		t.Fatalf("Failed to create runtime: %v", err)
 	}
@@ -2793,8 +2836,8 @@ func Test398_BuildPayloadIOError(t *testing.T) {
 		[]cap.CapArg{},
 	)
 
-	manifest := createTestManifest("TestCartridge", "1.0.0", "Test", []*cap.Cap{capDef})
-	runtime, err := NewCartridgeRuntimeWithManifest(manifest)
+	// The cap is given to the payload builder; the runtime is any valid one.
+	runtime, err := NewCartridgeRuntime([]byte(testManifest))
 	if err != nil {
 		t.Fatalf("Failed to create runtime: %v", err)
 	}
