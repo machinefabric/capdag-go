@@ -80,10 +80,10 @@ func charterFetchError(err error) *CartridgeRepoError {
 }
 
 // CartridgeRegistrySchemaVersion is the schema revision of the cartridge
-// registry this build reads (schemas/cartridge-registry/v8.json): its cap
+// registry this build reads (schemas/cartridge-registry/v9.json): its cap
 // groups carry each cartridge's cap definitions exactly as its manifest
 // declares them, including the dims each was built from.
-const CartridgeRegistrySchemaVersion = "8.0"
+const CartridgeRegistrySchemaVersion = "9.0"
 
 // CartridgeDistributionInfo represents package distribution data.
 // `Url` is the absolute URL of the package — every consumer downloads
@@ -259,7 +259,7 @@ type CartridgeRegistry struct {
 // implementation speaks: the {registry_version} its charter's manifest
 // location is filled with. It rejects any manifest whose registryVersion
 // differs.
-const CartridgeRegistryVersion uint32 = 4
+const CartridgeRegistryVersion uint32 = 5
 
 // CartridgeInfo represents a cartridge in the flat API response format.
 //
