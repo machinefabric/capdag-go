@@ -39,9 +39,11 @@ func NewParseError(msg string) *CartridgeRepoError {
 	return &CartridgeRepoError{Kind: "ParseError", Message: msg}
 }
 
-// NewStatusError creates a status error
-func NewStatusError(status int) *CartridgeRepoError {
-	return &CartridgeRepoError{Kind: "StatusError", Message: fmt.Sprintf("Registry request failed with status %d", status)}
+// NewStatusError: url — the charter's or the manifest's — answered with a
+// status that is not a success. The message names that URL, so it says what
+// is missing or broken, not only which registry it belongs to.
+func NewStatusError(url string, status int) *CartridgeRepoError {
+	return &CartridgeRepoError{Kind: "StatusError", Message: fmt.Sprintf("%s answered HTTP %d", url, status)}
 }
 
 // NewNetworkBlockedError creates a network blocked error
@@ -73,7 +75,7 @@ func charterFetchError(err error) *CartridgeRepoError {
 	case CharterFetchRefused:
 		return NewCharterRefusedError(err.Error())
 	case CharterFetchHTTP:
-		return NewStatusError(fetchErr.Status)
+		return NewStatusError(fetchErr.URL, fetchErr.Status)
 	default:
 		return NewHttpError(err.Error())
 	}
@@ -1020,9 +1022,12 @@ func (r *CartridgeRepo) SetOffline(offline bool) {
 // manifest. The manifest must name the anchor as its registry and the fabric
 // the charter names as its fabric.
 //
-// 404 on the manifest is "no cartridges published yet" → empty response. Any
-// other non-200, network failure, or schema validation error surfaces as an
-// error. There is no fallback to a stale cache shape — the manifest is the
+// A manifest that cannot be read — any status but 200, 404 included, a
+// network failure, a body that is not JSON or not this schema — is an error
+// naming the registry and the manifest's URL. A registry with no cartridges is
+// a manifest that lists none, never a manifest that is not there: read as
+// empty, a missing manifest would say no cartridge provides caps the registry
+// does provide once it is published. There is no fallback to a stale cache shape — the manifest is the
 // source of truth. Matches Rust: CartridgeRepo::fetch_registry (which also
 // verifies the charter's and the manifest's signatures; see charter.go).
 func (r *CartridgeRepo) fetchRegistry(repoUrl string) (*CartridgeRegistryResponse, error) {
@@ -1055,21 +1060,18 @@ func (r *CartridgeRepo) fetchRegistry(repoUrl string) (*CartridgeRegistryRespons
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusNotFound {
-		return &CartridgeRegistryResponse{Cartridges: []CartridgeInfo{}}, nil
-	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, NewStatusError(resp.StatusCode)
+		return nil, NewStatusError(manifestURL, resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, NewHttpError(fmt.Sprintf("Failed to read response from %s: %v", manifestURL, err))
+		return nil, NewHttpError(fmt.Sprintf("Failed to read the manifest of %s from %s: %v", repoUrl, manifestURL, err))
 	}
 
 	var manifest CartridgeRegistry
 	if err := json.Unmarshal(body, &manifest); err != nil {
-		return nil, NewParseError(fmt.Sprintf("Failed to parse from %s: %v", manifestURL, err))
+		return nil, NewParseError(fmt.Sprintf("The manifest of %s at %s did not parse: %v", repoUrl, manifestURL, err))
 	}
 
 	// The manifest names its registry by anchor, and its fabric as the
@@ -1078,17 +1080,21 @@ func (r *CartridgeRepo) fetchRegistry(repoUrl string) (*CartridgeRegistryRespons
 	// depends on these strings, so nothing of it is ingested.
 	if manifest.RegistryURL != repoUrl {
 		return nil, NewParseError(fmt.Sprintf(
-			"The manifest of %s declares registryUrl='%s' — it must be the registry's anchor, byte-for-byte",
-			repoUrl, manifest.RegistryURL))
+			"The manifest of %s at %s declares registryUrl='%s' — it must be the registry's anchor, byte-for-byte",
+			repoUrl, manifestURL, manifest.RegistryURL))
 	}
 	if charter.Fabric == nil || manifest.FabricRegistryURL != *charter.Fabric {
 		return nil, NewParseError(fmt.Sprintf(
-			"The manifest of %s declares fabricRegistryUrl='%s', and its charter names the fabric %v",
-			repoUrl, manifest.FabricRegistryURL, charter.Fabric))
+			"The manifest of %s at %s declares fabricRegistryUrl='%s', and its charter names the fabric %v",
+			repoUrl, manifestURL, manifest.FabricRegistryURL, charter.Fabric))
 	}
 
 	server, err := NewCartridgeRepoServer(manifest)
 	if err != nil {
+		var repoErr *CartridgeRepoError
+		if errors.As(err, &repoErr) && repoErr.Kind == "ParseError" {
+			return nil, NewParseError(fmt.Sprintf("The manifest of %s at %s: %s", repoUrl, manifestURL, repoErr.Message))
+		}
 		return nil, err
 	}
 	return server.GetCartridges()
@@ -1135,21 +1141,24 @@ func (r *CartridgeRepo) updateCache(repoUrl string, registry *CartridgeRegistryR
 
 // SyncRepos syncs cartridge data from the given repository URLs.
 //
-// A fetch error or a malformed registry response moves on to the next
-// repo: a single bad repo must not stall the others. updateCache
-// returns an error rather than swallowing malformed cap URNs, so
-// indexing failures are surfaced to stderr where they are visible.
-func (r *CartridgeRepo) SyncRepos(repoUrls []string) {
+// Every registry is synced, a bad one not stalling the others, and every one
+// that could not be read or indexed is in the error returned, naming the
+// registry and the cause. A registry that could not be read holds no
+// cartridges in the cache; the caller fails on the error rather than treat it
+// as a registry with none.
+func (r *CartridgeRepo) SyncRepos(repoUrls []string) error {
+	var failures []error
 	for _, repoUrl := range repoUrls {
 		registry, err := r.fetchRegistry(repoUrl)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "cartridge repo sync %s: %v\n", repoUrl, err)
+			failures = append(failures, fmt.Errorf("cartridge registry %s could not be read: %w", repoUrl, err))
 			continue
 		}
 		if err := r.updateCache(repoUrl, registry); err != nil {
-			fmt.Fprintf(os.Stderr, "cartridge repo index %s: %v\n", repoUrl, err)
+			failures = append(failures, fmt.Errorf("cartridge registry %s could not be indexed: %w", repoUrl, err))
 		}
 	}
+	return errors.Join(failures...)
 }
 
 // isCacheStale checks if a cache is stale
