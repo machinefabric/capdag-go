@@ -1641,6 +1641,46 @@ func Test1992_a_corrupt_entry_is_reported_naming_its_file(t *testing.T) {
 	assert.FileExists(t, manifestPath)
 }
 
+// TEST7442: opening a cache reads only the entries it holds. A manifest pins
+// far more definitions than a cache holds (fabric manifest 21 pins some 33,000
+// media, a machine caches a few hundred), and each pin must not cost an attempt
+// to open a file that is not there. What is held is checked as before: an entry
+// that is not what its path names is refused, naming its file.
+func Test7442_opening_a_cache_reads_only_the_entries_it_holds(t *testing.T) {
+	cacheDir := versionDir(t.TempDir(), 21)
+	manifest := media.EmptyManifest(21)
+	for n := 0; n < 10_000; n++ {
+		key, err := NormalizeMediaURN(fmt.Sprintf("media:pinned;n=%d", n))
+		require.NoError(t, err)
+		manifest.Media[key] = 1
+	}
+	var held []string
+	for _, urn := range []string{"media:pinned;n=7", "media:pinned;n=9001"} {
+		key, err := NormalizeMediaURN(urn)
+		require.NoError(t, err)
+		held = append(held, key)
+		spec := media.StoredMediaDef{Urn: key, Version: 1, Title: key}
+		require.NoError(t, storeEntry(entryPath(cacheDir, "media", key, 1), mediaCacheEntry{Spec: spec}, "media def"))
+	}
+
+	before := entriesOpened.Load()
+	loaded, err := loadPinnedEntries(cacheDir, manifest)
+	require.NoError(t, err, "the cache opens")
+	assert.Equal(t, int64(len(held)), entriesOpened.Load()-before, "only the held entries are opened")
+	assert.Len(t, loaded.media, len(held), "every held entry is loaded")
+	for _, key := range held {
+		assert.Contains(t, loaded.media, key)
+	}
+
+	file := entryPath(cacheDir, "media", held[0], 1)
+	other := media.StoredMediaDef{Urn: held[0], Version: 2}
+	require.NoError(t, storeEntry(file, mediaCacheEntry{Spec: other}, "media def"))
+	_, err = loadPinnedEntries(cacheDir, manifest)
+	require.Error(t, err, "a held entry at another defver is an error")
+	assert.Contains(t, err.Error(), file, "names the file")
+	assert.Contains(t, err.Error(), "defver 2")
+}
+
 // TEST1993: clearing a manifest version's cache empties its folder and removes
 // the folders the shared layout before it kept in the registry's folder; other
 // manifest versions' folders and the stored charter stay.
@@ -1836,6 +1876,210 @@ func Test7405_every_library_reads_the_media_index_any_of_them_wrote(t *testing.T
 	assert.Equal(t, string(mediaIndexFixture(t, "go.json")),
 		string(mediaIndexFileBytes(t, filepath.Join(cacheDir, mediaIndexFile))),
 		"the Go library writes the index its fixture holds")
+}
+
+// endsOnNodes are the nodes the ends-on fixtures answer: one whose two parts
+// end on two definitions, one that ends on itself, one with a part no
+// definition is (jpeg), and `media:`, which is no published definition.
+var endsOnNodes = []string{
+	"media:enc=utf8;ext=csv;fmt=csv;?list;record",
+	"media:ext=pdf;pdf",
+	"media:ext=jpeg|png;image",
+	"media:",
+}
+
+// endsOnFixture is a file of testdata/ends_on: the manifest file every capdag
+// library's ends-on fixture was worked out for (manifest 13: a CSV record with
+// and without list, a PDF, a PNG and `media:`), or the answers one library
+// kept for endsOnNodes.
+func endsOnFixture(t *testing.T, name string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "ends_on", name))
+	require.NoError(t, err)
+	return data
+}
+
+// endsOnManifest is the ends-on fixture manifest, kept in cacheDir as a
+// fetched manifest is, as read from there, and the file it is kept in.
+func endsOnManifest(t *testing.T, cacheDir string) (*media.Manifest, string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(cacheDir, 0o755))
+	body := endsOnFixture(t, "manifest.json")
+	file := filepath.Join(cacheDir, manifestFile)
+	require.NoError(t, os.WriteFile(file, body, 0o644))
+	var manifest media.Manifest
+	require.NoError(t, json.Unmarshal(body, &manifest))
+	return &manifest, file
+}
+
+// mediaUrns is each of urns, parsed.
+func mediaUrns(t *testing.T, urns ...string) []*urn.MediaUrn {
+	t.Helper()
+	parsed := make([]*urn.MediaUrn, 0, len(urns))
+	for _, text := range urns {
+		u, err := urn.NewMediaUrnFromString(text)
+		require.NoError(t, err)
+		parsed = append(parsed, u)
+	}
+	return parsed
+}
+
+// endsOnTexts is ending with each answer as its URNs' text, in the order the
+// model gave them.
+func endsOnTexts(ending map[string][]*urn.MediaUrn) map[string][]string {
+	texts := make(map[string][]string, len(ending))
+	for node, ends := range ending {
+		texts[node] = []string{}
+		for _, end := range ends {
+			texts[node] = append(texts[node], end.String())
+		}
+	}
+	return texts
+}
+
+// endsOnAnswers is what the proved endsOn answers for endsOnNodes against the
+// fixture manifest's published media, each node that ends on them.
+func endsOnAnswers() map[string][]string {
+	return map[string][]string{
+		"media:enc=utf8;ext=csv;fmt=csv;?list;record": {
+			"media:enc=utf8;ext=csv;fmt=csv;record", "media:enc=utf8;ext=csv;fmt=csv;list;record",
+		},
+		"media:ext=pdf;pdf": {"media:ext=pdf;pdf"},
+	}
+}
+
+// TEST7443: the proved endsOn's answers for a graph's nodes are worked out once
+// per node and kept beside the manifest they were worked out from: the same
+// nodes are answered alike with the kept file and without it, and with it the
+// manifest's media are not read at all; a node the file does not hold yet is
+// worked out and added, the others kept; a manifest file that changed has its
+// answers worked out afresh and replaced; a manifest made in memory keeps
+// nothing
+func Test7443_ends_on_answers_are_kept_beside_the_manifest(t *testing.T) {
+	cacheDir := versionDir(t.TempDir(), 13)
+	manifest, file := endsOnManifest(t, cacheDir)
+	keptFile := filepath.Join(cacheDir, endsOnFile)
+	nodes := mediaUrns(t, endsOnNodes...)
+
+	// Without the file: worked out by the model, and the same as the model
+	// answers each node itself.
+	published, err := publishedMedia(manifest)
+	require.NoError(t, err)
+	byTheModel := make(map[string][]*urn.MediaUrn)
+	for _, node := range nodes {
+		if ends, ok := node.EndsOn(published); ok {
+			byTheModel[node.String()] = ends
+		}
+	}
+	assert.Equal(t, endsOnAnswers(), endsOnTexts(byTheModel))
+	parses := publishedMediaParses.Load()
+	_, ending, err := publishedEndsOf(cacheDir, file, manifest, nil, nodes)
+	require.NoError(t, err)
+	assert.Equal(t, endsOnAnswers(), endsOnTexts(ending))
+	assert.Equal(t, parses+1, publishedMediaParses.Load(), "the manifest's media are parsed once")
+	assert.FileExists(t, keptFile, "the answers are kept beside the manifest")
+
+	// With the file, in a registry that holds nothing yet, and an entry that
+	// is no media URN in the manifest held in memory: the same answers, and no
+	// URN of the manifest was parsed.
+	unparsable := withMedia(manifest, "not a media urn", 1)
+	held, ending, err := publishedEndsOf(cacheDir, file, unparsable, nil, nodes)
+	require.NoError(t, err)
+	assert.Equal(t, endsOnAnswers(), endsOnTexts(ending))
+	assert.Equal(t, parses+1, publishedMediaParses.Load(), "the kept answers are read, the manifest's media are not")
+
+	// A node the file does not hold yet: worked out and added, the others kept.
+	png := mediaUrns(t, "media:ext=png;image;png")[0]
+	_, ending, err = publishedEndsOf(cacheDir, file, manifest, held, append(append([]*urn.MediaUrn{}, nodes...), png))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"media:ext=png;image;png"}, endsOnTexts(ending)[png.String()])
+	assert.Equal(t, parses+2, publishedMediaParses.Load(), "a node not answered yet is worked out")
+	var kept struct {
+		EndsOn map[string]*[]string `json:"ends_on"`
+	}
+	require.NoError(t, json.Unmarshal(mediaIndexFileBytes(t, keptFile), &kept))
+	assert.Len(t, kept.EndsOn, len(endsOnNodes)+1, "every node asked about is kept")
+	assert.Contains(t, kept.EndsOn, "media:ext=jpeg|png;image")
+	assert.Nil(t, kept.EndsOn["media:ext=jpeg|png;image"], "a node that ends on nothing is kept as such")
+	_, _, err = publishedEndsOf(cacheDir, file, unparsable, nil, append(append([]*urn.MediaUrn{}, nodes...), png))
+	require.NoError(t, err)
+	assert.Equal(t, parses+2, publishedMediaParses.Load(), "every one of them is read back")
+
+	// The manifest file changed, and now publishes both shapes of the image
+	// node: the kept answers are not its own, and are worked out again and
+	// replaced.
+	more := withMedia(withMedia(manifest, "media:ext=jpeg;image", 1), "media:ext=png;image", 1)
+	body, err := json.Marshal(more)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(file, body, 0o644))
+	_, ending, err = publishedEndsOf(cacheDir, file, more, nil, nodes)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"media:ext=jpeg;image", "media:ext=png;image"}, endsOnTexts(ending)["media:ext=jpeg|png;image"])
+	assert.Equal(t, parses+3, publishedMediaParses.Load(), "a manifest file that changed is read afresh")
+	kept.EndsOn = nil
+	require.NoError(t, json.Unmarshal(mediaIndexFileBytes(t, keptFile), &kept))
+	assert.Len(t, kept.EndsOn, len(endsOnNodes), "the kept answers are replaced")
+
+	memoryDir := versionDir(t.TempDir(), 13)
+	require.NoError(t, os.MkdirAll(memoryDir, 0o755))
+	_, ending, err = publishedEndsOf(memoryDir, "", manifest, nil, nodes)
+	require.NoError(t, err)
+	assert.Equal(t, endsOnAnswers(), endsOnTexts(ending))
+	assert.NoFileExists(t, filepath.Join(memoryDir, endsOnFile), "nothing is kept for a manifest with no file")
+}
+
+// TEST7444: kept ends-on answers that cannot be read are an error naming their
+// file and saying how to have them worked out again, never taken for answers
+// or worked out again in silence: a file that does not parse, one that lacks a
+// field, and one naming what is no media URN
+func Test7444_corrupt_kept_ends_on_answers_are_an_error_naming_the_file(t *testing.T) {
+	cacheDir := versionDir(t.TempDir(), 13)
+	manifest, file := endsOnManifest(t, cacheDir)
+	keptFile := filepath.Join(cacheDir, endsOnFile)
+	var written map[string]any
+	require.NoError(t, json.Unmarshal(endsOnFixture(t, "rs.json"), &written))
+	lacking, err := json.Marshal(map[string]any{"manifest_sha256": written["manifest_sha256"]})
+	require.NoError(t, err)
+	unparsable, err := json.Marshal(map[string]any{
+		"manifest_sha256": written["manifest_sha256"],
+		"ends_on":         map[string]any{"media:ext=pdf;pdf": []string{"not a media urn"}},
+	})
+	require.NoError(t, err)
+	for _, corrupt := range []string{`{"manifest_sha256": "ab`, string(lacking), string(unparsable)} {
+		require.NoError(t, os.WriteFile(keptFile, []byte(corrupt), 0o644))
+		_, _, err := publishedEndsOf(cacheDir, file, manifest, nil, mediaUrns(t, endsOnNodes...))
+		require.Error(t, err, "corrupt answers are an error")
+		assert.Equal(t, ErrCache, kindOf(err), "%v", err)
+		assert.Contains(t, err.Error(), keptFile, "names the file")
+		assert.Contains(t, err.Error(), "corrupt")
+		assert.Contains(t, err.Error(), "remove the file, or run `capdag cache clear`")
+		assert.Equal(t, corrupt, string(mediaIndexFileBytes(t, keptFile)), "the file is left for whoever reads the error")
+	}
+}
+
+// TEST7445: every capdag library reads the ends-on answers any of them kept:
+// each one's answers for the fixture nodes are read back, not worked out
+// again, and are the same; and the answers this library keeps are the ones its
+// fixture holds, byte for byte
+func Test7445_every_library_reads_the_ends_on_answers_any_of_them_kept(t *testing.T) {
+	parses := publishedMediaParses.Load()
+	for _, library := range mediaIndexLibraries {
+		cacheDir := versionDir(t.TempDir(), 13)
+		manifest, file := endsOnManifest(t, cacheDir)
+		require.NoError(t, os.WriteFile(filepath.Join(cacheDir, endsOnFile), endsOnFixture(t, library+".json"), 0o644))
+		_, ending, err := publishedEndsOf(cacheDir, file, withMedia(manifest, "not a media urn", 1), nil, mediaUrns(t, endsOnNodes...))
+		require.NoError(t, err, "the answers %s kept are read", library)
+		assert.Equal(t, endsOnAnswers(), endsOnTexts(ending), "the answers %s kept", library)
+	}
+	assert.Equal(t, parses, publishedMediaParses.Load(), "every library's answers are read back")
+
+	cacheDir := versionDir(t.TempDir(), 13)
+	manifest, file := endsOnManifest(t, cacheDir)
+	_, _, err := publishedEndsOf(cacheDir, file, manifest, nil, mediaUrns(t, endsOnNodes...))
+	require.NoError(t, err)
+	assert.Equal(t, string(endsOnFixture(t, "go.json")),
+		string(mediaIndexFileBytes(t, filepath.Join(cacheDir, endsOnFile))),
+		"the Go library keeps the answers its fixture holds")
 }
 
 // TEST7436: a live media definition says which way its feed runs: one with

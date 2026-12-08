@@ -45,6 +45,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/machinefabric/capdag-go/bifaci"
@@ -497,6 +498,15 @@ type FabricRegistry struct {
 	// mediaIndexLoading is held while the media index is read, so it is read
 	// once.
 	mediaIndexLoading sync.Mutex
+	// publishedEnds is what the proved endsOn answered for each graph node
+	// asked about, against manifest's published media, once it has been read:
+	// kept beside the manifest file (publishedEndsOf), and forgotten only when
+	// a test helper changes that manifest's media. nil until then. Written
+	// with publishedEndsLoading and r.mu (read) held, or with r.mu held.
+	publishedEnds *publishedEnds
+	// publishedEndsLoading is held while the ends-on answers are read or
+	// worked out, so a node is worked out once. Taken before r.mu.
+	publishedEndsLoading sync.Mutex
 
 	// fetchFailures keeps what the last failed fetch of each definition came
 	// to, until a fetch of it succeeds. A synchronous lookup says this rather
@@ -746,7 +756,9 @@ type pinnedEntries struct {
 // loadPinnedEntries reads, from the cache folder cacheDir of manifest, every
 // definition the manifest pins that is cached: each from the one file its key
 // and pinned defver name, so nothing at another defver, and nothing another
-// manifest version cached, is ever read.
+// manifest version cached, is ever read. Each kind's folder is listed once,
+// and only the pins it holds an entry for are opened: a manifest pins far more
+// definitions than a cache holds.
 //
 // An entry that is not there is not cached. One that is there and cannot be
 // read, does not parse, or is not the definition and defver its path names is
@@ -766,8 +778,15 @@ func loadPinnedEntries(cacheDir string, manifest *media.Manifest) (pinnedEntries
 		aliases: make(map[string]media.StoredAlias),
 		dims:    make(map[string]media.StoredDim),
 	}
+	heldCaps, err := listHeldEntries(cacheDir, "caps")
+	if err != nil {
+		return pinnedEntries{}, err
+	}
 	for key, defver := range manifest.Caps {
-		path := entryPath(cacheDir, "caps", key, defver)
+		path, held := heldCaps.entryPath(key, defver)
+		if !held {
+			continue
+		}
 		entry, err := readEntry[capCacheEntry](path, "cap")
 		if err != nil {
 			return pinnedEntries{}, err
@@ -795,8 +814,15 @@ func loadPinnedEntries(cacheDir string, manifest *media.Manifest) (pinnedEntries
 		}
 		entries.caps[cachedURN] = &c
 	}
+	heldMedia, err := listHeldEntries(cacheDir, "media")
+	if err != nil {
+		return pinnedEntries{}, err
+	}
 	for key, defver := range manifest.Media {
-		path := entryPath(cacheDir, "media", key, defver)
+		path, held := heldMedia.entryPath(key, defver)
+		if !held {
+			continue
+		}
 		entry, err := readEntry[mediaCacheEntry](path, "media def")
 		if err != nil {
 			return pinnedEntries{}, err
@@ -815,8 +841,15 @@ func loadPinnedEntries(cacheDir string, manifest *media.Manifest) (pinnedEntries
 		}
 		entries.media[cachedURN] = entry.Spec
 	}
+	heldAliases, err := listHeldEntries(cacheDir, "aliases")
+	if err != nil {
+		return pinnedEntries{}, err
+	}
 	for name, defver := range manifest.Aliases {
-		path := entryPath(cacheDir, "aliases", name, defver)
+		path, held := heldAliases.entryPath(name, defver)
+		if !held {
+			continue
+		}
 		entry, err := readEntry[aliasCacheEntry](path, "alias")
 		if err != nil {
 			return pinnedEntries{}, err
@@ -829,8 +862,15 @@ func loadPinnedEntries(cacheDir string, manifest *media.Manifest) (pinnedEntries
 		}
 		entries.aliases[entry.Alias.Name] = entry.Alias
 	}
+	heldDims, err := listHeldEntries(cacheDir, "dims")
+	if err != nil {
+		return pinnedEntries{}, err
+	}
 	for name, defver := range manifest.Dims {
-		path := entryPath(cacheDir, "dims", name, defver)
+		path, held := heldDims.entryPath(name, defver)
+		if !held {
+			continue
+		}
 		entry, err := readEntry[dimCacheEntry](path, "dim")
 		if err != nil {
 			return pinnedEntries{}, err
@@ -2181,13 +2221,39 @@ func (r *FabricRegistry) MediaIndexReadsForTest() int {
 
 // manifestMediaChanged is called by a test helper that changed the pinned
 // manifest's media, with r.mu held: the manifest is no longer the file it was
-// read from, and what was read from its media (the media index and the file
-// media loaded by it) is no longer its own.
+// read from, and what was read from its media (the media index, the file media
+// loaded by it, and the ends-on answers) is no longer its own.
 func (r *FabricRegistry) manifestMediaChanged() {
 	r.manifestPath = ""
 	r.mediaChanges++
 	r.mediaIndex = nil
 	r.fileMedia = nil
+	r.publishedEnds = nil
+}
+
+// NodesEndingOnPublished is each of nodes that ends on the media the pinned
+// manifest publishes, keyed by the node's URN, with what the proved model's
+// endsOn answers for it: for each of its parts, the first published definition
+// the same as it, read complete, in structural order. `media:` takes anything
+// and names no definition, so it is not among them.
+//
+// The answers are worked out once per node for the manifest this registry is
+// pinned at, and kept beside its manifest file (publishedEndsOf): a node asked
+// about before, by this program or an earlier one, is answered without reading
+// the manifest's media at all. A manifest entry that is no media URN, and kept
+// answers that cannot be read, are the errors naming them.
+// Matches Rust: FabricRegistry::nodes_ending_on_published
+func (r *FabricRegistry) NodesEndingOnPublished(nodes []*urn.MediaUrn) (map[string][]*urn.MediaUrn, error) {
+	r.publishedEndsLoading.Lock()
+	defer r.publishedEndsLoading.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	held, ending, err := publishedEndsOf(r.cacheDir, r.manifestPath, r.manifest, r.publishedEnds, nodes)
+	if err != nil {
+		return nil, err
+	}
+	r.publishedEnds = held
+	return ending, nil
 }
 
 // pinnedMedia is one media definition of a manifest: its URN, as the manifest
@@ -2298,11 +2364,10 @@ func mediaIndexOf(cacheDir, manifestPath string, manifest *media.Manifest) (*Med
 	if manifestPath == "" {
 		return deriveMediaIndex(manifest)
 	}
-	bytes, err := os.ReadFile(manifestPath)
+	manifestSha256, err := manifestFileSha256(manifestPath)
 	if err != nil {
-		return nil, errf(ErrCache, "the cached manifest %s cannot be read: %v", manifestPath, err)
+		return nil, err
 	}
-	manifestSha256 := fmt.Sprintf("%x", sha256.Sum256(bytes))
 	keptPath := filepath.Join(cacheDir, mediaIndexFile)
 	kept, err := readEntry[keptMediaIndex](keptPath, "media index")
 	if err != nil {
@@ -2331,6 +2396,211 @@ func mediaIndexOf(cacheDir, manifestPath string, manifest *media.Manifest) (*Med
 		return nil, err
 	}
 	return index, nil
+}
+
+// manifestFileSha256 is the hash a manifest file's bytes are kept under: what
+// the media index and the ends-on answers kept beside it were worked out from.
+func manifestFileSha256(manifestPath string) (string, error) {
+	bytes, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return "", errf(ErrCache, "the cached manifest %s cannot be read: %v", manifestPath, err)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(bytes)), nil
+}
+
+// publishedMediaParses is how many times publishedMedia has parsed a
+// manifest's media: what a test of the kept ends-on answers counts.
+var publishedMediaParses atomic.Int64
+
+// publishedMedia is the media manifest publishes that a node may end on: every
+// one it names but `media:`, which takes anything and names no definition, in
+// structural order (MediaUrn.Compare), the order the proved endsOn takes the
+// first match in. A manifest entry that is no media URN is an error naming it.
+// Matches Rust: fn published_media
+func publishedMedia(manifest *media.Manifest) ([]*urn.MediaUrn, error) {
+	publishedMediaParses.Add(1)
+	published := make([]*urn.MediaUrn, 0, len(manifest.Media))
+	for entry := range manifest.Media {
+		parsed, err := urn.NewMediaUrnFromString(entry)
+		if err != nil {
+			return nil, errf(ErrParse,
+				"manifest v%d names '%s' as a media definition, and it is no media URN: %v",
+				manifest.Version, entry, err)
+		}
+		if !parsed.IsTop() {
+			published = append(published, parsed)
+		}
+	}
+	sort.Slice(published, func(i, j int) bool { return published[i].Compare(published[j]) < 0 })
+	return published, nil
+}
+
+// endsOnAnswer is what the proved endsOn answered for one node: the published
+// definition it ends on for each of its parts, or ok false when one of its
+// parts is no published definition.
+type endsOnAnswer struct {
+	ends []*urn.MediaUrn
+	ok   bool
+}
+
+// publishedEnds is what the proved endsOn answered for the graph nodes asked
+// about, against the media a manifest publishes (publishedMedia), keyed by
+// each node's URN. One registry holds them for the manifest it is pinned at.
+// Matches Rust: struct PublishedEnds
+type publishedEnds struct {
+	// keptPath is the file the answers are kept in and manifestSha256 the
+	// hash of the manifest file they are worked out from; keptPath is empty
+	// for a manifest made in memory, whose answers are kept nowhere.
+	keptPath       string
+	manifestSha256 string
+	answers        map[string]endsOnAnswer
+	// published is the manifest's published media, once a node not answered
+	// yet needed them.
+	published []*urn.MediaUrn
+}
+
+// keptEndsOn is the ends-on answers of a manifest, as they are kept beside it
+// (endsOnFile): worked out from the manifest file whose bytes hash to
+// ManifestSha256, each node and definition by its URN. A node that ends on
+// nothing is null. Matches Rust: struct KeptEndsOn
+type keptEndsOn struct {
+	ManifestSha256 string               `json:"manifest_sha256"`
+	EndsOn         map[string]*[]string `json:"ends_on"`
+}
+
+// keptPublishedEnds is the ends-on answers kept for the manifest file
+// manifestPath, in the cache folder cacheDir of its version: those kept for its
+// bytes, or none when nothing is kept for them (none kept yet, or kept for a
+// manifest fetched before). Kept answers that cannot be read, lack one of
+// their fields, or name what is no media URN, are an error naming their file.
+// A manifest with no file keeps nothing.
+// Matches Rust: fn kept_published_ends
+func keptPublishedEnds(cacheDir, manifestPath string) (*publishedEnds, error) {
+	held := &publishedEnds{answers: make(map[string]endsOnAnswer)}
+	if manifestPath == "" {
+		return held, nil
+	}
+	manifestSha256, err := manifestFileSha256(manifestPath)
+	if err != nil {
+		return nil, err
+	}
+	keptPath := filepath.Join(cacheDir, endsOnFile)
+	kept, err := readEntry[keptEndsOn](keptPath, "ends-on answers")
+	if err != nil {
+		return nil, err
+	}
+	if kept != nil {
+		if kept.ManifestSha256 == "" {
+			return nil, corrupt(keptPath, "ends-on answers", "it names no manifest_sha256")
+		}
+		if kept.EndsOn == nil {
+			return nil, corrupt(keptPath, "ends-on answers", "it holds no ends_on")
+		}
+		if kept.ManifestSha256 == manifestSha256 {
+			parse := func(text string) (*urn.MediaUrn, error) {
+				parsed, err := urn.NewMediaUrnFromString(text)
+				if err != nil {
+					return nil, corrupt(keptPath, "ends-on answers", fmt.Sprintf("'%s' is no media URN: %v", text, err))
+				}
+				return parsed, nil
+			}
+			for nodeText, ends := range kept.EndsOn {
+				node, err := parse(nodeText)
+				if err != nil {
+					return nil, err
+				}
+				answer := endsOnAnswer{}
+				if ends != nil {
+					answer.ok = true
+					for _, endText := range *ends {
+						end, err := parse(endText)
+						if err != nil {
+							return nil, err
+						}
+						answer.ends = append(answer.ends, end)
+					}
+				}
+				held.answers[node.String()] = answer
+			}
+		}
+	}
+	held.keptPath = keptPath
+	held.manifestSha256 = manifestSha256
+	return held, nil
+}
+
+// publishedEndsOf is each of nodes that ends on the media manifest publishes,
+// keyed by the node's URN, with what the proved endsOn answers for it, as
+// FabricRegistry.NodesEndingOnPublished gives them, and the answers held after.
+// held is what the registry holds of the answers, nil until they are read from
+// the cache folder cacheDir (keptPublishedEnds); manifestPath is the cached
+// manifest file manifest was read from.
+//
+// A node with no answer yet (none was asked about before, or a cartridge
+// installed since brings it) is answered by the model against the manifest's
+// published media, parsed once, and every answer is then kept beside the
+// manifest file, replacing the file whole: a reader sees the answers before or
+// after, never part of them. Two programs keeping answers at once may each keep
+// only their own: a node whose answer is lost is worked out again when it is
+// next asked about. Working answers out parses every media URN the manifest
+// names (32,874 in manifest 21) and matches each node's parts against them,
+// which a program that builds a graph would otherwise pay on every run.
+// Matches Rust: fn published_ends_of
+func publishedEndsOf(
+	cacheDir, manifestPath string,
+	manifest *media.Manifest,
+	held *publishedEnds,
+	nodes []*urn.MediaUrn,
+) (*publishedEnds, map[string][]*urn.MediaUrn, error) {
+	if held == nil {
+		kept, err := keptPublishedEnds(cacheDir, manifestPath)
+		if err != nil {
+			return nil, nil, err
+		}
+		held = kept
+	}
+	answeredNow := false
+	for _, node := range nodes {
+		key := node.String()
+		if _, answered := held.answers[key]; answered {
+			continue
+		}
+		if held.published == nil {
+			published, err := publishedMedia(manifest)
+			if err != nil {
+				return nil, nil, err
+			}
+			held.published = published
+		}
+		ends, ok := node.EndsOn(held.published)
+		held.answers[key] = endsOnAnswer{ends: ends, ok: ok}
+		answeredNow = true
+	}
+	if answeredNow && held.keptPath != "" {
+		kept := keptEndsOn{ManifestSha256: held.manifestSha256, EndsOn: make(map[string]*[]string, len(held.answers))}
+		for key, answer := range held.answers {
+			if !answer.ok {
+				kept.EndsOn[key] = nil
+				continue
+			}
+			ends := make([]string, 0, len(answer.ends))
+			for _, end := range answer.ends {
+				ends = append(ends, end.String())
+			}
+			kept.EndsOn[key] = &ends
+		}
+		if err := storeEntry(held.keptPath, kept, "ends-on answers"); err != nil {
+			return nil, nil, err
+		}
+	}
+	ending := make(map[string][]*urn.MediaUrn)
+	for _, node := range nodes {
+		key := node.String()
+		if answer := held.answers[key]; answer.ok {
+			ending[key] = answer.ends
+		}
+	}
+	return held, ending, nil
 }
 
 // ---------------------------------------------------------------------------
