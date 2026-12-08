@@ -714,24 +714,25 @@ func (g *LiveCapFab) SyncFromCapUrns(capUrns []string, registry *fabric.FabricRe
 // on any type a file is detected as, and each one a shape of a node is, so a
 // plan may begin or end on any file type a cap takes or gives.
 //
+// Which published definitions the shapes of the nodes are is the proved
+// endsOn's answer for each node, which the registry works out once per node for
+// its manifest and keeps (FabricRegistry.NodesEndingOnPublished).
+//
 // Nothing comes from what the cache happens to hold: the definitions not
 // cached are fetched. One that cannot be had is an error naming it, never a
 // set with a part of the fabric's file types missing.
 // Matches Rust: LiveCapFab::bookends_in
 func (g *LiveCapFab) BookendsIn(registry *fabric.FabricRegistry) ([]*urn.MediaUrn, error) {
-	manifestMedia, err := registry.ManifestMediaUrns()
+	nodes := make([]*urn.MediaUrn, 0, len(g.nodes))
+	for _, node := range g.nodes {
+		nodes = append(nodes, node)
+	}
+	ending, err := registry.NodesEndingOnPublished(nodes)
 	if err != nil {
 		return nil, err
 	}
-	// `media:` takes anything and names no definition: nothing is a file of it.
-	published := make([]*urn.MediaUrn, 0, len(manifestMedia))
-	for _, mediaUrn := range manifestMedia {
-		if !mediaUrn.IsTop() {
-			published = append(published, mediaUrn)
-		}
-	}
 	var shapes []*urn.MediaUrn
-	for _, nodeShapes := range nodesEndingOn(g.nodes, sortedDistinctMediaUrns(published)) {
+	for _, nodeShapes := range ending {
 		shapes = append(shapes, nodeShapes...)
 	}
 	fileTypes, err := registry.FileTypeBookends()

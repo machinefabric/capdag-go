@@ -15,6 +15,10 @@ package fabric
 //     v<N>/media_index.json                  which of manifest N's media are file types and
 //                                            which live feeds, worked out once from
 //                                            manifest.json (and its hash)
+//     v<N>/ends_on.json                      which of manifest N's media each graph node
+//                                            asked about ends on (the proved endsOn's
+//                                            answer), worked out once per node, with the
+//                                            manifest file's hash
 //     v<N>/caps/<sha256 of URN>/<defver>.json
 //     v<N>/media/<sha256 of URN>/<defver>.json
 //     v<N>/aliases/<sha256 of name>/<defver>.json
@@ -50,6 +54,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -70,6 +75,12 @@ const manifestFile = "manifest.json"
 // worked out from.
 const mediaIndexFile = "media_index.json"
 
+// endsOnFile is the file a manifest version's ends-on answers are kept in, in
+// its folder: for each graph node asked about, what the proved endsOn answers
+// against the media its manifest publishes, with the hash of the manifest file
+// they were worked out from.
+const endsOnFile = "ends_on.json"
+
 // legacyFolders are the folders the shared layout before this one kept in a
 // registry's folder. Nothing reads them; clearing the cache removes them.
 var legacyFolders = []string{"caps", "media", "aliases", "dims", "manifests"}
@@ -83,7 +94,48 @@ func versionDir(registryDir string, manifestVersion uint32) string {
 // entryPath is the file the definition key (a normalized URN, or an alias or
 // dim name) of kind at defver is kept in, under a manifest version's folder.
 func entryPath(versionDir, kind, key string, defver uint32) string {
-	return filepath.Join(versionDir, kind, keyHash(key), fmt.Sprintf("%d.json", defver))
+	return hashedEntryPath(filepath.Join(versionDir, kind), keyHash(key), defver)
+}
+
+// hashedEntryPath is the file of the entry filed under hash at defver, in a
+// kind's folder.
+func hashedEntryPath(kindDir, hash string, defver uint32) string {
+	return filepath.Join(kindDir, hash, fmt.Sprintf("%d.json", defver))
+}
+
+// heldEntries are the entries of one kind a manifest version's folder holds,
+// from one listing of the kind's folder: the hash folders in it, each an
+// entry's keyHash. A manifest pins far more definitions than a cache holds,
+// so a reader asks this before opening an entry instead of trying a file for
+// every pin.
+type heldEntries struct {
+	kindDir string
+	hashes  map[string]struct{}
+}
+
+// listHeldEntries lists the kind folder of versionDir. A folder that is not
+// there holds nothing; one that cannot be listed is an error naming it.
+func listHeldEntries(versionDir, kind string) (heldEntries, error) {
+	kindDir := filepath.Join(versionDir, kind)
+	listing, err := os.ReadDir(kindDir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return heldEntries{}, errf(ErrCache, "the cache folder %s cannot be listed: %v", kindDir, err)
+	}
+	hashes := make(map[string]struct{}, len(listing))
+	for _, entry := range listing {
+		hashes[entry.Name()] = struct{}{}
+	}
+	return heldEntries{kindDir: kindDir, hashes: hashes}, nil
+}
+
+// entryPath is the file the definition key at defver is kept in (entryPath),
+// and whether the folder holds an entry for key.
+func (h heldEntries) entryPath(key string, defver uint32) (string, bool) {
+	hash := keyHash(key)
+	if _, held := h.hashes[hash]; !held {
+		return "", false
+	}
+	return hashedEntryPath(h.kindDir, hash, defver), true
 }
 
 // keyHash is the hash a definition is filed under, in the cache as in the
@@ -116,6 +168,7 @@ func storeEntry(path string, entry any, what string) error {
 // parses, and an error naming the file when it is there and cannot be read or
 // does not parse. what names the kind of entry in the error.
 func readEntry[T any](path, what string) (*T, error) {
+	entriesOpened.Add(1)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -129,6 +182,10 @@ func readEntry[T any](path, what string) (*T, error) {
 	}
 	return &entry, nil
 }
+
+// entriesOpened is how many entries readEntry has opened: what a test of what
+// is read counts.
+var entriesOpened atomic.Int64
 
 // corrupt is the error for a cache entry that is there and is not what its
 // path says.
