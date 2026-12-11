@@ -1,20 +1,36 @@
 // Package cachefile writes a file of a cache that several processes share.
 //
-// capdag keeps two caches on disk that every capdag process on a machine reads
-// and writes at once: the fabric definition cache (package fabric) and the
-// profile-schema cache (package media). Both replace an entry whole, the same
-// way: it is written to a temporary file in the folder it belongs in and
-// renamed over the entry, so a reader sees the old entry or the new one, never
-// part of one. A temporary file is named `.<entry>.<pid>-<n>.tmp`; one a
-// killed writer left behind is never read as an entry.
+// capdag keeps a cache on disk that every capdag process on a machine reads
+// and writes at once: the fabric definition cache (package fabric). It
+// replaces an entry whole: it is written to a temporary file in the folder it
+// belongs in and renamed over the entry in one step, so a reader opening the
+// entry finds the old entry or the new one, never part of one and never none.
+// A temporary file is named `.<entry>.<pid>-<n>.tmp`; one a killed writer
+// left behind is never read as an entry.
+//
+// How the rename is one step differs by platform:
+//
+//   - Unix: rename(2) swaps the name from the old file to the new one
+//     atomically, whatever else has the old file open.
+//   - Windows: the temporary file is renamed over the entry with POSIX
+//     semantics (SetFileInformationByHandle with FileRenameInfoEx and
+//     FILE_RENAME_FLAG_POSIX_SEMANTICS | FILE_RENAME_FLAG_REPLACE_IF_EXISTS):
+//     the name passes from the old file to the new one in one step, and a
+//     reader that has the old file open goes on reading it. os.Rename there is
+//     MoveFileExW, which deletes the old file and then renames, so a reader
+//     opening the entry meanwhile is refused with "Access is denied" (the old
+//     file pending deletion) or finds no entry at all. A file system that has
+//     no POSIX rename (FAT, some network shares) is refused with an error
+//     naming the file. A reader that does not share the entry for deletion
+//     (os.Open does not) makes the rename be refused while it holds the
+//     entry, and the writer asks again for a short bound before reporting the
+//     refusal.
 //
 // Matches Rust: capdag::cache_file
 package cachefile
 
 import (
-	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -74,18 +90,24 @@ func WriteAtomically(path string, data []byte) error {
 	return nil
 }
 
-// renameOver renames from over to, replacing it.
+// How many times a refused rename is asked again, and how long apart: half a
+// second in all, far longer than any reader holds an entry.
+const (
+	renameAttempts = 50
+	renamePause    = 10 * time.Millisecond
+)
+
+// renameOver renames from over to, replacing it in one step (replace).
 //
-// Unix replaces the name in one step whatever else has it open. Windows
-// refuses the replacement with "access denied" while another process is
-// replacing the same entry at that moment; that is a peer writing the same
-// entry, so the rename is asked again for a short bound, after which the
-// refusal is reported as it stands.
+// On Windows the rename is refused while a reader that does not share the
+// entry for deletion has it open; that is a peer reading the same definition,
+// so the rename is asked again for a short bound, after which the refusal is
+// reported as it stands.
 func renameOver(from, to string) error {
 	for attempts := 0; ; attempts++ {
-		err := os.Rename(from, to)
-		if err != nil && runtime.GOOS == "windows" && errors.Is(err, fs.ErrPermission) && attempts < 50 {
-			time.Sleep(10 * time.Millisecond)
+		err := replace(from, to)
+		if err != nil && heldByAnother(err) && attempts < renameAttempts {
+			time.Sleep(renamePause)
 			continue
 		}
 		return err

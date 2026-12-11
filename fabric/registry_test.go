@@ -1481,9 +1481,10 @@ func sharedEntryFile(t *testing.T, cacheDir string) string {
 }
 
 // TEST1990: many readers and writers on one cache entry at once: every read
-// finds no entry or one whole entry a writer wrote, never part of one and
-// never an error, and no temporary file is left behind. The readers read for as
-// long as any writer writes, so every write overlaps reads.
+// finds one whole entry a writer wrote, never part of one, never none and
+// never an error, and no temporary file is left behind. The entry is there
+// before the readers start, and they read for as long as any writer writes, so
+// every replacement overlaps reads.
 func Test1990_concurrent_readers_and_writers_never_see_a_torn_entry(t *testing.T) {
 	cacheDir := versionDir(t.TempDir(), 11)
 	manifest := sharedEntryManifest(t, 11)
@@ -1518,11 +1519,12 @@ func Test1990_concurrent_readers_and_writers_never_see_a_torn_entry(t *testing.T
 		defer mu.Unlock()
 		failures = append(failures, message)
 	}
+	require.NoError(t, storeEntry(file, entries[0], "cap"))
 	for _, entry := range entries {
 		writers.Add(1)
 		go func(entry capCacheEntry) {
 			defer writers.Done()
-			for i := 0; i < 400; i++ {
+			for i := 0; i < 1000; i++ {
 				if err := storeEntry(file, entry, "cap"); err != nil {
 					fail("a write failed: " + err.Error())
 				}
@@ -1541,6 +1543,9 @@ func Test1990_concurrent_readers_and_writers_never_see_a_torn_entry(t *testing.T
 				if err != nil {
 					fail(err.Error())
 					continue
+				}
+				if len(pinned.caps) == 0 {
+					fail("found no entry while it was being replaced")
 				}
 				for _, c := range pinned.caps {
 					if !writtenByAWriter(c) {
