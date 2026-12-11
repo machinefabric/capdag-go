@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/stretchr/testify/assert"
@@ -1091,7 +1092,7 @@ func Test450_flow_key_hash_lookup(t *testing.T) {
 
 // TEST451: ReorderBuffer in-order delivery: seq 0,1,2 delivered immediately
 func Test451_reorder_buffer_in_order(t *testing.T) {
-	rb := NewReorderBuffer(10)
+	rb := NewReorderBuffer(10, reorderT0)
 	rid := NewMessageIdRandom()
 
 	f0 := NewReq(rid, "cap:test", nil, "")
@@ -1101,22 +1102,22 @@ func Test451_reorder_buffer_in_order(t *testing.T) {
 	f2 := NewEnd(rid, nil)
 	f2.Seq = 2
 
-	r0, err := rb.Accept(f0)
+	r0, err := rb.Accept(f0, reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, r0, 1)
 
-	r1, err := rb.Accept(f1)
+	r1, err := rb.Accept(f1, reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, r1, 1)
 
-	r2, err := rb.Accept(f2)
+	r2, err := rb.Accept(f2, reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, r2, 1)
 }
 
 // TEST452: ReorderBuffer out-of-order: seq 1 then 0 delivers both in order
 func Test452_reorder_buffer_out_of_order(t *testing.T) {
-	rb := NewReorderBuffer(10)
+	rb := NewReorderBuffer(10, reorderT0)
 	rid := NewMessageIdRandom()
 
 	f0 := NewReq(rid, "cap:test", nil, "")
@@ -1125,12 +1126,12 @@ func Test452_reorder_buffer_out_of_order(t *testing.T) {
 	f1.Seq = 1
 
 	// Submit seq=1 before seq=0
-	r1, err := rb.Accept(f1)
+	r1, err := rb.Accept(f1, reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, r1, 0, "seq=1 before seq=0 should be buffered")
 
 	// Submit seq=0 — should release both
-	r0, err := rb.Accept(f0)
+	r0, err := rb.Accept(f0, reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, r0, 2, "seq=0 should release seq=0 and seq=1")
 	assert.Equal(t, uint64(0), r0[0].Seq)
@@ -1139,7 +1140,7 @@ func Test452_reorder_buffer_out_of_order(t *testing.T) {
 
 // TEST453: ReorderBuffer gap fill: seq 0,2,1 delivers 0, buffers 2, then delivers 1+2
 func Test453_reorder_buffer_gap_fill(t *testing.T) {
-	rb := NewReorderBuffer(10)
+	rb := NewReorderBuffer(10, reorderT0)
 	rid := NewMessageIdRandom()
 
 	f0 := NewReq(rid, "cap:test", nil, "")
@@ -1149,15 +1150,15 @@ func Test453_reorder_buffer_gap_fill(t *testing.T) {
 	f2 := NewEnd(rid, nil)
 	f2.Seq = 2
 
-	r0, err := rb.Accept(f0)
+	r0, err := rb.Accept(f0, reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, r0, 1, "seq=0 delivers immediately")
 
-	r2, err := rb.Accept(f2)
+	r2, err := rb.Accept(f2, reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, r2, 0, "seq=2 buffered (gap at seq=1)")
 
-	r1, err := rb.Accept(f1)
+	r1, err := rb.Accept(f1, reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, r1, 2, "seq=1 fills gap, releases seq=1 and seq=2")
 	assert.Equal(t, uint64(1), r1[0].Seq)
@@ -1166,7 +1167,7 @@ func Test453_reorder_buffer_gap_fill(t *testing.T) {
 
 // TEST454: ReorderBuffer stale seq is hard error
 func Test454_reorder_buffer_stale_seq(t *testing.T) {
-	rb := NewReorderBuffer(10)
+	rb := NewReorderBuffer(10, reorderT0)
 	rid := NewMessageIdRandom()
 
 	f0 := NewReq(rid, "cap:test", nil, "")
@@ -1174,77 +1175,77 @@ func Test454_reorder_buffer_stale_seq(t *testing.T) {
 	f1 := NewChunk(rid, "", 0, nil, 0, 0)
 	f1.Seq = 1
 
-	rb.Accept(f0)
-	rb.Accept(f1)
+	rb.Accept(f0, reorderT0)
+	rb.Accept(f1, reorderT0)
 
 	// Submit stale seq=0 again
 	stale := NewChunk(rid, "", 0, nil, 0, 0)
 	stale.Seq = 0
-	_, err := rb.Accept(stale)
+	_, err := rb.Accept(stale, reorderT0)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "stale")
 }
 
 // TEST455: ReorderBuffer overflow triggers protocol error
 func Test455_reorder_buffer_overflow(t *testing.T) {
-	rb := NewReorderBuffer(3) // max 3 buffered per flow
+	rb := NewReorderBuffer(3, reorderT0) // max 3 buffered per flow
 	rid := NewMessageIdRandom()
 
 	// Submit seq 1,2,3,4 (never seq 0) — 4th should overflow
 	for i := uint64(1); i <= 3; i++ {
 		f := NewChunk(rid, "", 0, nil, 0, 0)
 		f.Seq = i
-		_, err := rb.Accept(f)
+		_, err := rb.Accept(f, reorderT0)
 		require.NoError(t, err)
 	}
 
 	f4 := NewChunk(rid, "", 0, nil, 0, 0)
 	f4.Seq = 4
-	_, err := rb.Accept(f4)
+	_, err := rb.Accept(f4, reorderT0)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "overflow")
 }
 
 // TEST456: Multiple concurrent flows reorder independently
 func Test456_reorder_buffer_independent_flows(t *testing.T) {
-	rb := NewReorderBuffer(10)
+	rb := NewReorderBuffer(10, reorderT0)
 	ridA := NewMessageIdRandom()
 	ridB := NewMessageIdRandom()
 
 	// Flow A: submit seq=1 (out of order)
 	fA1 := NewChunk(ridA, "", 0, nil, 0, 0)
 	fA1.Seq = 1
-	rA1, err := rb.Accept(fA1)
+	rA1, err := rb.Accept(fA1, reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, rA1, 0, "A seq=1 buffered")
 
 	// Flow B: submit seq=0 (in order) — independent of A
 	fB0 := NewReq(ridB, "cap:b", nil, "")
 	fB0.Seq = 0
-	rB0, err := rb.Accept(fB0)
+	rB0, err := rb.Accept(fB0, reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, rB0, 1, "B seq=0 delivers immediately regardless of A's gap")
 
 	// Flow A: submit seq=0 — releases both A frames
 	fA0 := NewReq(ridA, "cap:a", nil, "")
 	fA0.Seq = 0
-	rA0, err := rb.Accept(fA0)
+	rA0, err := rb.Accept(fA0, reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, rA0, 2, "A seq=0 releases seq=0 and seq=1")
 }
 
 // TEST457: cleanup_flow removes state; new frames start at seq 0
 func Test457_reorder_buffer_cleanup(t *testing.T) {
-	rb := NewReorderBuffer(10)
+	rb := NewReorderBuffer(10, reorderT0)
 	rid := NewMessageIdRandom()
 
 	f0 := NewReq(rid, "cap:test", nil, "")
 	f0.Seq = 0
-	rb.Accept(f0)
+	rb.Accept(f0, reorderT0)
 
 	f1 := NewChunk(rid, "", 0, nil, 0, 0)
 	f1.Seq = 1
-	rb.Accept(f1)
+	rb.Accept(f1, reorderT0)
 
 	// Cleanup the flow
 	key := FlowKeyFromFrame(f0)
@@ -1253,14 +1254,14 @@ func Test457_reorder_buffer_cleanup(t *testing.T) {
 	// Same RID can start over at seq=0 without stale error
 	f0b := NewReq(rid, "cap:test", nil, "")
 	f0b.Seq = 0
-	r, err := rb.Accept(f0b)
+	r, err := rb.Accept(f0b, reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, r, 1)
 }
 
 // TEST458: Non-flow frames bypass reorder entirely
 func Test458_reorder_buffer_non_flow_bypass(t *testing.T) {
-	rb := NewReorderBuffer(10)
+	rb := NewReorderBuffer(10, reorderT0)
 
 	hello := NewHello(DefaultMaxFrame, DefaultMaxChunk, DefaultMaxReorderBuffer, DefaultInitialCredit)
 	hb := NewHeartbeat(NewMessageIdRandom())
@@ -1268,7 +1269,7 @@ func Test458_reorder_buffer_non_flow_bypass(t *testing.T) {
 	rs := NewRelayState(nil)
 
 	for _, frame := range []*Frame{hello, hb, rn, rs} {
-		r, err := rb.Accept(frame)
+		r, err := rb.Accept(frame, reorderT0)
 		require.NoError(t, err)
 		assert.Len(t, r, 1, "Non-flow frame should bypass reorder buffer")
 	}
@@ -1276,16 +1277,16 @@ func Test458_reorder_buffer_non_flow_bypass(t *testing.T) {
 
 // TEST459: Terminal END frame flows through correctly
 func Test459_reorder_buffer_end_frame(t *testing.T) {
-	rb := NewReorderBuffer(10)
+	rb := NewReorderBuffer(10, reorderT0)
 	rid := NewMessageIdRandom()
 
 	f0 := NewReq(rid, "cap:test", nil, "")
 	f0.Seq = 0
-	rb.Accept(f0)
+	rb.Accept(f0, reorderT0)
 
 	end := NewEnd(rid, nil)
 	end.Seq = 1
-	r, err := rb.Accept(end)
+	r, err := rb.Accept(end, reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, r, 1)
 	assert.Equal(t, FrameTypeEnd, r[0].FrameType)
@@ -1319,6 +1320,84 @@ func Test1162_heartbeat_frame_with_memory_meta(t *testing.T) {
 
 // makeFlowFrame creates a test flow frame with the given seq and optional routing_id (XID).
 // Used for reorder buffer tests — mirrors Rust's make_flow_frame helper.
+// reorderT0 is the clock every test that does not care about time reads: one
+// fixed moment, so nothing such a test does crosses a deadline.
+var reorderT0 = time.Now()
+
+// TEST7471: A gap held past its deadline ends its flow with a protocol error
+// naming the flow and the missing seq — when the owner looks with nothing
+// arriving, and when the missing frame arrives too late. Frames held behind
+// the gap do not put the deadline off, a delivery that leaves frames held
+// starts the next gap's clock, and before the deadline the gap still fills.
+func Test7471_reorder_gap_past_deadline_is_protocol_error(t *testing.T) {
+	deadline := ReorderGapDeadline()
+	require.Equal(t, 30*time.Second, deadline, "the model's deadline")
+	origin := reorderT0
+	rid := NewMessageIdFromUint(7)
+	xid := NewMessageIdFromUint(9)
+	frame := func(seq uint64) *Frame { return makeFlowFrame(rid, &xid, seq) }
+	seqs := func(frames []*Frame) []uint64 {
+		out := make([]uint64, 0, len(frames))
+		for _, f := range frames {
+			out = append(out, f.Seq)
+		}
+		return out
+	}
+
+	// Before the deadline the gap fills, and nothing is due after.
+	rb := NewReorderBuffer(64, origin)
+	ready, err := rb.Accept(frame(1), origin)
+	require.NoError(t, err)
+	require.Empty(t, ready)
+	due, waiting := rb.NextDue()
+	require.True(t, waiting)
+	require.True(t, due.Equal(origin.Add(deadline)))
+	justBefore := origin.Add(deadline - time.Millisecond)
+	require.NoError(t, rb.Expire(justBefore), "a gap is not overdue before its deadline")
+	ready, err = rb.Accept(frame(0), justBefore)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{0, 1}, seqs(ready))
+	_, waiting = rb.NextDue()
+	require.False(t, waiting, "nothing held, nothing due")
+
+	// Nothing arrives: looking at the deadline ends the flow. A frame held
+	// later behind the same gap does not put the deadline off.
+	rb = NewReorderBuffer(64, origin)
+	_, err = rb.Accept(frame(1), origin)
+	require.NoError(t, err)
+	_, err = rb.Accept(frame(2), origin.Add(deadline/2))
+	require.NoError(t, err)
+	due, waiting = rb.NextDue()
+	require.True(t, waiting)
+	require.True(t, due.Equal(origin.Add(deadline)), "the gap's clock runs from its first held frame")
+	err = rb.Expire(origin.Add(deadline))
+	require.Error(t, err, "a gap held to its deadline ends the flow")
+	require.Contains(t, err.Error(), "reorder gap past its deadline")
+	require.Contains(t, err.Error(), "flow rid=7 xid=9", "names the flow")
+	require.Contains(t, err.Error(), "missing seq 0", "names the missing seq")
+
+	// The missing frame arriving at the deadline is too late: the flow is over.
+	_, err = rb.Accept(frame(0), origin.Add(deadline))
+	require.Error(t, err, "the flow ended at its deadline")
+	require.Contains(t, err.Error(), "missing seq 0")
+
+	// A delivery that leaves frames held starts the clock for the next gap.
+	rb = NewReorderBuffer(64, origin)
+	_, err = rb.Accept(frame(2), origin)
+	require.NoError(t, err)
+	deliveredAt := origin.Add(20 * time.Second)
+	ready, err = rb.Accept(frame(0), deliveredAt)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{0}, seqs(ready))
+	due, waiting = rb.NextDue()
+	require.True(t, waiting)
+	require.True(t, due.Equal(deliveredAt.Add(deadline)))
+	require.NoError(t, rb.Expire(origin.Add(deadline)), "the next gap's clock started at the delivery")
+	err = rb.Expire(deliveredAt.Add(deadline))
+	require.Error(t, err, "the next gap runs out in its turn")
+	require.Contains(t, err.Error(), "missing seq 1")
+}
+
 func makeFlowFrame(rid MessageId, xid *MessageId, seq uint64) *Frame {
 	f := NewReq(rid, "cap:test", nil, "")
 	f.Seq = seq
@@ -1549,43 +1628,43 @@ func Test506_compute_checksum_different_data_different_hash(t *testing.T) {
 
 // TEST507: ReorderBuffer isolates flows by XID (routing_id) - same RID different XIDs
 func Test507_reorder_buffer_xid_isolation(t *testing.T) {
-	rb := NewReorderBuffer(64)
+	rb := NewReorderBuffer(64, reorderT0)
 	rid := NewMessageIdRandom()
 	xidA := NewMessageIdRandom()
 	xidB := NewMessageIdRandom()
 
 	// Flow A (rid, xidA): receive seq 1 first
-	readyA1, err := rb.Accept(makeFlowFrame(rid, &xidA, 1))
+	readyA1, err := rb.Accept(makeFlowFrame(rid, &xidA, 1), reorderT0)
 	require.NoError(t, err)
 	assert.Empty(t, readyA1, "xidA seq 1 buffered")
 
 	// Flow B (rid, xidB): receive seq 0 (different flow, should deliver immediately)
-	readyB0, err := rb.Accept(makeFlowFrame(rid, &xidB, 0))
+	readyB0, err := rb.Accept(makeFlowFrame(rid, &xidB, 0), reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, readyB0, 1, "xidB seq 0 delivers immediately")
 	assert.Equal(t, uint64(0), readyB0[0].Seq)
 
 	// Flow A: receive seq 0, should deliver 0+1
-	readyA0, err := rb.Accept(makeFlowFrame(rid, &xidA, 0))
+	readyA0, err := rb.Accept(makeFlowFrame(rid, &xidA, 0), reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, readyA0, 2, "xidA delivers 0 and buffered 1")
 	assert.Equal(t, uint64(0), readyA0[0].Seq)
 	assert.Equal(t, uint64(1), readyA0[1].Seq)
 
 	// Verify both flows are independent
-	readyB1, err := rb.Accept(makeFlowFrame(rid, &xidB, 1))
+	readyB1, err := rb.Accept(makeFlowFrame(rid, &xidB, 1), reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, readyB1, 1)
 }
 
 // TEST508: ReorderBuffer rejects duplicate seq already in buffer
 func Test508_reorder_buffer_duplicate_buffered_seq(t *testing.T) {
-	rb := NewReorderBuffer(64)
+	rb := NewReorderBuffer(64, reorderT0)
 	rid := NewMessageIdRandom()
 
-	rb.Accept(makeFlowFrame(rid, nil, 1))
+	rb.Accept(makeFlowFrame(rid, nil, 1), reorderT0)
 
-	result, err := rb.Accept(makeFlowFrame(rid, nil, 1))
+	result, err := rb.Accept(makeFlowFrame(rid, nil, 1), reorderT0)
 	assert.Error(t, err, "duplicate buffered seq must fail")
 	assert.Nil(t, result)
 	assert.True(t,
@@ -1596,18 +1675,18 @@ func Test508_reorder_buffer_duplicate_buffered_seq(t *testing.T) {
 
 // TEST509: ReorderBuffer handles large seq gaps without DOS
 func Test509_reorder_buffer_large_gap_rejected(t *testing.T) {
-	rb := NewReorderBuffer(64)
+	rb := NewReorderBuffer(64, reorderT0)
 	rid := NewMessageIdRandom()
 
-	rb.Accept(makeFlowFrame(rid, nil, 0))
+	rb.Accept(makeFlowFrame(rid, nil, 0), reorderT0)
 
 	// Buffer up to 64 frames (leaving 1 slot — seq 1 through seq 65)
 	for seq := uint64(2); seq <= 65; seq++ {
-		rb.Accept(makeFlowFrame(rid, nil, seq))
+		rb.Accept(makeFlowFrame(rid, nil, seq), reorderT0)
 	}
 
 	// This should overflow the buffer
-	result, err := rb.Accept(makeFlowFrame(rid, nil, 66))
+	result, err := rb.Accept(makeFlowFrame(rid, nil, 66), reorderT0)
 	assert.Error(t, err, "large gap causing buffer overflow must fail")
 	assert.Nil(t, result)
 	assert.Contains(t, err.Error(), "overflow", "error must mention overflow")
@@ -1615,32 +1694,32 @@ func Test509_reorder_buffer_large_gap_rejected(t *testing.T) {
 
 // TEST510: ReorderBuffer with multiple interleaved gaps fills correctly
 func Test510_reorder_buffer_multiple_gaps(t *testing.T) {
-	rb := NewReorderBuffer(64)
+	rb := NewReorderBuffer(64, reorderT0)
 	rid := NewMessageIdRandom()
 
-	ready0, err := rb.Accept(makeFlowFrame(rid, nil, 0))
+	ready0, err := rb.Accept(makeFlowFrame(rid, nil, 0), reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, ready0, 1)
 
-	ready3, err := rb.Accept(makeFlowFrame(rid, nil, 3))
+	ready3, err := rb.Accept(makeFlowFrame(rid, nil, 3), reorderT0)
 	require.NoError(t, err)
 	assert.Empty(t, ready3, "seq 3 buffered")
 
-	ready5, err := rb.Accept(makeFlowFrame(rid, nil, 5))
+	ready5, err := rb.Accept(makeFlowFrame(rid, nil, 5), reorderT0)
 	require.NoError(t, err)
 	assert.Empty(t, ready5, "seq 5 buffered")
 
-	ready1, err := rb.Accept(makeFlowFrame(rid, nil, 1))
+	ready1, err := rb.Accept(makeFlowFrame(rid, nil, 1), reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, ready1, 1, "only seq 1 delivered, still missing 2")
 
-	ready2, err := rb.Accept(makeFlowFrame(rid, nil, 2))
+	ready2, err := rb.Accept(makeFlowFrame(rid, nil, 2), reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, ready2, 2, "delivers 2 and 3")
 	assert.Equal(t, uint64(2), ready2[0].Seq)
 	assert.Equal(t, uint64(3), ready2[1].Seq)
 
-	ready4, err := rb.Accept(makeFlowFrame(rid, nil, 4))
+	ready4, err := rb.Accept(makeFlowFrame(rid, nil, 4), reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, ready4, 2, "delivers 4 and 5")
 	assert.Equal(t, uint64(4), ready4[0].Seq)
@@ -1649,42 +1728,42 @@ func Test510_reorder_buffer_multiple_gaps(t *testing.T) {
 
 // TEST511: ReorderBuffer cleanup with buffered frames discards them
 func Test511_reorder_buffer_cleanup_with_buffered_frames(t *testing.T) {
-	rb := NewReorderBuffer(64)
+	rb := NewReorderBuffer(64, reorderT0)
 	rid := NewMessageIdRandom()
 
-	rb.Accept(makeFlowFrame(rid, nil, 0))
-	rb.Accept(makeFlowFrame(rid, nil, 2)) // buffered
-	rb.Accept(makeFlowFrame(rid, nil, 3)) // buffered
+	rb.Accept(makeFlowFrame(rid, nil, 0), reorderT0)
+	rb.Accept(makeFlowFrame(rid, nil, 2), reorderT0) // buffered
+	rb.Accept(makeFlowFrame(rid, nil, 3), reorderT0) // buffered
 
 	key := FlowKey{rid: rid.ToString(), xid: ""}
 	rb.CleanupFlow(key)
 
 	// After cleanup, seq 0 should work again (flow reset)
-	ready, err := rb.Accept(makeFlowFrame(rid, nil, 0))
+	ready, err := rb.Accept(makeFlowFrame(rid, nil, 0), reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, ready, 1)
 	assert.Equal(t, uint64(0), ready[0].Seq)
 
 	// Buffered frames 2,3 were discarded; seq 1 is now expected
-	ready1, err := rb.Accept(makeFlowFrame(rid, nil, 1))
+	ready1, err := rb.Accept(makeFlowFrame(rid, nil, 1), reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, ready1, 1)
 }
 
 // TEST512: ReorderBuffer delivers burst of consecutive buffered frames
 func Test512_reorder_buffer_burst_delivery(t *testing.T) {
-	rb := NewReorderBuffer(64)
+	rb := NewReorderBuffer(64, reorderT0)
 	rid := NewMessageIdRandom()
 
 	// Buffer seq 1-10 (all waiting for seq 0)
 	for seq := uint64(1); seq <= 10; seq++ {
-		ready, err := rb.Accept(makeFlowFrame(rid, nil, seq))
+		ready, err := rb.Accept(makeFlowFrame(rid, nil, seq), reorderT0)
 		require.NoError(t, err)
 		assert.Empty(t, ready, "seq %d buffered", seq)
 	}
 
 	// Now send seq 0 — should deliver all 11 frames at once
-	ready, err := rb.Accept(makeFlowFrame(rid, nil, 0))
+	ready, err := rb.Accept(makeFlowFrame(rid, nil, 0), reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, ready, 11, "delivers seq 0 plus 10 buffered frames")
 	for i, frame := range ready {
@@ -1694,7 +1773,7 @@ func Test512_reorder_buffer_burst_delivery(t *testing.T) {
 
 // TEST513: ReorderBuffer different frame types in same flow maintain order
 func Test513_reorder_buffer_mixed_types_same_flow(t *testing.T) {
-	rb := NewReorderBuffer(64)
+	rb := NewReorderBuffer(64, reorderT0)
 	rid := NewMessageIdRandom()
 
 	req := NewReq(rid, "cap:test", nil, "")
@@ -1704,10 +1783,10 @@ func Test513_reorder_buffer_mixed_types_same_flow(t *testing.T) {
 	chunk := &Frame{FrameType: FrameTypeChunk, Id: rid}
 	chunk.Seq = 0
 
-	rb.Accept(req) // buffered
-	rb.Accept(log) // buffered
+	rb.Accept(req, reorderT0) // buffered
+	rb.Accept(log, reorderT0) // buffered
 
-	ready, err := rb.Accept(chunk)
+	ready, err := rb.Accept(chunk, reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, ready, 3, "all three frames delivered in order")
 	assert.Equal(t, FrameTypeChunk, ready[0].FrameType)
@@ -1717,26 +1796,26 @@ func Test513_reorder_buffer_mixed_types_same_flow(t *testing.T) {
 
 // TEST514: ReorderBuffer with XID cleanup doesn't affect different XID
 func Test514_reorder_buffer_xid_cleanup_isolation(t *testing.T) {
-	rb := NewReorderBuffer(64)
+	rb := NewReorderBuffer(64, reorderT0)
 	rid := NewMessageIdRandom()
 	xidA := NewMessageIdRandom()
 	xidB := NewMessageIdRandom()
 
-	rb.Accept(makeFlowFrame(rid, &xidA, 0))
-	rb.Accept(makeFlowFrame(rid, &xidB, 0))
+	rb.Accept(makeFlowFrame(rid, &xidA, 0), reorderT0)
+	rb.Accept(makeFlowFrame(rid, &xidB, 0), reorderT0)
 
 	// Cleanup flow A
 	keyA := FlowKey{rid: rid.ToString(), xid: xidA.ToString()}
 	rb.CleanupFlow(keyA)
 
 	// Flow B should still expect seq 1
-	ready, err := rb.Accept(makeFlowFrame(rid, &xidB, 1))
+	ready, err := rb.Accept(makeFlowFrame(rid, &xidB, 1), reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, ready, 1)
 	assert.Equal(t, uint64(1), ready[0].Seq)
 
 	// Flow A was reset, seq 0 works again
-	readyA, err := rb.Accept(makeFlowFrame(rid, &xidA, 0))
+	readyA, err := rb.Accept(makeFlowFrame(rid, &xidA, 0), reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, readyA, 1)
 }
@@ -1744,30 +1823,30 @@ func Test514_reorder_buffer_xid_cleanup_isolation(t *testing.T) {
 // TEST515: ReorderBuffer overflow error includes diagnostic information
 func Test515_reorder_buffer_overflow_error_details(t *testing.T) {
 	maxBuffer := 3
-	rb := NewReorderBuffer(maxBuffer)
+	rb := NewReorderBuffer(maxBuffer, reorderT0)
 	rid := NewMessageIdRandom()
 
 	// Fill buffer to capacity
 	for seq := uint64(1); seq <= 3; seq++ {
-		rb.Accept(makeFlowFrame(rid, nil, seq))
+		rb.Accept(makeFlowFrame(rid, nil, seq), reorderT0)
 	}
 
-	_, err := rb.Accept(makeFlowFrame(rid, nil, 4))
+	_, err := rb.Accept(makeFlowFrame(rid, nil, 4), reorderT0)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "overflow", "must mention overflow")
 }
 
 // TEST516: ReorderBuffer stale error includes diagnostic information
 func Test516_reorder_buffer_stale_error_details(t *testing.T) {
-	rb := NewReorderBuffer(64)
+	rb := NewReorderBuffer(64, reorderT0)
 	rid := NewMessageIdRandom()
 
-	rb.Accept(makeFlowFrame(rid, nil, 0))
-	rb.Accept(makeFlowFrame(rid, nil, 1))
-	rb.Accept(makeFlowFrame(rid, nil, 2))
+	rb.Accept(makeFlowFrame(rid, nil, 0), reorderT0)
+	rb.Accept(makeFlowFrame(rid, nil, 1), reorderT0)
+	rb.Accept(makeFlowFrame(rid, nil, 2), reorderT0)
 
 	// Send stale seq 1
-	_, err := rb.Accept(makeFlowFrame(rid, nil, 1))
+	_, err := rb.Accept(makeFlowFrame(rid, nil, 1), reorderT0)
 	require.Error(t, err)
 	assert.True(t,
 		strings.Contains(err.Error(), "stale") || strings.Contains(err.Error(), "duplicate"),
@@ -1792,11 +1871,11 @@ func Test517_flow_key_none_vs_some_xid(t *testing.T) {
 
 // TEST518: ReorderBuffer handles zero-length ready vec correctly
 func Test518_reorder_buffer_empty_ready_vec(t *testing.T) {
-	rb := NewReorderBuffer(64)
+	rb := NewReorderBuffer(64, reorderT0)
 	rid := NewMessageIdRandom()
 
 	// Send seq 1 first — should return empty slice (buffered)
-	ready, err := rb.Accept(makeFlowFrame(rid, nil, 1))
+	ready, err := rb.Accept(makeFlowFrame(rid, nil, 1), reorderT0)
 	require.NoError(t, err)
 	assert.Empty(t, ready, "buffered frame returns empty slice")
 	assert.Equal(t, 0, len(ready))
@@ -1804,43 +1883,43 @@ func Test518_reorder_buffer_empty_ready_vec(t *testing.T) {
 
 // TEST519: ReorderBuffer state persists across accept calls
 func Test519_reorder_buffer_state_persistence(t *testing.T) {
-	rb := NewReorderBuffer(64)
+	rb := NewReorderBuffer(64, reorderT0)
 	rid := NewMessageIdRandom()
 
 	// First call: buffer seq 2
-	rb.Accept(makeFlowFrame(rid, nil, 2))
+	rb.Accept(makeFlowFrame(rid, nil, 2), reorderT0)
 
 	// Second call: send seq 1, still buffered (missing 0)
-	ready, err := rb.Accept(makeFlowFrame(rid, nil, 1))
+	ready, err := rb.Accept(makeFlowFrame(rid, nil, 1), reorderT0)
 	require.NoError(t, err)
 	assert.Empty(t, ready, "seq 1 buffered, still waiting for seq 0")
 
 	// Third call: send seq 0, should deliver 0, 1, 2
-	ready, err = rb.Accept(makeFlowFrame(rid, nil, 0))
+	ready, err = rb.Accept(makeFlowFrame(rid, nil, 0), reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, ready, 3, "state persisted correctly")
 }
 
 // TEST520: ReorderBuffer max_buffer_per_flow is per-flow not global
 func Test520_reorder_buffer_per_flow_limit(t *testing.T) {
-	rb := NewReorderBuffer(2) // max 2 buffered per flow
+	rb := NewReorderBuffer(2, reorderT0) // max 2 buffered per flow
 	ridA := NewMessageIdRandom()
 	ridB := NewMessageIdRandom()
 
 	// Flow A: buffer 2 frames (at limit)
-	rb.Accept(makeFlowFrame(ridA, nil, 1))
-	rb.Accept(makeFlowFrame(ridA, nil, 2))
+	rb.Accept(makeFlowFrame(ridA, nil, 1), reorderT0)
+	rb.Accept(makeFlowFrame(ridA, nil, 2), reorderT0)
 
 	// Flow B: can still buffer 2 frames (separate limit)
-	rb.Accept(makeFlowFrame(ridB, nil, 1))
-	rb.Accept(makeFlowFrame(ridB, nil, 2))
+	rb.Accept(makeFlowFrame(ridB, nil, 1), reorderT0)
+	rb.Accept(makeFlowFrame(ridB, nil, 2), reorderT0)
 
 	// Flow A: overflow
-	_, errA := rb.Accept(makeFlowFrame(ridA, nil, 3))
+	_, errA := rb.Accept(makeFlowFrame(ridA, nil, 3), reorderT0)
 	assert.Error(t, errA, "flow A overflows")
 
 	// Flow B: also overflow
-	_, errB := rb.Accept(makeFlowFrame(ridB, nil, 3))
+	_, errB := rb.Accept(makeFlowFrame(ridB, nil, 3), reorderT0)
 	assert.Error(t, errB, "flow B also overflows")
 }
 
@@ -1968,16 +2047,16 @@ func Test528_relay_frames_use_uint_zero_id(t *testing.T) {
 
 // TEST460: Terminal ERR frame flows through correctly
 func Test460_reorder_buffer_err_frame(t *testing.T) {
-	rb := NewReorderBuffer(10)
+	rb := NewReorderBuffer(10, reorderT0)
 	rid := NewMessageIdRandom()
 
 	f0 := NewReq(rid, "cap:test", nil, "")
 	f0.Seq = 0
-	rb.Accept(f0)
+	rb.Accept(f0, reorderT0)
 
 	errFrame := NewErr(rid, "ERR_TEST", AttributionClassInternal, "test error", nil)
 	errFrame.Seq = 1
-	r, err := rb.Accept(errFrame)
+	r, err := rb.Accept(errFrame, reorderT0)
 	require.NoError(t, err)
 	assert.Len(t, r, 1)
 	assert.Equal(t, FrameTypeErr, r[0].FrameType)
@@ -2119,14 +2198,14 @@ func Test7011_credit_is_non_flow(t *testing.T) {
 	assert.Equal(t, uint64(1), chunk2.Seq, "flow seq must be contiguous across a Credit")
 
 	// ReorderBuffer returns Credit immediately even while the flow is gapped
-	buffer := NewReorderBuffer(8)
+	buffer := NewReorderBuffer(8, reorderT0)
 	gapped := NewChunk(rid, "s1", 5, []byte{3}, 5, 1)
 	gapped.Seq = 5
-	delivered, err := buffer.Accept(gapped)
+	delivered, err := buffer.Accept(gapped, reorderT0)
 	require.NoError(t, err)
 	assert.Empty(t, delivered, "out-of-order flow frame must be buffered")
 	creditFrame := NewCredit(rid, &streamID, 4, CreditDirectionResponse)
-	delivered2, err := buffer.Accept(creditFrame)
+	delivered2, err := buffer.Accept(creditFrame, reorderT0)
 	require.NoError(t, err)
 	require.Len(t, delivered2, 1, "Credit must bypass the reorder buffer and deliver immediately")
 	assert.Equal(t, FrameTypeCredit, delivered2[0].FrameType)
@@ -2176,7 +2255,7 @@ func Test7013_cbor_rejects_credit_without_count(t *testing.T) {
 // TEST7026: An out-of-order terminal is buffered until the gap fills; buffered pre-terminal frames flush ahead of it in seq order, and only then may the flow be cleaned up
 func Test7026_reorder_flushes_pre_terminal_before_cleanup(t *testing.T) {
 	rid := NewMessageIdRandom()
-	buffer := NewReorderBuffer(8)
+	buffer := NewReorderBuffer(8, reorderT0)
 
 	mk := func(seq uint64, ftype FrameType) *Frame {
 		f := NewFrame(ftype, rid)
@@ -2185,22 +2264,22 @@ func Test7026_reorder_flushes_pre_terminal_before_cleanup(t *testing.T) {
 	}
 
 	// seq 0 delivers immediately.
-	delivered, err := buffer.Accept(mk(0, FrameTypeChunk))
+	delivered, err := buffer.Accept(mk(0, FrameTypeChunk), reorderT0)
 	require.NoError(t, err)
 	require.Len(t, delivered, 1)
 
 	// seq 2 (chunk) and seq 3 (END) arrive out of order — both buffered,
 	// nothing delivered, no premature cleanup possible.
-	d2, err := buffer.Accept(mk(2, FrameTypeChunk))
+	d2, err := buffer.Accept(mk(2, FrameTypeChunk), reorderT0)
 	require.NoError(t, err)
 	assert.Empty(t, d2)
-	d3, err := buffer.Accept(mk(3, FrameTypeEnd))
+	d3, err := buffer.Accept(mk(3, FrameTypeEnd), reorderT0)
 	require.NoError(t, err)
 	assert.Empty(t, d3)
 
 	// The gap fills: seq 1 arrives → 1, 2, 3(END) all deliver in order.
 	// The terminal is DELIVERED strictly after every pre-terminal frame.
-	delivered4, err := buffer.Accept(mk(1, FrameTypeChunk))
+	delivered4, err := buffer.Accept(mk(1, FrameTypeChunk), reorderT0)
 	require.NoError(t, err)
 	require.Len(t, delivered4, 3)
 	seqs := []uint64{delivered4[0].Seq, delivered4[1].Seq, delivered4[2].Seq}
@@ -2210,7 +2289,7 @@ func Test7026_reorder_flushes_pre_terminal_before_cleanup(t *testing.T) {
 	// Cleanup after delivered terminal (as the relay does, post-drain): the
 	// flow state resets and a fresh flow under the same key starts cleanly at seq 0.
 	buffer.CleanupFlow(FlowKeyFromFrame(delivered4[2]))
-	fresh, err := buffer.Accept(mk(0, FrameTypeChunk))
+	fresh, err := buffer.Accept(mk(0, FrameTypeChunk), reorderT0)
 	require.NoError(t, err)
 	require.Len(t, fresh, 1, "cleaned flow accepts a fresh seq 0")
 }
