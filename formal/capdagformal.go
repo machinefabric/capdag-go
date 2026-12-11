@@ -662,12 +662,13 @@ func (t frameTypeDescriptor) Decode(r *lungo.Reader) (FrameType, error) {
 
 // Reorder is Lean's CapDAG.Bifaci.Flow.Reorder.
 type Reorder struct {
-	Expected *big.Int
-	Held     []*big.Int
+	Expected     *big.Int
+	Held         []*big.Int
+	WaitingSince lungo.Option[*big.Int]
 }
 
 // ReorderFingerprint is the layout fingerprint of Lean's CapDAG.Bifaci.Flow.Reorder: a package using Reorder from this one checks it.
-const ReorderFingerprint = "d1e8b655f24db5e8b2348d6d41084a5c454346eb0a81fcf11b671432e72291bf"
+const ReorderFingerprint = "de9e2e8acd0a8a9b0dde1ab6744f24bc7af67669ccf1fd6df4a532589a4fa13c"
 
 type reorderDescriptor struct{}
 
@@ -684,6 +685,9 @@ func (t reorderDescriptor) Encode(w *lungo.Writer, v Reorder) error {
 		return err
 	}
 	if err := lungo.ListType(lungo.NatType).Encode(w, v.Held); err != nil {
+		return err
+	}
+	if err := lungo.OptionType(lungo.NatType).Encode(w, v.WaitingSince); err != nil {
 		return err
 	}
 	return nil
@@ -708,10 +712,15 @@ func (t reorderDescriptor) Decode(r *lungo.Reader) (Reorder, error) {
 		return v, err
 	}
 	v.Held = f1
+	f2, err := lungo.OptionType(lungo.NatType).Decode(r)
+	if err != nil {
+		return v, err
+	}
+	v.WaitingSince = f2
 	return v, nil
 }
 
-// Accepted is Lean's CapDAG.Bifaci.Flow.Accepted: one of AcceptedDeliver, AcceptedHold, AcceptedStale, AcceptedDuplicate, AcceptedOverflow.
+// Accepted is Lean's CapDAG.Bifaci.Flow.Accepted: one of AcceptedDeliver, AcceptedHold, AcceptedStale, AcceptedDuplicate, AcceptedOverflow, AcceptedExpired.
 type Accepted interface{ isAccepted() }
 
 // AcceptedDeliver is Lean's CapDAG.Bifaci.Flow.Accepted.deliver.
@@ -744,8 +753,15 @@ type AcceptedOverflow struct{}
 
 func (AcceptedOverflow) isAccepted() {}
 
+// AcceptedExpired is Lean's CapDAG.Bifaci.Flow.Accepted.expired.
+type AcceptedExpired struct {
+	Missing *big.Int
+}
+
+func (AcceptedExpired) isAccepted() {}
+
 // AcceptedFingerprint is the layout fingerprint of Lean's CapDAG.Bifaci.Flow.Accepted: a package using Accepted from this one checks it.
-const AcceptedFingerprint = "a821d7a044f52a71dfd932fff60d2f3560ce5197658283853a56fb54aa96b69b"
+const AcceptedFingerprint = "b4b7a243491794fd45135d55adcec5e9be2299c38ba2a8111180272537b5dafd"
 
 type acceptedDescriptor struct{}
 
@@ -807,6 +823,17 @@ func (t acceptedDescriptor) Encode(w *lungo.Writer, v Accepted) error {
 			return lungo.Malformed("a nil *AcceptedOverflow")
 		}
 		return t.Encode(w, *x)
+	case AcceptedExpired:
+		w.U32(5)
+		if err := lungo.NatType.Encode(w, x.Missing); err != nil {
+			return err
+		}
+		return nil
+	case *AcceptedExpired:
+		if x == nil {
+			return lungo.Malformed("a nil *AcceptedExpired")
+		}
+		return t.Encode(w, *x)
 	}
 	return lungo.Malformed("a nil Accepted")
 }
@@ -846,6 +873,14 @@ func (t acceptedDescriptor) Decode(r *lungo.Reader) (Accepted, error) {
 		return v, nil
 	case 4:
 		var v AcceptedOverflow
+		return v, nil
+	case 5:
+		var v AcceptedExpired
+		f0, err := lungo.NatType.Decode(r)
+		if err != nil {
+			return nil, err
+		}
+		v.Missing = f0
 		return v, nil
 	}
 	return nil, lungo.Malformed("constructor index %d of CapDAG.Bifaci.Flow.Accepted", c)
@@ -4363,8 +4398,8 @@ func OfCode(a *big.Int) (result lungo.Option[FrameType], err error) {
 	return lungo.DecodeValue(program(), status, out, lungo.OptionType(FrameTypeType()))
 }
 
-// Accept is Lean's CapDAG.Bifaci.Flow.Reorder.accept : CapDAG.Bifaci.Flow.Reorder → Nat → Nat → CapDAG.Bifaci.Flow.Accepted
-func Accept(r_ Reorder, seq *big.Int, limit *big.Int) (result Accepted, err error) {
+// Accept is Lean's CapDAG.Bifaci.Flow.Reorder.accept : CapDAG.Bifaci.Flow.Reorder → Nat → Nat → Nat → CapDAG.Bifaci.Flow.Accepted
+func Accept(r_ Reorder, seq *big.Int, limit *big.Int, now *big.Int) (result Accepted, err error) {
 	w := lungo.NewCall(program())
 	defer w.Release()
 	if err = ReorderType().Encode(w, r_); err != nil {
@@ -4376,8 +4411,36 @@ func Accept(r_ Reorder, seq *big.Int, limit *big.Int) (result Accepted, err erro
 	if err = lungo.NatType.Encode(w, limit); err != nil {
 		return
 	}
+	if err = lungo.NatType.Encode(w, now); err != nil {
+		return
+	}
 	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dBifaci_dFlow_dReorder_daccept), w.Bytes())
 	return lungo.DecodeValue(program(), status, out, AcceptedType())
+}
+
+// Due is Lean's CapDAG.Bifaci.Flow.Reorder.due : CapDAG.Bifaci.Flow.Reorder → Option Nat
+func Due(r_ Reorder) (result lungo.Option[*big.Int], err error) {
+	w := lungo.NewCall(program())
+	defer w.Release()
+	if err = ReorderType().Encode(w, r_); err != nil {
+		return
+	}
+	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dBifaci_dFlow_dReorder_ddue), w.Bytes())
+	return lungo.DecodeValue(program(), status, out, lungo.OptionType(lungo.NatType))
+}
+
+// Overdue is Lean's CapDAG.Bifaci.Flow.Reorder.overdue : CapDAG.Bifaci.Flow.Reorder → Nat → Option Nat
+func Overdue(r_ Reorder, now *big.Int) (result lungo.Option[*big.Int], err error) {
+	w := lungo.NewCall(program())
+	defer w.Release()
+	if err = ReorderType().Encode(w, r_); err != nil {
+		return
+	}
+	if err = lungo.NatType.Encode(w, now); err != nil {
+		return
+	}
+	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dBifaci_dFlow_dReorder_doverdue), w.Bytes())
+	return lungo.DecodeValue(program(), status, out, lungo.OptionType(lungo.NatType))
 }
 
 // ReorderStart is Lean's CapDAG.Bifaci.Flow.Reorder.start : CapDAG.Bifaci.Flow.Reorder
@@ -4386,6 +4449,14 @@ func ReorderStart() (result Reorder, err error) {
 	defer w.Release()
 	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dBifaci_dFlow_dReorder_dstart), w.Bytes())
 	return lungo.DecodeValue(program(), status, out, ReorderType())
+}
+
+// GapDeadline is Lean's CapDAG.Bifaci.Flow.gapDeadline : Nat
+func GapDeadline() (result *big.Int, err error) {
+	w := lungo.NewCall(program())
+	defer w.Release()
+	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dBifaci_dFlow_dgapDeadline), w.Bytes())
+	return lungo.DecodeValue(program(), status, out, lungo.NatType)
 }
 
 // Initial is Lean's CapDAG.Bifaci.Hold.Held.initial : CapDAG.Bifaci.Hold.Held

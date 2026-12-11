@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	model "github.com/machinefabric/capdag-go/formal"
@@ -1470,11 +1472,18 @@ func (sa *SeqAssigner) Remove(key FlowKey) {
 // =============================================================================
 
 // flowState holds per-flow state for the reorder buffer: the model's picture
-// of the flow — the number expected next and the numbers held — and the held
-// frames themselves.
+// of the flow — the number expected next, the numbers held, and when it began
+// waiting for the one expected — and the held frames themselves.
 type flowState struct {
 	order  model.Reorder
 	buffer map[uint64]*Frame
+}
+
+// ReorderGapDeadline is how long a flow waits for a missing frame while frames
+// behind it are held, as the model states it (gapDeadline, 30 seconds). A flow
+// held past it ends with a protocol error naming the flow and the missing seq.
+func ReorderGapDeadline() time.Duration {
+	return time.Duration(count(decided(model.GapDeadline()))) * time.Millisecond
 }
 
 // ReorderBuffer validates and reorders frames at relay boundaries.
@@ -1482,32 +1491,68 @@ type flowState struct {
 // and buffers out-of-order frames until gaps are filled.
 //
 // What an arriving frame does — delivered with those it releases, held, or
-// refused — is the proved model's decision (formal/CapDAG/Bifaci/Flow.lean):
-// frames are handed on in the order they were written, and none is lost.
+// refused — and when a gap has been held too long is the proved model's
+// decision (formal/CapDAG/Bifaci/Flow.lean): frames are handed on in the
+// order they were written, none is lost, and no gap is held forever. This
+// keeps the frames and reads the clock: times are read as milliseconds since
+// the buffer's origin.
 //
 // Protocol errors:
 // - Stale/duplicate seq (frame.seq < expected_seq)
 // - Buffer overflow (buffered frames exceed MaxBufferPerFlow)
+// - A gap held past the deadline (ReorderGapDeadline): found when a frame
+//   arrives, or when the owner calls Expire at the time NextDue names because
+//   nothing arrived
 //
 // (matches Rust ReorderBuffer)
 type ReorderBuffer struct {
 	flows            map[FlowKey]*flowState
 	MaxBufferPerFlow int
+	origin           time.Time
 }
 
-// NewReorderBuffer creates a new ReorderBuffer with the given per-flow capacity.
-func NewReorderBuffer(maxBufferPerFlow int) *ReorderBuffer {
+// NewReorderBuffer creates a new ReorderBuffer with the given per-flow
+// capacity, whose clock starts at origin.
+func NewReorderBuffer(maxBufferPerFlow int, origin time.Time) *ReorderBuffer {
 	return &ReorderBuffer{
 		flows:            make(map[FlowKey]*flowState),
 		MaxBufferPerFlow: maxBufferPerFlow,
+		origin:           origin,
 	}
 }
 
-// Accept accepts a frame into the reorder buffer.
+// clock is now on the model's clock: whole milliseconds since the origin.
+func (rb *ReorderBuffer) clock(now time.Time) *big.Int {
+	elapsed := now.Sub(rb.origin)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	return nat(uint64(elapsed / time.Millisecond))
+}
+
+// describe is the flow's key as an error names it.
+func (key FlowKey) describe() string {
+	if key.xid == "" {
+		return fmt.Sprintf("rid=%s", key.rid)
+	}
+	return fmt.Sprintf("rid=%s xid=%s", key.rid, key.xid)
+}
+
+// expired is the protocol error for a flow held past its deadline.
+func (rb *ReorderBuffer) expired(key FlowKey, state *flowState, missing *big.Int) error {
+	return fmt.Errorf(
+		"reorder gap past its deadline: flow %s is missing seq %d after waiting %d ms "+
+			"with %d frames held behind it",
+		key.describe(), count(missing), ReorderGapDeadline().Milliseconds(), len(state.buffer),
+	)
+}
+
+// Accept accepts a frame arriving at now into the reorder buffer.
 // Returns a slice of frames ready for delivery (in seq order).
 // Non-flow frames bypass reordering and are returned immediately.
-// Returns error for stale/duplicate seq or buffer overflow.
-func (rb *ReorderBuffer) Accept(frame *Frame) ([]*Frame, error) {
+// Returns error for stale/duplicate seq, buffer overflow, or a gap held past
+// its deadline.
+func (rb *ReorderBuffer) Accept(frame *Frame, now time.Time) ([]*Frame, error) {
 	if !frame.IsFlowFrame() {
 		return []*Frame{frame}, nil
 	}
@@ -1523,7 +1568,7 @@ func (rb *ReorderBuffer) Accept(frame *Frame) ([]*Frame, error) {
 	}
 
 	expected := count(state.order.Expected)
-	switch accepted := decided(model.Accept(state.order, nat(frame.Seq), nat(uint64(rb.MaxBufferPerFlow)))).(type) {
+	switch accepted := decided(model.Accept(state.order, nat(frame.Seq), nat(uint64(rb.MaxBufferPerFlow)), rb.clock(now))).(type) {
 	case model.AcceptedDeliver:
 		// In order: this frame, then every held frame it releases.
 		state.buffer[frame.Seq] = frame
@@ -1560,9 +1605,43 @@ func (rb *ReorderBuffer) Accept(frame *Frame) ([]*Frame, error) {
 			"stale/duplicate seq: expected >= %d but got %d",
 			expected, frame.Seq,
 		)
+	case model.AcceptedExpired:
+		return nil, rb.expired(key, state, accepted.Missing)
 	default:
 		panic(fmt.Sprintf("BUG: unknown answer to an arriving frame: %T", accepted))
 	}
+}
+
+// NextDue is the earliest time a flow's wait for a missing frame runs out, and
+// false if no flow is waiting: the owner calls Expire then if no frame has
+// arrived to find it first.
+func (rb *ReorderBuffer) NextDue() (time.Time, bool) {
+	var earliest time.Time
+	found := false
+	for _, state := range rb.flows {
+		due := decided(model.Due(state.order))
+		if !due.Valid {
+			continue
+		}
+		at := rb.origin.Add(time.Duration(count(due.Value)) * time.Millisecond)
+		if !found || at.Before(earliest) {
+			earliest, found = at, true
+		}
+	}
+	return earliest, found
+}
+
+// Expire looks at every flow at now, with nothing arriving: a flow whose wait
+// for a missing frame has run out is a protocol error naming the flow and the
+// seq it is missing.
+func (rb *ReorderBuffer) Expire(now time.Time) error {
+	clock := rb.clock(now)
+	for key, state := range rb.flows {
+		if missing := decided(model.Overdue(state.order, clock)); missing.Valid {
+			return rb.expired(key, state, missing.Value)
+		}
+	}
+	return nil
 }
 
 // CleanupFlow removes flow state after terminal frame delivery (END/ERR).
