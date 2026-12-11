@@ -143,6 +143,8 @@ type cartridgeEvent struct {
 	generation   uint64
 	frame        *Frame
 	isDeath      bool
+	// streamEnd is how the cartridge's output ended, on a death.
+	streamEnd streamEnd
 }
 
 // rxidKey composes the (XID, RID) tuple used to route incoming
@@ -210,10 +212,16 @@ type ManagedCartridge struct {
 	// death report quotes.
 	stderrMu   sync.Mutex
 	stderrTail string
-	// stderrDone is closed when the drain has read the stream to its end.
+	// stderrDone is closed when the stderr drain has read the stream to its
+	// end; the death report waits on it, bounded, for the last lines.
 	stderrDone chan struct{}
-	manifest   []byte
-	limits     Limits
+	// pipes are this host's ends of the process's stdout and stderr, closed
+	// once its death is handled. The process is waited for with
+	// os.Process.Wait rather than exec.Cmd.Wait, which would close them
+	// under the stderr drain.
+	pipes    []io.Closer
+	manifest []byte
+	limits   Limits
 	// caps is the flat URN view derived from capGroups (kept in sync
 	// alongside it to avoid recomputing on every cap-table rebuild).
 	caps []string
@@ -1255,7 +1263,7 @@ func (h *CartridgeHost) Run(relayRead io.Reader, relayWrite io.Writer, resourceF
 				continue
 			}
 			if event.isDeath {
-				h.handleCartridgeDeath(event.cartridgeIdx, event.generation, out)
+				h.handleCartridgeDeath(event.cartridgeIdx, event.generation, event.streamEnd, out)
 			} else if event.frame != nil {
 				h.handleCartridgeFrame(event.cartridgeIdx, event.frame, out)
 			}
@@ -1322,9 +1330,9 @@ func (h *CartridgeHost) retireKillLocked(cartridgeIdx int) {
 		close(cartridge.writerCh)
 		cartridge.writerCh = nil
 	}
+	// Killed here and collected by the death its reader then reports.
 	if cartridge.cmd != nil && cartridge.cmd.Process != nil {
 		cartridge.cmd.Process.Kill()
-		cartridge.cmd = nil
 	}
 	cartridge.running = false
 }
@@ -2028,7 +2036,7 @@ func drainCartridgeStderr(cartridge *ManagedCartridge, stderr io.Reader) {
 	}
 }
 
-func (h *CartridgeHost) handleCartridgeDeath(cartridgeIdx int, generation uint64, relayWriter *relayOutbound) {
+func (h *CartridgeHost) handleCartridgeDeath(cartridgeIdx int, generation uint64, end streamEnd, relayWriter *relayOutbound) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -2049,10 +2057,27 @@ func (h *CartridgeHost) handleCartridgeDeath(cartridgeIdx int, generation uint64
 		cartridge.writerCh = nil
 	}
 
-	// The process has ended, or is ended now; what it wrote on stderr to the
-	// last line is what the report quotes.
-	stderrTail := cartridge.stoppedStderr(cartridge.cmd)
+	// How the process ended. A retired one is ended by the host; one whose
+	// output ended on its own is given time to exit, since a crash closes its
+	// output before it is collected; one that wrote something that is not a
+	// frame is ended now.
+	ended := processEnd{kind: processNone}
+	if cartridge.cmd != nil && cartridge.cmd.Process != nil {
+		wait := time.Duration(0)
+		if !cartridge.retired && (end.kind == streamClosed || end.kind == streamBroken) {
+			wait = exitWaitLimit
+		}
+		ended = awaitExit(cartridge.cmd.Process, wait)
+	}
 	cartridge.cmd = nil
+	// The process has ended, so its stderr ends: what it wrote to the last
+	// line is what the report quotes.
+	stderrTail := cartridge.stoppedStderr(nil)
+	cartridge.stderrDone = nil
+	for _, pipe := range cartridge.pipes {
+		pipe.Close()
+	}
+	cartridge.pipes = nil
 
 	// Send ERR for all pending requests this cartridge was involved
 	// in — both the request bodies it was handling (incomingRxids)
@@ -2069,9 +2094,9 @@ func (h *CartridgeHost) handleCartridgeDeath(cartridgeIdx int, generation uint64
 	// healthy process crashed. Both are Environment — the cause is outside the
 	// engine either way. Mirrors Rust ShutdownReason::RosterRetired.
 	deathCode := "CARTRIDGE_DIED"
-	deathReason := fmt.Sprintf("cartridge %d died", cartridgeIdx)
+	deathReason := deathReport(cartridge.path, end, ended)
 	if stderrTail != "" {
-		deathReason = fmt.Sprintf("cartridge %d died. stderr:\n%s", cartridgeIdx, stderrTail)
+		deathReason = fmt.Sprintf("%s stderr:\n%s", deathReason, stderrTail)
 	}
 	if h.cartridges[cartridgeIdx].retired {
 		deathCode = "CARTRIDGE_RETIRED"
@@ -2157,7 +2182,12 @@ func (h *CartridgeHost) readerLoop(cartridgeIdx int, generation uint64, reader *
 	for {
 		frame, err := reader.ReadFrame()
 		if err != nil {
-			h.eventCh <- cartridgeEvent{cartridgeIdx: cartridgeIdx, generation: generation, isDeath: true}
+			h.eventCh <- cartridgeEvent{
+				cartridgeIdx: cartridgeIdx,
+				generation:   generation,
+				isDeath:      true,
+				streamEnd:    streamEndFromReadError(err),
+			}
 			return
 		}
 		h.eventCh <- cartridgeEvent{cartridgeIdx: cartridgeIdx, generation: generation, frame: frame}
@@ -2215,6 +2245,7 @@ func (h *CartridgeHost) spawnCartridgeLocked(cartridgeIdx int) error {
 		return fmt.Errorf("failed to start cartridge: %w", err)
 	}
 	cartridge.cmd = cmd
+	cartridge.pipes = []io.Closer{stdout, stderr}
 	cartridge.stderrMu.Lock()
 	cartridge.stderrTail = ""
 	cartridge.stderrMu.Unlock()

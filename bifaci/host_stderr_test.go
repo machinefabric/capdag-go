@@ -28,6 +28,10 @@ func TestMain(m *testing.M) {
 	if os.Getenv(dyingCartridgeEnv) != "" {
 		os.Exit(runDyingCartridge())
 	}
+	if how := os.Getenv(dieHowVariable); how != "" {
+		os.Unsetenv(dieHowVariable)
+		dieMidFrame(how)
+	}
 	os.Exit(m.Run())
 }
 
