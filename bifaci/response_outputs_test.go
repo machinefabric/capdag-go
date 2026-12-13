@@ -293,12 +293,18 @@ func Test12719_a_request_answers_on_every_declared_output(t *testing.T) {
 // the runtime does, and returns every frame it put on the wire.
 func liveRun(t *testing.T, capUrn string, manifest *CapManifest, handler HandlerFunc) []Frame {
 	t.Helper()
+	return liveRunAs(t, NewMessageIdRandom(), capUrn, manifest, handler)
+}
+
+// liveRunAs is liveRun for a request that arrived with the id given.
+func liveRunAs(t *testing.T, requestID MessageId, capUrn string, manifest *CapManifest, handler HandlerFunc) []Frame {
+	t.Helper()
 	var wire bytes.Buffer
 	writer := newSyncFrameWriter(NewFrameWriter(&wire), NewDropCounters(), NewStragglerCounters())
 	input := newUnboundedFrameChan()
 	input.Close()
 	runLiveHandler(&liveHandlerRequest{
-		requestID: NewMessageIdRandom(),
+		requestID: requestID,
 		capUrn:    capUrn,
 		pattern:   capUrn,
 		handler:   handler,
@@ -1043,4 +1049,25 @@ func Test12731_a_request_stream_that_names_an_output_is_refused(t *testing.T) {
 	assert.Equal(t, 0, countOf(handled, FrameTypeStreamStart), "nothing of the request is read as an argument")
 	assert.Equal(t, 0, countOf(handled, FrameTypeChunk))
 	assert.Equal(t, 0, countOf(handled, FrameTypeEnd), "the handler's input ends short of END")
+}
+
+// TEST8098: a request whose id is a number, as a host may give it, is answered
+// like any other: each output the cap declares is opened on a stream of its
+// own, and none of them is named from the id's text, which for a number is as
+// short as one digit.
+func Test8098_a_request_with_a_numeric_id_opens_a_stream_for_each_output(t *testing.T) {
+	definition := regressCap(t)
+	manifest := createTestManifest("Regress", "1.0.0", "Test", []*cap.Cap{definition})
+
+	for _, id := range []uint64{0, 5, 12345678901} {
+		all := liveRunAs(t, NewMessageIdFromUint(id), definition.UrnString(), manifest, mainOnly)
+		sent := startsOf(all)
+		ids := map[string]bool{}
+		for _, each := range sent {
+			ids[each.streamID] = true
+		}
+		assert.Len(t, ids, len(sent), "request %d: each stream has an id of its own: %+v", id, sent)
+		assert.Len(t, sent, 2, "request %d: the fit, and the residuals as an empty sequence", id)
+		assert.Equal(t, 0, countOf(all, FrameTypeErr), "request %d: the request did not fail", id)
+	}
 }

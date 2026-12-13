@@ -1333,7 +1333,6 @@ func runLiveHandler(qr *liveHandlerRequest, manifest *CapManifest, writer *syncF
 	// lib-runtime cartridge satisfies the engine's effect audit by
 	// construction. An underivable label is a broken cap declaration: fail
 	// the request, never fall back.
-	opened := 0
 	// The handler was chosen for a cap with a definition
 	// (FindHandlerWithPattern): the one its outputs are made from.
 	chosen, patternErr := urn.NewCapUrnFromString(qr.pattern)
@@ -1345,8 +1344,9 @@ func runLiveHandler(qr *liveHandlerRequest, manifest *CapManifest, writer *syncF
 		panic(fmt.Sprintf("BUG: a handler was chosen for '%s', which has no definition", qr.pattern))
 	}
 	outputs, deriveErr := responseOutputsForCap(qr.capUrn, definition, implementationName(manifest), func(label string, output *string, rule labelRule) outputStream {
-		streamID := fmt.Sprintf("resp-%s-%d", requestID.ToString()[:8], opened)
-		opened++
+		// A stream id of its own, as the reference gives each output: a
+		// request id may be a number, whose text is no prefix to cut.
+		streamID := NewMessageIdRandom().ToString()
 		stream := newThreadSafeEmitter(writer, requestID, qr.routingId, streamID, label, limits.MaxChunk, creditRouter, uint64(limits.InitialCredit))
 		stream.output = output
 		stream.labelRule = rule
