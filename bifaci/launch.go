@@ -79,3 +79,12 @@ func Command(entry string, arguments ...string) *exec.Cmd {
 	cmd.Env = CartridgeEnv()
 	return cmd
 }
+
+// CommandOn builds an exec.Cmd that runs a script entry on `interpreter`, the
+// one its project's environment names, with `arguments`: the interpreter is
+// the project's, never whichever the platform finds first.
+func CommandOn(interpreter, entry string, arguments ...string) *exec.Cmd {
+	cmd := exec.Command(interpreter, append([]string{entry}, arguments...)...)
+	cmd.Env = CartridgeEnv()
+	return cmd
+}

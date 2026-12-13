@@ -34,3 +34,14 @@ func EntryFile(language *StubLanguage, name string) string {
 func Command(entry string, arguments ...string) *exec.Cmd {
 	return bifaci.Command(entry, arguments...)
 }
+
+// Command runs the entry with `arguments`, on its project's interpreter when
+// it has one.
+func (e FoundEntry) Command(arguments ...string) *exec.Cmd {
+	if e.Interpreter != "" {
+		return bifaci.CommandOn(e.Interpreter, e.Path, arguments...)
+	}
+	// Through the launcher: a `.py` entry is run under its interpreter, since
+	// Windows cannot execute one.
+	return Command(e.Path, arguments...)
+}

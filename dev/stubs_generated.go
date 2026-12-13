@@ -23,10 +23,16 @@ type StubLanguage struct {
 	Entry string
 	// Build holds the commands that turn the sources into Entry — empty for
 	// interpreted languages, which have nothing to build.
-	Build           []string
+	Build []string
+	// Venv is the project's own environment, whose interpreter runs the entry —
+	// for a language whose runtime is installed into one; empty otherwise.
+	Venv string
+	// SetupUnix and SetupWindows hold the commands, run in the project before
+	// Build, that install its runtime, as spelled on each platform.
+	SetupUnix       []string
+	SetupWindows    []string
 	RuntimePackage  string
 	RuntimeRegistry string
-	RuntimeInstall  string
 	Files           []StubFile
 }
 
@@ -34,7 +40,11 @@ type StubLanguage struct {
 // CONTENTS and in its destination path and entry.
 const StubPlaceholder = `__CARTRIDGE_NAME__`
 
-const StubContractVersion = 1
+const StubContractVersion = 2
+
+// StubNext is what `capdag dev new` prints last, after `cd`, the language's
+// setup and its build: in every language, placeholder-substituted.
+var StubNext = []string{`capdag dev install`, `echo "I love this" | capdag run '[in -> __CARTRIDGE_NAME__ -> out]' -`}
 
 // StubLanguages holds every language `capdag dev new` can scaffold, in contract order.
 var StubLanguages = []StubLanguage{
@@ -43,9 +53,11 @@ var StubLanguages = []StubLanguage{
 		Display:         `Python`,
 		Entry:           `cartridge.py`,
 		Build:           []string{},
+		Venv:            `.venv`,
+		SetupUnix:       []string{`python3 -m venv .venv`, `.venv/bin/python -m pip install capdag`},
+		SetupWindows:    []string{`python -m venv .venv`, `.venv\Scripts\python -m pip install capdag`},
 		RuntimePackage:  `capdag`,
 		RuntimeRegistry: `PyPI`,
-		RuntimeInstall:  `pip install capdag`,
 		Files: []StubFile{
 			{
 				Dest:       `cartridge.py`,
@@ -54,7 +66,7 @@ var StubLanguages = []StubLanguage{
 			},
 			{
 				Dest:       `README.md`,
-				Contents:   "# __CARTRIDGE_NAME__\n\nA CapDAG cartridge scaffolded by `capdag dev new`. It reads UTF-8 text on\nstdin and emits `positive`, `neutral`, or `negative`.\n\n## Develop\n\n```bash\n# 1. Install capdag (the cartridge runtime) so `cartridge.py` can import it:\npip install capdag\n\n# 2. Install this cartridge under the local `dev` slug:\ncapdag dev install\n\n# 3. Run your cap through the capdag host:\necho \"I love this\" | capdag run '[in -> __CARTRIDGE_NAME__ -> out]' -\n# => positive\n\n# 4. Edit the labels or the peer cap in cartridge.py, then re-run step 2:\ncapdag dev install\n```\n\n## It needs the host\n\nThis cartridge does not classify anything itself \u2014 it PEER-CALLS `classify-en`\nand a model cartridge answers. Peer calls are routed by the capdag host, so\nrunning the built entry directly (`./__CARTRIDGE_NAME__ __CARTRIDGE_NAME__`)\nfails with `Peer invocation not supported in this context`. That is correct, not\na bug: run it through `capdag run '[in -> __CARTRIDGE_NAME__ -> out]' -`, which hosts the cartridge and\nroutes the call.\n\nA model cartridge providing `classify-en` must be installed. The first run\ndownloads the model, which is why the peer reports progress and why this\ncartridge forwards it.\n\nThe cap is a *dev* cap: it is not published to the fabric, so you can develop\nand run it locally as long as its alias (`__CARTRIDGE_NAME__`) does not collide\nwith a published cap.\n",
+				Contents:   "# __CARTRIDGE_NAME__\n\nA CapDAG cartridge scaffolded by `capdag dev new`. It reads UTF-8 text on\nstdin and emits `positive`, `neutral`, or `negative`.\n\n## Develop\n\n```bash\n# 1. Make the project's own environment, and install capdag (the cartridge\n#    runtime) into it. On Windows: python -m venv .venv, then\n#    .venv\\Scripts\\python -m pip install capdag\npython3 -m venv .venv\n.venv/bin/python -m pip install capdag\n\n# 2. Install this cartridge under the local `dev` slug:\ncapdag dev install\n\n# 3. Run your cap through the capdag host:\necho \"I love this\" | capdag run '[in -> __CARTRIDGE_NAME__ -> out]' -\n# => positive\n\n# 4. Edit the labels or the peer cap in cartridge.py, then re-run step 2:\ncapdag dev install\n```\n\n## Its environment\n\nThe cartridge runs on the Python of `.venv`, the project's own environment,\nwhich is where capdag is installed. `capdag dev install` reads the cartridge's\nmanifest with that interpreter, and installs an entry that starts it on the\ncartridge, so the cartridge runs the same from any shell, with no environment\nactivated. Keep `.venv` where it is while the cartridge is installed; after\nyou add a package to it, nothing needs reinstalling.\n\n## It needs the host\n\nThis cartridge does not classify anything itself \u2014 it PEER-CALLS `classify-en`\nand a model cartridge answers. Peer calls are routed by the capdag host, so\nrunning the built entry directly (`./__CARTRIDGE_NAME__ __CARTRIDGE_NAME__`)\nfails with `Peer invocation not supported in this context`. That is correct, not\na bug: run it through `capdag run '[in -> __CARTRIDGE_NAME__ -> out]' -`, which hosts the cartridge and\nroutes the call.\n\nA model cartridge providing `classify-en` must be installed. The first run\ndownloads the model, which is why the peer reports progress and why this\ncartridge forwards it.\n\nThe cap is a *dev* cap: it is not published to the fabric, so you can develop\nand run it locally as long as its alias (`__CARTRIDGE_NAME__`) does not collide\nwith a published cap.\n",
 				Executable: false,
 			},
 			{
@@ -74,9 +86,11 @@ cartridge.json
 		Display:         `Rust`,
 		Entry:           `target/release/__CARTRIDGE_NAME__`,
 		Build:           []string{`cargo build --release --target-dir target`},
+		Venv:            ``,
+		SetupUnix:       []string{},
+		SetupWindows:    []string{},
 		RuntimePackage:  `capdag`,
 		RuntimeRegistry: `git tag`,
-		RuntimeInstall:  `cargo build (the dependency is declared in Cargo.toml)`,
 		Files: []StubFile{
 			{
 				Dest:       `src/main.rs`,
@@ -127,9 +141,11 @@ cartridge.json
 		Display:         `Go`,
 		Entry:           `__CARTRIDGE_NAME__`,
 		Build:           []string{`go mod tidy`, `go build -buildvcs=false -o __CARTRIDGE_NAME__ .`},
+		Venv:            ``,
+		SetupUnix:       []string{},
+		SetupWindows:    []string{},
 		RuntimePackage:  `github.com/machinefabric/capdag-go`,
 		RuntimeRegistry: `git tag`,
-		RuntimeInstall:  `go mod tidy`,
 		Files: []StubFile{
 			{
 				Dest:       `cartridge.go`,
@@ -172,9 +188,11 @@ cartridge.json
 		Display:         `Swift`,
 		Entry:           `.build/release/__CARTRIDGE_NAME__`,
 		Build:           []string{`swift build -c release`},
+		Venv:            ``,
+		SetupUnix:       []string{},
+		SetupWindows:    []string{},
 		RuntimePackage:  `capdag-objc`,
 		RuntimeRegistry: `git tag`,
-		RuntimeInstall:  `swift build (the dependency is declared in Package.swift)`,
 		Files: []StubFile{
 			{
 				Dest:       `Sources/main.swift`,

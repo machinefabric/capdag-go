@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -239,7 +241,171 @@ func writeStubEntryWith(t *testing.T, dir, name string, c *cap.Cap) string {
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatalf("writing stub entry: %v", err)
 	}
+	writeFixtureEnvironment(t, dir)
 	return path
+}
+
+// writeFixtureEnvironment makes the project's own environment, as its setup
+// does, without pip: the stand-in entries import only the standard library.
+// It answers the environment's interpreter.
+func writeFixtureEnvironment(t *testing.T, project string) string {
+	t.Helper()
+	python := Language("python")
+	venv := filepath.Join(project, python.Venv)
+	interpreter, _ := bifaci.Launcher("cartridge.py")
+	if out, err := exec.Command(interpreter, "-m", "venv", "--without-pip", venv).CombinedOutput(); err != nil {
+		t.Fatalf("making the environment %s: %v: %s", venv, err, out)
+	}
+	made := environmentInterpreter(venv)
+	if _, err := os.Stat(made); err != nil {
+		t.Fatalf("the environment has no interpreter at %s: %v", made, err)
+	}
+	return made
+}
+
+// TEST7109: a Python cartridge runs on its project's own environment. A
+// project without one is refused, naming the interpreter it lacks and the
+// commands that make it; with one, its manifest is read on that environment's
+// interpreter, and the install's entry is a launcher, named after the
+// project, that starts the cartridge on it from any directory with nothing on
+// PATH.
+func Test7109_a_python_cartridge_runs_on_its_projects_environment(t *testing.T) {
+	root := tempRoot(t, "environment")
+	project := filepath.Join(root, "tagger")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatalf("creating project: %v", err)
+	}
+	writeStubEntry(t, project, "tagger", "tag", `cap:tag;in="media:enc=utf8";out="media:enc=utf8;tagged"`)
+	python := Language("python")
+	venv := filepath.Join(project, python.Venv)
+
+	// Without the environment.
+	aside := filepath.Join(root, "aside")
+	if err := os.Rename(venv, aside); err != nil {
+		t.Fatalf("moving the environment aside: %v", err)
+	}
+	_, err := ProjectEntry(project)
+	var missing *NoEnvironmentError
+	if !errors.As(err, &missing) {
+		t.Fatalf("a Python project with no environment is refused as NoEnvironmentError, got %T: %v", err, err)
+	}
+	text := err.Error()
+	if !strings.Contains(text, environmentInterpreter(venv)) {
+		t.Fatalf("the refusal names the interpreter it lacks: %s", text)
+	}
+	for _, step := range StubSetup(python) {
+		if !strings.Contains(text, step) {
+			t.Fatalf("%s is not named: %s", step, text)
+		}
+	}
+	if err := os.Rename(aside, venv); err != nil {
+		t.Fatalf("putting the environment back: %v", err)
+	}
+
+	// With it.
+	entry, err := ProjectEntry(project)
+	if err != nil {
+		t.Fatalf("entry discovery: %v", err)
+	}
+	if entry.Interpreter != environmentInterpreter(venv) {
+		t.Fatalf("the entry runs on %q, expected the environment's %q", entry.Interpreter, environmentInterpreter(venv))
+	}
+	manifest, err := ReadEntryManifest(entry)
+	if err != nil {
+		t.Fatalf("reading manifest: %v", err)
+	}
+	versionDir, err := StageDevCartridge(project, manifest, filepath.Join(root, "cartridges"), 1, 7)
+	if err != nil {
+		t.Fatalf("staging: %v", err)
+	}
+	record, err := bifaci.ReadCartridgeJsonFromDir(versionDir, bifaci.RegistryFolder{})
+	if err != nil {
+		t.Fatalf("reading the install record: %v", err)
+	}
+	want := "tagger"
+	if runtime.GOOS == "windows" {
+		want = "tagger.cmd"
+	}
+	if record.Entry != want {
+		t.Fatalf("the launcher, named after the project, is the entry: got %q, expected %q", record.Entry, want)
+	}
+	elsewhere := filepath.Join(root, "elsewhere")
+	if err := os.MkdirAll(elsewhere, 0o755); err != nil {
+		t.Fatalf("creating %s: %v", elsewhere, err)
+	}
+	cmd := StartingItself(filepath.Join(versionDir, record.Entry)).Command("manifest")
+	cmd.Dir = elsewhere
+	env := []string{"PATH="}
+	for _, kept := range []string{"SYSTEMROOT", "COMSPEC"} {
+		if value, ok := os.LookupEnv(kept); ok {
+			env = append(env, kept+"="+value)
+		}
+	}
+	cmd.Env = env
+	out, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("the launcher failed: %v: %s", err, exitErr.Stderr)
+		}
+		t.Fatalf("the launcher did not start: %v", err)
+	}
+	answered, err := bifaci.CapManifestFromAdvertised(out)
+	if err != nil {
+		t.Fatalf("the launcher's manifest: %v", err)
+	}
+	if answered.Name != "tagger" {
+		t.Fatalf("the launcher answered %q, expected tagger", answered.Name)
+	}
+}
+
+// TEST7108: a project reached by a path with no name of its own — `.` in the
+// project's directory, as `capdag dev new` says to run `capdag dev install`,
+// or `src/..` — is the project, its name read from the directory the path
+// resolves to.
+func Test7108_a_project_reached_by_a_path_with_no_name_of_its_own_is_found(t *testing.T) {
+	root := tempRoot(t, "unnamed-path")
+	python := Language("python")
+	project, err := ScaffoldCartridge("sentiment", python, root)
+	if err != nil {
+		t.Fatalf("scaffolding: %v", err)
+	}
+	writeFixtureEnvironment(t, project)
+	if err := os.MkdirAll(filepath.Join(project, "src"), 0o755); err != nil {
+		t.Fatalf("creating src: %v", err)
+	}
+	want, err := filepath.EvalSymlinks(filepath.Join(project, Entry(python, "sentiment")))
+	if err != nil {
+		t.Fatalf("the scaffolded entry: %v", err)
+	}
+	for _, spelled := range []string{project + string(filepath.Separator) + ".", filepath.Join(project, "src") + string(filepath.Separator) + ".."} {
+		entry, err := ProjectEntry(spelled)
+		if err != nil {
+			t.Fatalf("%s names the project: %v", spelled, err)
+		}
+		got, err := filepath.EvalSymlinks(entry.Path)
+		if err != nil {
+			t.Fatalf("%s: the entry found: %v", spelled, err)
+		}
+		if got != want {
+			t.Fatalf("%s finds %s, expected the project's own entry %s", spelled, got, want)
+		}
+	}
+	here, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("the working directory: %v", err)
+	}
+	if err := os.Chdir(project); err != nil {
+		t.Fatalf("entering the project: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(here) })
+	entry, err := ProjectEntry(".")
+	if err != nil {
+		t.Fatalf(". in the project's directory names the project: %v", err)
+	}
+	if filepath.Base(entry.Path) != Entry(python, "sentiment") {
+		t.Fatalf(". finds %s", entry.Path)
+	}
 }
 
 // TEST7156: read_entry_manifest + stage_dev_cartridge + find_dev_cap_by_alias
@@ -284,6 +450,11 @@ func Test7156_dev_install_and_find_by_alias(t *testing.T) {
 	python := Language("python")
 	if _, err := os.Stat(filepath.Join(versionDir, Entry(python, "proj"))); err != nil {
 		t.Fatalf("entry not installed: %v", err)
+	}
+	// The project's environment is not copied: the installed entry is the
+	// launcher that starts it.
+	if _, err := os.Stat(filepath.Join(versionDir, ".venv")); !os.IsNotExist(err) {
+		t.Fatalf("the project's environment was copied into the install: %v", err)
 	}
 
 	found, dir, err := FindDevCapByAlias(userDir, 1, "greet")
@@ -438,10 +609,16 @@ func Test7160_vendored_stub_contract_matches_the_canonical_source(t *testing.T) 
 	}
 
 	var contract struct {
-		ContractVersion int    `json:"contract_version"`
-		Placeholder     string `json:"placeholder"`
+		ContractVersion int      `json:"contract_version"`
+		Placeholder     string   `json:"placeholder"`
+		Next            []string `json:"next"`
 		Languages       map[string]struct {
-			Entry string `json:"entry"`
+			Entry string  `json:"entry"`
+			Venv  *string `json:"venv"`
+			Setup struct {
+				Unix    []string `json:"unix"`
+				Windows []string `json:"windows"`
+			} `json:"setup"`
 			Files []struct {
 				Source     string `json:"source"`
 				Dest       string `json:"dest"`
@@ -460,6 +637,9 @@ func Test7160_vendored_stub_contract_matches_the_canonical_source(t *testing.T) 
 	if contract.Placeholder != StubPlaceholder {
 		t.Fatalf("vendored placeholder %q, canonical %q", StubPlaceholder, contract.Placeholder)
 	}
+	if !reflect.DeepEqual(contract.Next, StubNext) {
+		t.Fatalf("vendored next steps %q differ from canonical %q", StubNext, contract.Next)
+	}
 	if len(contract.Languages) != len(StubLanguages) {
 		t.Fatalf("vendored %d languages, canonical %d — re-vendor the stubs",
 			len(StubLanguages), len(contract.Languages))
@@ -474,6 +654,16 @@ func Test7160_vendored_stub_contract_matches_the_canonical_source(t *testing.T) 
 		}
 		if spec.Entry != vendored.Entry {
 			t.Fatalf("%s: vendored entry %s differs from canonical %s", vendored.ID, vendored.Entry, spec.Entry)
+		}
+		venv := ""
+		if spec.Venv != nil {
+			venv = *spec.Venv
+		}
+		if venv != vendored.Venv {
+			t.Fatalf("%s: vendored venv %q differs from canonical %q", vendored.ID, vendored.Venv, venv)
+		}
+		if !reflect.DeepEqual(spec.Setup.Unix, vendored.SetupUnix) || !reflect.DeepEqual(spec.Setup.Windows, vendored.SetupWindows) {
+			t.Fatalf("%s: vendored setup differs from canonical", vendored.ID)
 		}
 		if len(spec.Files) != len(vendored.Files) {
 			t.Fatalf("%s: vendored %d files, canonical %d", vendored.ID, len(vendored.Files), len(spec.Files))
@@ -729,7 +919,7 @@ func Test12716_an_entry_manifest_with_an_invalid_definition_is_refused(t *testin
 		t.Fatal("an invalid definition must be refused")
 	}
 	text := err.Error()
-	for _, part := range []string{"invalid cap definition", "RULE21", "greet", entry} {
+	for _, part := range []string{"invalid cap definition", "RULE21", "greet", entry.Path} {
 		if !strings.Contains(text, part) {
 			t.Fatalf("the refusal must say %q: %s", part, text)
 		}

@@ -33,6 +33,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -73,6 +74,30 @@ func (e *NoEntryError) Error() string {
 			"BUILT before it is installed — the host launches the binary, not the sources. "+
 			"Create the project with `capdag dev new`.",
 		e.Project, entryCandidatesDescription(e.Project))
+}
+
+// NoEnvironmentError is a project whose language runs on its own environment,
+// which is not made.
+type NoEnvironmentError struct {
+	Project     string
+	Interpreter string
+	Setup       []string
+}
+
+func (e *NoEnvironmentError) Error() string {
+	return fmt.Sprintf(
+		"'%s' has no environment to run its cartridge on: %s is not there. Make it in "+
+			"the project's directory with: %s",
+		e.Project, e.Interpreter, strings.Join(e.Setup, "; "))
+}
+
+// EntryTakenError is a project file where the install's launcher goes.
+type EntryTakenError struct{ Path string }
+
+func (e *EntryTakenError) Error() string {
+	return fmt.Sprintf(
+		"'%s' is where `capdag dev install` writes the cartridge's entry, and the project "+
+			"has a file or directory of that name: rename it", e.Path)
 }
 
 // AmbiguousEntryError is a project carrying more than one language's entry.
@@ -174,6 +199,29 @@ func Entry(language *StubLanguage, name string) string {
 	return render(language.Entry, name)
 }
 
+// StubSetup holds the commands, run in the project before its build, that
+// install a language's runtime, as spelled on this platform.
+func StubSetup(language *StubLanguage) []string {
+	if runtime.GOOS == "windows" {
+		return language.SetupWindows
+	}
+	return language.SetupUnix
+}
+
+// NextSteps is what `capdag dev new` tells a person to run once it has made
+// the project at projectDir, in order: `cd` into it, the language's setup for
+// this platform, its build, and the steps every language shares. Every capdag
+// prints these, and each runs as printed.
+func NextSteps(language *StubLanguage, name, projectDir string) []string {
+	steps := []string{"cd " + projectDir}
+	for _, group := range [][]string{StubSetup(language), language.Build, StubNext} {
+		for _, step := range group {
+			steps = append(steps, render(step, name))
+		}
+	}
+	return steps
+}
+
 // ValidCartridgeName reports whether a name is safe as a directory, a cap alias
 // and a media-URN fragment all at once.
 func ValidCartridgeName(name string) bool {
@@ -244,14 +292,34 @@ func ScaffoldCartridge(name string, language *StubLanguage, parentDir string) (s
 // name. `capdag dev new <path>` creates the directory <path>, its last part the
 // name, and every rendered path is seeded from that name, so the directory IS
 // the name. Reading it back is how `capdag dev install` knows what a compiled entry is called without being told.
-func projectName(projectDir string) string {
-	return filepath.Base(filepath.Clean(projectDir))
+//
+// The name is read from the directory the path RESOLVES to, not from how the
+// path is spelled: `capdag dev new` says `cd <project>` and then `capdag dev
+// install`, whose directory is `.`, and `.` (like `src/..`) has no last part
+// of its own.
+func projectName(projectDir string) (string, error) {
+	absolute, err := filepath.Abs(projectDir)
+	if err != nil {
+		return "", fmt.Errorf("reading the project directory '%s': %w", projectDir, err)
+	}
+	resolved, err := filepath.EvalSymlinks(absolute)
+	if err != nil {
+		return "", fmt.Errorf("reading the project directory '%s': %w", projectDir, err)
+	}
+	name := filepath.Base(resolved)
+	if name == string(filepath.Separator) || name == "." || name == "" {
+		return "", &NoEntryError{Project: projectDir}
+	}
+	return name, nil
 }
 
 // entryCandidatesDescription names every entry path that WOULD have been
 // accepted, turning "no entry found" into an instruction.
 func entryCandidatesDescription(projectDir string) string {
-	name := projectName(projectDir)
+	name, err := projectName(projectDir)
+	if err != nil {
+		return "the entry of each supported language"
+	}
 	parts := make([]string, 0, len(StubLanguages))
 	for i := range StubLanguages {
 		parts = append(parts, fmt.Sprintf("%s (%s)", Entry(&StubLanguages[i], name), StubLanguages[i].Display))
@@ -259,29 +327,99 @@ func entryCandidatesDescription(projectDir string) string {
 	return strings.Join(parts, ", ")
 }
 
+// FoundEntry is a cartridge entry, and the interpreter it runs on when that is
+// its project's own environment's rather than whichever the platform finds.
+type FoundEntry struct {
+	Path string
+	// Interpreter is the interpreter of the project's environment, for a
+	// language whose runtime is installed into one (StubLanguage.Venv); empty
+	// otherwise.
+	Interpreter string
+}
+
+// StartingItself is an entry that starts itself, as an installed one does.
+func StartingItself(path string) FoundEntry { return FoundEntry{Path: path} }
+
+// environmentInterpreter is the interpreter of a Python environment: where
+// `python -m venv` puts it on this platform.
+func environmentInterpreter(venv string) string {
+	if runtime.GOOS == "windows" {
+		return filepath.Join(venv, "Scripts", "python.exe")
+	}
+	return filepath.Join(venv, "bin", "python")
+}
+
+// environmentLauncher is the entry `capdag dev install` writes for a
+// cartridge that runs on its project's environment: a launcher, named after
+// the project, that starts that environment's interpreter, by absolute path,
+// on the installed copy of the cartridge's own entry beside it. It answers
+// the launcher's file name and contents.
+//
+// The installed cartridge then starts the same way from any shell and from
+// any host, with no environment activated, and its cartridge.json names an
+// entry like any other.
+func environmentLauncher(name, interpreter, script string) (string, string) {
+	if runtime.GOOS == "windows" {
+		// `%` starts a variable in a batch file, so a literal one is doubled.
+		interpreter = strings.ReplaceAll(interpreter, "%", "%%")
+		script = strings.ReplaceAll(strings.ReplaceAll(script, "/", "\\"), "%", "%%")
+		return name + ".cmd", "@echo off\r\n" +
+			"rem Written by `capdag dev install`: the cartridge runs on its project's environment.\r\n" +
+			fmt.Sprintf("\"%s\" \"%%~dp0%s\" %%*\r\n", interpreter, script)
+	}
+	quote := func(text string) string { return "'" + strings.ReplaceAll(text, "'", `'\''`) + "'" }
+	return name, "#!/bin/sh\n" +
+		"# Written by `capdag dev install`: the cartridge runs on its project's environment.\n" +
+		fmt.Sprintf("exec %s \"${0%%/*}\"/%s \"$@\"\n", quote(interpreter), quote(script))
+}
+
 // ProjectEntry finds the project's entry across every scaffoldable language and
-// verifies it exists.
+// verifies it exists, with the interpreter of the project's environment for a
+// language that runs on one.
 //
 // A project is ONE cartridge, so finding two entries is an error rather than a
 // silent pick: installing whichever language happened to sort first would be a
 // coin flip the developer never sees.
-func ProjectEntry(projectDir string) (string, error) {
-	name := projectName(projectDir)
+//
+// A language whose runtime is installed into the project's environment
+// (Python) runs on that environment's interpreter, never on whichever the
+// platform finds first: a system Python refuses a package install, and an
+// activated environment only lasts as long as the shell that activated it. A
+// project without the environment is refused, naming the commands that make
+// it.
+func ProjectEntry(projectDir string) (FoundEntry, error) {
+	name, err := projectName(projectDir)
+	if err != nil {
+		return FoundEntry{}, err
+	}
 	var found []string
+	var language *StubLanguage
 	for i := range StubLanguages {
 		candidate := filepath.Join(projectDir, EntryFile(&StubLanguages[i], name))
 		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
 			found = append(found, candidate)
+			language = &StubLanguages[i]
 		}
 	}
 	switch len(found) {
 	case 1:
-		return found[0], nil
 	case 0:
-		return "", &NoEntryError{Project: projectDir}
+		return FoundEntry{}, &NoEntryError{Project: projectDir}
 	default:
-		return "", &AmbiguousEntryError{Project: projectDir, Found: found}
+		return FoundEntry{}, &AmbiguousEntryError{Project: projectDir, Found: found}
 	}
+	if language.Venv == "" {
+		return FoundEntry{Path: found[0]}, nil
+	}
+	interpreter := environmentInterpreter(filepath.Join(projectDir, language.Venv))
+	if info, err := os.Stat(interpreter); err != nil || info.IsDir() {
+		setup := make([]string, 0, len(StubSetup(language)))
+		for _, step := range StubSetup(language) {
+			setup = append(setup, render(step, name))
+		}
+		return FoundEntry{}, &NoEnvironmentError{Project: projectDir, Interpreter: interpreter, Setup: setup}
+	}
+	return FoundEntry{Path: found[0], Interpreter: interpreter}, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -294,8 +432,9 @@ func ProjectEntry(projectDir string) (string, error) {
 // Every cartridge in every language prints the same wire shape, which is what
 // lets capdag read a Python project's manifest from Go without knowing or
 // caring which language wrote it.
-func ReadEntryManifest(entry string) (*bifaci.CapManifest, error) {
-	out, err := Command(entry, "manifest").Output()
+func ReadEntryManifest(found FoundEntry) (*bifaci.CapManifest, error) {
+	entry := found.Path
+	out, err := found.Command("manifest").Output()
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
@@ -418,10 +557,11 @@ func StageDevCartridge(
 	// The entry is discovered in the PROJECT, then recorded relative to the
 	// install — a compiled cartridge's entry lives under its build directory
 	// (target/release/<name>), and the two are the same relative path.
-	entryPath, err := ProjectEntry(projectDir)
+	found, err := ProjectEntry(projectDir)
 	if err != nil {
 		return "", err
 	}
+	entryPath := found.Path
 	relativeEntry, err := filepath.Rel(projectDir, entryPath)
 	if err != nil {
 		return "", fmt.Errorf("locating the entry inside the project: %w", err)
@@ -455,6 +595,32 @@ func StageDevCartridge(
 	}
 	if err := os.Chmod(installedEntry, 0o755); err != nil {
 		return "", fmt.Errorf("making '%s' executable: %w", installedEntry, err)
+	}
+
+	// An entry that runs on the project's environment is started by a
+	// launcher naming that environment's interpreter, and the install records
+	// the launcher as its entry. The interpreter is named by an absolute path,
+	// so the launcher works from any directory, and no link on the way to it
+	// is resolved: an environment is found from where its interpreter is, not
+	// from what it links to.
+	if found.Interpreter != "" {
+		interpreter, err := filepath.Abs(found.Interpreter)
+		if err != nil {
+			return "", fmt.Errorf("naming the interpreter '%s' by an absolute path: %w", found.Interpreter, err)
+		}
+		name, err := projectName(projectDir)
+		if err != nil {
+			return "", err
+		}
+		launcher, contents := environmentLauncher(name, interpreter, filepath.ToSlash(relativeEntry))
+		launcherPath := filepath.Join(versionDir, launcher)
+		if _, err := os.Lstat(launcherPath); err == nil {
+			return "", &EntryTakenError{Path: launcherPath}
+		}
+		if err := os.WriteFile(launcherPath, []byte(contents), 0o755); err != nil {
+			return "", fmt.Errorf("writing the cartridge entry '%s': %w", launcherPath, err)
+		}
+		relativeEntry = launcher
 	}
 
 	source := bifaci.CartridgeInstallSourceDev
@@ -501,7 +667,7 @@ func FindDevCapByAlias(userCartridgeDir string, registryVersion uint32, alias st
 		if err != nil {
 			return nil, "", fmt.Errorf("the dev install at '%s' has an unreadable cartridge.json: %w", dir, err)
 		}
-		manifest, err := ReadEntryManifest(cj.ResolveEntryPoint(dir))
+		manifest, err := ReadEntryManifest(StartingItself(cj.ResolveEntryPoint(dir)))
 		if err != nil {
 			return nil, "", err
 		}

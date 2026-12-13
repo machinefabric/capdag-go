@@ -11,7 +11,7 @@
 //
 //	info <cap>...                     a capability: title, aliases, URN; --json, its definition
 //	cache refresh|clear               renew or remove the local copy of the fabric
-//	dev new <path> --lang <language>  start a cartridge project in any vendored language
+//	dev new <path> [--lang <language>]  start a cartridge project in any vendored language
 //	dev install [<dir>]               install a cartridge project for local runs
 //	dev hash-dir <dir>                the deterministic content hash of a version directory
 //
@@ -124,7 +124,7 @@ Usage: capdag [--fabric <url>] [--json] <command>
 Commands:
   info <cap>... [--no-cache]          a capability: title, aliases, URN
   cache refresh|clear                 renew or remove the local copy of the fabric
-  dev new <path> --lang <language>    start a cartridge project
+  dev new <path> [--lang <language>]  start a cartridge project
   dev install [<dir>]                 install a cartridge project for local runs
 
 Examples:
@@ -215,9 +215,26 @@ func cmdDevNew(args []string, g globals) error {
 		return usage("dev new needs the path of the project to make", "capdag dev new <path> --lang <language>")
 	}
 	// No default language: a default would make one command mean different
-	// projects as the stub set grows.
+	// projects as the stub set grows. This command asks nothing: with no
+	// language given, it names each one and the flag that gives it, as the
+	// reference does with nobody to ask.
+	if lang == "" {
+		languages := dev.Languages()
+		context := make([]string, 0, len(languages))
+		for i, l := range languages {
+			if g.json {
+				emit(map[string]any{
+					"type": "choice", "of": "the language", "flag": "--lang ", "index": i + 1,
+					"value": l.ID, "label": l.ID, "detail": l.Display, "urn": nil,
+				})
+			}
+			context = append(context, fmt.Sprintf("--lang %s  %s", l.ID, l.Display))
+		}
+		return usage(fmt.Sprintf("%d options for the language, and nobody to ask", len(languages)),
+			"give one with --lang <value>", context...)
+	}
 	language := dev.Language(lang)
-	if lang == "" || language == nil {
+	if language == nil {
 		return usage(fmt.Sprintf("'%s' is not a language capdag scaffolds", lang), "languages: "+languageIDs())
 	}
 	name := filepath.Base(path)
@@ -232,12 +249,9 @@ func cmdDevNew(args []string, g globals) error {
 	}
 	fmt.Fprintf(os.Stderr, "Made the %s cartridge '%s' at %s\n", language.Display, name, projectDir)
 	fmt.Fprintln(os.Stderr, "Next:")
-	fmt.Fprintf(os.Stderr, "  cd %s\n", projectDir)
-	for _, step := range language.Build {
-		fmt.Fprintf(os.Stderr, "  %s\n", strings.ReplaceAll(step, dev.StubPlaceholder, name))
+	for _, step := range dev.NextSteps(language, name, projectDir) {
+		fmt.Fprintf(os.Stderr, "  %s\n", step)
 	}
-	fmt.Fprintln(os.Stderr, "  capdag dev install")
-	fmt.Fprintf(os.Stderr, "  echo \"I love this\" | capdag run %s\n", name)
 	fmt.Println(projectDir)
 	return nil
 }
