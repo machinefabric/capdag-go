@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/machinefabric/capdag-go/cap"
+	model "github.com/machinefabric/capdag-go/formal"
 	"github.com/machinefabric/capdag-go/urn"
 )
 
@@ -82,10 +83,10 @@ func charterFetchError(err error) *CartridgeRepoError {
 }
 
 // CartridgeRegistrySchemaVersion is the schema revision of the cartridge
-// registry this build reads (schemas/cartridge-registry/v9.json): its cap
+// registry this build reads (schemas/cartridge-registry/v10.json): its cap
 // groups carry each cartridge's cap definitions exactly as its manifest
 // declares them, including the dims each was built from.
-const CartridgeRegistrySchemaVersion = "9.0"
+const CartridgeRegistrySchemaVersion = "10.0"
 
 // CartridgeDistributionInfo represents package distribution data.
 // `Url` is the absolute URL of the package — every consumer downloads
@@ -109,6 +110,12 @@ type CartridgeDistributionInfo struct {
 // the host can run via PrimaryPackage.
 type CartridgeBuild struct {
 	Platform string `json:"platform"`
+	// The fabric manifest version this build was built against. A host
+	// admits a cartridge only at its own fabric manifest version, so it
+	// installs only a build recorded at that version (ResolveForHost). nil
+	// when the manifest does not declare it; validation refuses that, and 0,
+	// naming the build.
+	FabricManifestVersion *uint32 `json:"fabricManifestVersion,omitempty"`
 	// Per-format installer list (`.pkg`/`.deb`/`.rpm`/`.msi`/`.exe`): what
 	// installs the build, and the only field read for it. nil when the
 	// manifest does not declare it; validation refuses that by name, and an
@@ -261,7 +268,7 @@ type CartridgeRegistry struct {
 // implementation speaks: the {registry_version} its charter's manifest
 // location is filled with. It rejects any manifest whose registryVersion
 // differs.
-const CartridgeRegistryVersion uint32 = 5
+const CartridgeRegistryVersion uint32 = 6
 
 // CartridgeInfo represents a cartridge in the flat API response format.
 //
@@ -366,175 +373,154 @@ func (p *CartridgeInfo) IsSigned() bool {
 	return p.TeamId != "" && p.SignedAt != ""
 }
 
-// BuildForPlatform gets the build for a specific platform from the latest version.
-func (p *CartridgeInfo) BuildForPlatform(platform string) *CartridgeBuild {
-	vd, ok := p.Versions[p.Version]
-	if !ok {
-		return nil
-	}
-	for i := range vd.Builds {
-		if vd.Builds[i].Platform == platform {
-			return &vd.Builds[i]
-		}
-	}
-	return nil
-}
-
-// AvailablePlatforms returns all platforms available across all versions.
-func (p *CartridgeInfo) AvailablePlatforms() []string {
-	seen := make(map[string]struct{})
-	for _, vd := range p.Versions {
-		for _, b := range vd.Builds {
-			seen[b.Platform] = struct{}{}
-		}
-	}
-	platforms := make([]string, 0, len(seen))
-	for pl := range seen {
-		platforms = append(platforms, pl)
-	}
-	sort.Strings(platforms)
-	return platforms
-}
-
-// HostPlatform returns the platform string ({os}-{arch}) of the binary
-// that calls this, in the exact form the registry uses
-// (`darwin-arm64`, `darwin-x86_64`, `linux-x86_64`, `windows-x86_64`).
-// Derived from runtime.GOOS/runtime.GOARCH — the engine binary literally
-// runs on this platform, so this is the authoritative host string for
-// compatibility resolution. Single source of truth: every consumer that
-// needs "what am I running on?" calls this rather than re-deriving the
-// os/arch mapping.
-func HostPlatform() string {
-	var os string
-	switch runtime.GOOS {
-	case "darwin":
-		os = "darwin"
-	case "linux":
-		os = "linux"
-	case "windows":
-		os = "windows"
-	default:
-		os = runtime.GOOS
-	}
-	arch := runtime.GOARCH
-	switch arch {
-	case "arm64":
-		arch = "arm64"
-	case "amd64":
-		// Go reports x86-64 as "amd64"; the registry uses "x86_64".
-		arch = "x86_64"
-	case "aarch64":
-		arch = "arm64"
-	}
-	return fmt.Sprintf("%s-%s", os, arch)
-}
-
 // CompatStatus is the host-compatibility status of a registry cartridge,
-// resolved against a specific host platform string. Mirrors the proto
-// CartridgeCompatibilityStatus.
+// resolved against a host's platform and the fabric manifest version it is
+// built against. Mirrors the proto CartridgeCompatibilityStatus.
 type CompatStatus int
 
 const (
-	// CompatStatusCompatible: the latest version has a build for this host
-	// platform — install as-is.
+	// CompatStatusCompatible: the latest version has an installable build
+	// for this host's platform and fabric manifest — install it.
 	CompatStatusCompatible CompatStatus = iota
-	// CompatStatusCompatibleOutdated: the latest version has no host build,
+	// CompatStatusCompatibleOutdated: the latest version has no such build,
 	// but an older version does; ResolvedVersion names that older version.
 	// Install it, mark outdated.
 	CompatStatusCompatibleOutdated
-	// CompatStatusIncompatible: no version has a build for this host
-	// platform. Nothing to install.
+	// CompatStatusIncompatible: no version has such a build. Nothing to
+	// install; the reason says whether the platform has no build at all or
+	// only builds for other fabric manifests, naming them.
 	CompatStatusIncompatible
 )
 
-// CartridgeCompatibilityResolution is the resolved verdict the engine
-// attaches to an available cartridge: which version/package the host
-// should install (if any) and a human reason when it is not the
-// latest-and-greatest.
+// CartridgeCompatibilityResolution is the resolved verdict a host attaches
+// to an available cartridge: which version and build it installs (if any)
+// and a human reason when it is not the latest.
 type CartridgeCompatibilityResolution struct {
 	Status       CompatStatus
 	HostPlatform string
-	// ResolvedVersion is the newest version that has a build for this host
-	// (empty when Incompatible).
+	// HostFabricManifestVersion is the fabric manifest version the host is
+	// built against, which the resolved build records.
+	HostFabricManifestVersion uint32
+	// ResolvedVersion is the newest version that has an installable build
+	// for this host (empty when Incompatible).
 	ResolvedVersion string
-	// ResolvedPackage is the host-preferred installer package within
-	// ResolvedVersion (nil when Incompatible). Cloned from the registry
-	// data.
-	ResolvedPackage *CartridgeDistributionInfo
+	// ResolvedBuild is that version's build for this host (nil when
+	// Incompatible). Copied from the registry data; its PrimaryPackage is
+	// what the host installs.
+	ResolvedBuild *CartridgeBuild
 	// Reason is the explanation, set whenever Status is not Compatible.
 	Reason string
 }
 
-// buildForHost finds this cartridge's build for hostPlatform within a
-// given version, if any. The host package within it is then chosen by
-// PrimaryPackage.
-func (p *CartridgeInfo) buildForHost(version, hostPlatform string) *CartridgeBuild {
+// installable reports whether a build is one a host on hostPlatform at
+// fabric manifest hostManifest installs: for the platform, recorded at the
+// host's manifest, with an installer package.
+func (b *CartridgeBuild) installable(hostPlatform string, hostManifest uint32) bool {
+	return b.Platform == hostPlatform && b.FabricManifestVersion != nil &&
+		*b.FabricManifestVersion == hostManifest && b.PrimaryPackage() != nil
+}
+
+// buildForHost finds the build of a version a host on hostPlatform at
+// fabric manifest hostManifest installs, if that version holds one.
+func (p *CartridgeInfo) buildForHost(version, hostPlatform string, hostManifest uint32) *CartridgeBuild {
 	vd, ok := p.Versions[version]
 	if !ok {
 		return nil
 	}
 	for i := range vd.Builds {
-		if vd.Builds[i].Platform == hostPlatform {
+		if vd.Builds[i].installable(hostPlatform, hostManifest) {
 			return &vd.Builds[i]
 		}
 	}
 	return nil
 }
 
-// ResolveForHost resolves which version/package this host should
-// install, scanning versions newest-first (AvailableVersions is the
-// authoritative newest-first ordering). The newest version with a host
-// build wins:
-//   - it IS the latest version → Compatible
+// ResolveForHost resolves which version and build a host installs: of the
+// versions, newest first (AvailableVersions is the authoritative
+// newest-first ordering), the newest holding a build for hostPlatform,
+// recorded at the host's own fabric manifest version, that carries an
+// installer package. A host admits a cartridge only at its own fabric
+// manifest version, so it never installs a build for another one. The
+// decision is the proved model's (CapDAG.Registry.Install.resolve):
+//   - the version found IS the latest → Compatible
 //   - it is older than the latest → CompatibleOutdated
-//   - no version has a host build → Incompatible
+//   - none holds one → Incompatible, saying whether the platform has no
+//     installable build at all or only builds for other manifests, and
+//     naming those
 //
-// "Latest" is p.Version — the same field BuildForPlatform trusts — not
-// AvailableVersions[0]. A host build found at p.Version classifies as
-// Compatible while any other found version classifies as
-// CompatibleOutdated. We do not paper over a p.Version with no host
-// build by silently calling it latest. A build whose PrimaryPackage is
-// nil ships no installer at all — skip it rather than resolve to a
-// version the host cannot download, and keep scanning older versions.
-func (p *CartridgeInfo) ResolveForHost(hostPlatform string) CartridgeCompatibilityResolution {
-	latest := p.Version
-
+// "Latest" is p.Version, not AvailableVersions[0]. A build that records no
+// fabric manifest is read as built for 0, a version no host is built
+// against: validation refuses such a build in a manifest, so it reaches no
+// host.
+func (p *CartridgeInfo) ResolveForHost(hostPlatform string, hostFabricManifestVersion uint32) CartridgeCompatibilityResolution {
+	listed := make([]model.Listed, 0, len(p.AvailableVersions))
 	for _, ver := range p.AvailableVersions {
-		build := p.buildForHost(ver, hostPlatform)
-		if build == nil {
+		vd, ok := p.Versions[ver]
+		if !ok {
 			continue
 		}
-		pkg := build.PrimaryPackage()
-		if pkg == nil {
-			continue
-		}
-		pkgCopy := *pkg
-		if ver == latest {
-			return CartridgeCompatibilityResolution{
-				Status:          CompatStatusCompatible,
-				HostPlatform:    hostPlatform,
-				ResolvedVersion: ver,
-				ResolvedPackage: &pkgCopy,
+		builds := make([]model.Build, 0, len(vd.Builds))
+		for i := range vd.Builds {
+			b := &vd.Builds[i]
+			var manifest uint64
+			if b.FabricManifestVersion != nil {
+				manifest = uint64(*b.FabricManifestVersion)
 			}
+			builds = append(builds, model.Build{
+				Platform:    b.Platform,
+				Manifest:    nat(manifest),
+				Installable: b.PrimaryPackage() != nil,
+			})
 		}
+		listed = append(listed, model.Listed{Version: ver, Builds: builds})
+	}
+	latest := p.Version
+	choice := decided(model.Resolve(latest, listed, hostPlatform, nat(uint64(hostFabricManifestVersion))))
+	resolved := func(status CompatStatus, version, reason string) CartridgeCompatibilityResolution {
+		build := p.buildForHost(version, hostPlatform, hostFabricManifestVersion)
+		if build == nil {
+			panic(fmt.Sprintf("BUG: the install model chose %s v%s, which holds no installable %s build for fabric manifest %d",
+				p.Id, version, hostPlatform, hostFabricManifestVersion))
+		}
+		copied := *build
 		return CartridgeCompatibilityResolution{
-			Status:          CompatStatusCompatibleOutdated,
-			HostPlatform:    hostPlatform,
-			ResolvedVersion: ver,
-			ResolvedPackage: &pkgCopy,
-			Reason: fmt.Sprintf(
-				"Latest %s has no %s build; newest compatible is %s",
-				latest, hostPlatform, ver,
-			),
+			Status:                    status,
+			HostPlatform:              hostPlatform,
+			HostFabricManifestVersion: hostFabricManifestVersion,
+			ResolvedVersion:           version,
+			ResolvedBuild:             &copied,
+			Reason:                    reason,
 		}
 	}
-
-	return CartridgeCompatibilityResolution{
-		Status:       CompatStatusIncompatible,
-		HostPlatform: hostPlatform,
-		Reason: fmt.Sprintf(
-			"No installable %s build available in any version", hostPlatform,
-		),
+	nothing := func(reason string) CartridgeCompatibilityResolution {
+		return CartridgeCompatibilityResolution{
+			Status:                    CompatStatusIncompatible,
+			HostPlatform:              hostPlatform,
+			HostFabricManifestVersion: hostFabricManifestVersion,
+			Reason:                    reason,
+		}
+	}
+	switch c := choice.(type) {
+	case model.ChoiceCurrent:
+		return resolved(CompatStatusCompatible, c.Version, "")
+	case model.ChoiceOutdated:
+		return resolved(CompatStatusCompatibleOutdated, c.Version, fmt.Sprintf(
+			"Latest %s has no %s build for fabric manifest %d; newest for it is %s",
+			latest, hostPlatform, hostFabricManifestVersion, c.Version,
+		))
+	case model.ChoiceNoPlatform:
+		return nothing(fmt.Sprintf("No installable %s build of %s in any version", hostPlatform, p.Id))
+	case model.ChoiceOtherManifests:
+		manifests := make([]string, len(c.Manifests))
+		for i, m := range c.Manifests {
+			manifests[i] = m.String()
+		}
+		return nothing(fmt.Sprintf(
+			"No installable %s build of %s for fabric manifest %d; its builds are for manifest %s",
+			hostPlatform, p.Id, hostFabricManifestVersion, strings.Join(manifests, ", "),
+		))
+	default:
+		panic("BUG: the model's Choice has four constructors")
 	}
 }
 
@@ -631,6 +617,17 @@ func validateVersionData(id, version string, versionData *CartridgeVersionData) 
 		if build.Platform == "" {
 			return NewParseError(fmt.Sprintf(
 				"Cartridge %s v%s: build[%d] missing platform", id, version, i,
+			))
+		}
+		if build.FabricManifestVersion == nil {
+			return NewParseError(fmt.Sprintf(
+				"Cartridge %s v%s: build[%d] (%s) declares no `fabricManifestVersion`", id, version, i, build.Platform,
+			))
+		}
+		if *build.FabricManifestVersion == 0 {
+			return NewParseError(fmt.Sprintf(
+				"Cartridge %s v%s: build[%d] (%s) records fabric manifest 0, which names no manifest; a build is built against manifest 1 or later",
+				id, version, i, build.Platform,
 			))
 		}
 		if build.Packages == nil {
