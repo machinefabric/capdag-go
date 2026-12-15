@@ -118,6 +118,14 @@ type CartridgeJson struct {
 	// 0 (absent on wire) means the cartridge predates the fabric registry's versioning protocol.
 	// >= 1 means the cartridge was built against manifest version N.
 	FabricManifestVersion uint32 `json:"fabric_manifest_version,omitempty"`
+	// Interpreter is the interpreter that runs a script entry, as an absolute
+	// path. `capdag dev install` records it for a script cartridge: the
+	// interpreter of the project's own venv (`.venv`), else the one PATH held
+	// when it read the cartridge's manifest. It is the interpreter that has
+	// the cartridge's runtime installed, so every host starts the entry under
+	// it (Launcher), from any shell and under any app. Only a dev install
+	// records one; empty means the entry is a program itself.
+	Interpreter string `json:"interpreter,omitempty"`
 }
 
 // UnmarshalJSON enforces "required-but-nullable" for RegistryURL:
@@ -165,6 +173,7 @@ func (c CartridgeJson) MarshalJSON() ([]byte, error) {
 		PackageSha256         string                  `json:"package_sha256,omitempty"`
 		PackageSize           uint64                  `json:"package_size,omitempty"`
 		FabricManifestVersion uint32                  `json:"fabric_manifest_version,omitempty"`
+		Interpreter           string                  `json:"interpreter,omitempty"`
 	}
 	return json.Marshal(withReg{
 		Name:                  c.Name,
@@ -178,6 +187,7 @@ func (c CartridgeJson) MarshalJSON() ([]byte, error) {
 		PackageSha256:         c.PackageSha256,
 		PackageSize:           c.PackageSize,
 		FabricManifestVersion: c.FabricManifestVersion,
+		Interpreter:           c.Interpreter,
 	})
 }
 
@@ -206,6 +216,15 @@ const (
 	// one its folder's charter names (or a registry in dev, or none in a
 	// registry's folder).
 	CartridgeJsonErrorRegistryFolderMismatch
+	// CartridgeJsonErrorInterpreterNotDev: an interpreter is recorded by a
+	// dev install alone — a published cartridge's entry is what its registry
+	// signed, and runs as itself.
+	CartridgeJsonErrorInterpreterNotDev
+	// CartridgeJsonErrorInterpreterNotAbsolute: the recorded interpreter is
+	// not an absolute path.
+	CartridgeJsonErrorInterpreterNotAbsolute
+	// CartridgeJsonErrorInterpreterMissing: the recorded interpreter is gone.
+	CartridgeJsonErrorInterpreterMissing
 )
 
 func (e *CartridgeJsonError) Error() string {
@@ -226,6 +245,12 @@ func (e *CartridgeJsonError) Error() string {
 		return fmt.Sprintf("failed to write cartridge.json at %s: %v", e.Path, e.Err)
 	case CartridgeJsonErrorRegistryFolderMismatch:
 		return fmt.Sprintf("cartridge.json at %s: %s", e.Path, e.Message)
+	case CartridgeJsonErrorInterpreterNotDev:
+		return fmt.Sprintf("cartridge.json at %s: interpreter '%s' is recorded, but only a dev install records one, and this one names the registry %s", e.Path, e.Entry, e.Message)
+	case CartridgeJsonErrorInterpreterNotAbsolute:
+		return fmt.Sprintf("cartridge.json at %s: interpreter '%s' is not an absolute path", e.Path, e.Entry)
+	case CartridgeJsonErrorInterpreterMissing:
+		return fmt.Sprintf("cartridge.json at %s: interpreter '%s' does not exist; run `capdag dev install` in the project again", e.Path, e.Entry)
 	default:
 		return fmt.Sprintf("cartridge.json error at %s: %s", e.Path, e.Message)
 	}
@@ -247,6 +272,7 @@ func (e *CartridgeJsonError) Unwrap() error {
 //   - cartridge.json includes required `registry_url` field
 //   - registry_url is the folder's anchor, or null in dev
 //   - Entry point path does not escape the version directory
+//   - a recorded interpreter is a dev install's, absolute, and there
 //   - Entry point binary exists and is executable
 func ReadCartridgeJsonFromDir(versionDir string, folder RegistryFolder) (*CartridgeJson, error) {
 	jsonPath := filepath.Join(versionDir, "cartridge.json")
@@ -315,6 +341,23 @@ func ReadCartridgeJsonFromDir(versionDir string, folder RegistryFolder) (*Cartri
 			Kind:  CartridgeJsonErrorEntryPathEscape,
 			Path:  jsonPath,
 			Entry: cj.Entry,
+		}
+	}
+
+	if cj.Interpreter != "" {
+		if cj.RegistryURL != nil {
+			return nil, &CartridgeJsonError{
+				Kind:    CartridgeJsonErrorInterpreterNotDev,
+				Path:    jsonPath,
+				Entry:   cj.Interpreter,
+				Message: *cj.RegistryURL,
+			}
+		}
+		if !filepath.IsAbs(cj.Interpreter) {
+			return nil, &CartridgeJsonError{Kind: CartridgeJsonErrorInterpreterNotAbsolute, Path: jsonPath, Entry: cj.Interpreter}
+		}
+		if info, err := os.Stat(cj.Interpreter); err != nil || !info.Mode().IsRegular() {
+			return nil, &CartridgeJsonError{Kind: CartridgeJsonErrorInterpreterMissing, Path: jsonPath, Entry: cj.Interpreter}
 		}
 	}
 

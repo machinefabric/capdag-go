@@ -191,3 +191,50 @@ func Test11765_the_executable_bit_is_a_unix_question(t *testing.T) {
 			runtime.GOOS, err)
 	}
 }
+
+// TEST7452: the interpreter a dev install records is held to what it is: an
+// absolute path to an interpreter that is there, in a dev install. One that is
+// gone says to install again; a relative one, or one in a registry's install
+// (whose entry is the program its registry signed), is refused, naming the
+// field.
+func Test7452_a_recorded_interpreter_is_held_to_a_dev_install_and_an_absolute_path_that_is_there(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "cartridge.py"), []byte("print('manifest')\n"), 0o755))
+	interpreter := filepath.Join(dir, "python")
+	require.NoError(t, os.WriteFile(interpreter, []byte("#!/bin/sh\n"), 0o755))
+	const anchor = "https://cartridges.machinefabric.com"
+	registry := RegistryFolder{Charter: &Charter{Anchor: anchor, Kind: RegistryKindCartridges, Slug: "machinefabric"}}
+	write := func(interpreter string, registryURL *string) {
+		dev := CartridgeInstallSourceDev
+		cj := CartridgeJson{
+			Name: "tagger", Version: "0.1.0", Channel: "nightly", RegistryURL: registryURL,
+			Entry: "cartridge.py", InstalledAt: "2026-12-15T00:00:00Z", InstalledFrom: &dev,
+			Interpreter: interpreter,
+		}
+		require.NoError(t, cj.WriteToDir(dir))
+	}
+	kind := func(err error) CartridgeJsonErrorKind {
+		var cartridgeErr *CartridgeJsonError
+		require.True(t, errors.As(err, &cartridgeErr), "a cartridge.json error: %v", err)
+		return cartridgeErr.Kind
+	}
+
+	write(interpreter, nil)
+	loaded, err := ReadCartridgeJsonFromDir(dir, RegistryFolder{})
+	require.NoError(t, err)
+	assert.Equal(t, interpreter, loaded.Interpreter)
+
+	write("python3", nil)
+	_, err = ReadCartridgeJsonFromDir(dir, RegistryFolder{})
+	assert.Equal(t, CartridgeJsonErrorInterpreterNotAbsolute, kind(err), "%v", err)
+
+	write(filepath.Join(dir, "gone", "python"), nil)
+	_, err = ReadCartridgeJsonFromDir(dir, RegistryFolder{})
+	assert.Equal(t, CartridgeJsonErrorInterpreterMissing, kind(err), "%v", err)
+	assert.Contains(t, err.Error(), "capdag dev install")
+
+	registryURL := anchor
+	write(interpreter, &registryURL)
+	_, err = ReadCartridgeJsonFromDir(dir, registry)
+	assert.Equal(t, CartridgeJsonErrorInterpreterNotDev, kind(err), "%v", err)
+}
