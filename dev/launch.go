@@ -27,10 +27,11 @@ func EntryFile(language *StubLanguage, name string) string {
 	return entry + bifaci.ExecutableSuffix()
 }
 
-// Command runs a cartridge entry with `arguments`.
+// Command runs a cartridge entry with `arguments`, under `interpreter` when it
+// is a script and one is given (see bifaci.Launcher).
 //
 // The rule is bifaci's, because hosting a cartridge and reading one's manifest
 // are the same act of starting it and must not disagree about how.
-func Command(entry string, arguments ...string) *exec.Cmd {
-	return bifaci.Command(entry, arguments...)
+func Command(entry string, interpreter string, arguments ...string) *exec.Cmd {
+	return bifaci.Command(entry, interpreter, arguments...)
 }

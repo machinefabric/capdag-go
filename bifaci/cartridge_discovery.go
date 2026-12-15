@@ -114,8 +114,12 @@ const (
 // Error is nil. When Kind == DiscoveredCartridgeIncompatible: Error is set,
 // EntryPoint/CapGroups are absent.
 type DiscoveredCartridge struct {
-	Kind        DiscoveredCartridgeKind
-	EntryPoint  string
+	Kind       DiscoveredCartridgeKind
+	EntryPoint string
+	// Interpreter is, for a Directory cartridge whose dev install recorded
+	// one (CartridgeJson.Interpreter), the interpreter its script entry runs
+	// under; empty for none.
+	Interpreter string
 	VersionDir  string
 	Id          string
 	Channel     CartridgeChannel
@@ -285,8 +289,11 @@ func unixSecondsNow() int64 {
 // returns its full cap_groups, then kills the process. A binary that fails to
 // spawn, fails HELLO, or returns an unparseable manifest is an error — the
 // caller surfaces it as HandshakeFailed.
-func ProbeCartridgeCapGroups(path string) ([]CapGroup, error) {
-	cmd := Command(path)
+//
+// interpreter is the one its install recorded for a script entry (empty for
+// none), so the probe starts the cartridge as its host will.
+func ProbeCartridgeCapGroups(path string, interpreter string) ([]CapGroup, error) {
+	cmd := Command(path, interpreter)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("cartridge '%s' stdin pipe: %w", path, err)
@@ -513,6 +520,7 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 			*discovered = append(*discovered, DiscoveredCartridge{
 				Kind:         DiscoveredCartridgeDirectory,
 				EntryPoint:   cj.ResolveEntryPoint(versionDir),
+				Interpreter:  cj.Interpreter,
 				VersionDir:   versionDir,
 				Id:           cj.Name,
 				Channel:      CartridgeChannel(cj.Channel),
@@ -525,7 +533,7 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 		}
 
 		entryPoint := cj.ResolveEntryPoint(versionDir)
-		capGroups, err := ProbeCartridgeCapGroups(entryPoint)
+		capGroups, err := ProbeCartridgeCapGroups(entryPoint, cj.Interpreter)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Failed to probe cartridge entry point — surfacing as incompatible: %s: %v\n", versionDir, err)
 			*discovered = append(*discovered, DiscoveredCartridge{
@@ -547,6 +555,7 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 		*discovered = append(*discovered, DiscoveredCartridge{
 			Kind:        DiscoveredCartridgeDirectory,
 			EntryPoint:  entryPoint,
+			Interpreter: cj.Interpreter,
 			VersionDir:  versionDir,
 			Id:          cj.Name,
 			Channel:     CartridgeChannel(cj.Channel),

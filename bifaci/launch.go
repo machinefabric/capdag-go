@@ -43,29 +43,62 @@ func ExecutableSuffix() string {
 // Launcher is the command that runs a cartridge entry: the program, and the
 // arguments that come before the entry's own.
 //
-// A compiled entry runs itself. A script entry runs under the interpreter its
-// extension names, which is what makes a Python cartridge launchable on a
-// platform with no shebang.
-func Launcher(entry string) (string, []string) {
-	interpreter, isScript := Interpreters[strings.ToLower(filepath.Ext(entry))]
+// A compiled entry runs itself. A script entry runs under `interpreter` when
+// one is given: the absolute path its install recorded
+// (CartridgeJson.Interpreter), which is how a Python cartridge whose runtime is
+// in its project's venv runs from any shell and under any host. With none, it
+// runs under the interpreter its extension names, found on PATH.
+func Launcher(entry string, interpreter string) (string, []string) {
+	named, isScript := ScriptInterpreter(entry)
 	if !isScript {
 		return entry, nil
+	}
+	if interpreter != "" {
+		return interpreter, []string{entry}
 	}
 	// `python3` is the name everywhere except a Windows install, which ships
 	// `python.exe` and no `python3.exe`. Asked in order; the interpreter is
 	// still the answer when neither resolves, so the refusal names the
 	// interpreter rather than the file.
-	if runtime.GOOS == "windows" && interpreter == "python3" {
+	if runtime.GOOS == "windows" && named == "python3" {
 		for _, candidate := range []string{"python3", "python"} {
 			if _, err := exec.LookPath(candidate); err == nil {
 				return candidate, []string{entry}
 			}
 		}
 	}
-	return interpreter, []string{entry}
+	return named, []string{entry}
 }
 
-// Command builds an exec.Cmd that runs a cartridge entry with `arguments`.
+// ScriptInterpreter is the interpreter a SCRIPT entry's extension names
+// (`python3` for a `.py`); false for an entry that is a program itself.
+func ScriptInterpreter(entry string) (string, bool) {
+	interpreter, isScript := Interpreters[strings.ToLower(filepath.Ext(entry))]
+	return interpreter, isScript
+}
+
+// PathInterpreter is the absolute path of the interpreter a script entry runs
+// under when its install recorded none, as PATH resolves it. Empty for a
+// compiled entry, and for a script whose interpreter no PATH directory holds.
+func PathInterpreter(entry string) string {
+	program, leading := Launcher(entry, "")
+	if len(leading) == 0 {
+		return ""
+	}
+	found, err := exec.LookPath(program)
+	if err != nil {
+		return ""
+	}
+	absolute, err := filepath.Abs(found)
+	if err != nil {
+		return ""
+	}
+	return absolute
+}
+
+// Command builds an exec.Cmd that runs a cartridge entry with `arguments`,
+// under the interpreter its install recorded when it is a script (see
+// Launcher; empty for none).
 //
 // One place, so every caller that starts a cartridge — reading a manifest,
 // probing its caps, hosting it — starts it the same way. They did not: each
@@ -73,8 +106,8 @@ func Launcher(entry string) (string, []string) {
 // same way at once. It tells the cartridge the level this process's default
 // logger listens at: the level it sends its log at, as LOG frames
 // (cartridge_log.go).
-func Command(entry string, arguments ...string) *exec.Cmd {
-	program, leading := Launcher(entry)
+func Command(entry string, interpreter string, arguments ...string) *exec.Cmd {
+	program, leading := Launcher(entry, interpreter)
 	cmd := exec.Command(program, append(leading, arguments...)...)
 	cmd.Env = CartridgeEnv()
 	return cmd

@@ -200,9 +200,13 @@ type outgoingRoute struct {
 
 // ManagedCartridge represents a cartridge managed by the CartridgeHost.
 type ManagedCartridge struct {
-	path     string
-	cmd      *exec.Cmd
-	writerCh chan *Frame
+	path string
+	// interpreter is the absolute path a dev install recorded for its script
+	// entry (CartridgeJson.Interpreter): the entry is started under it. Empty
+	// for an entry that runs itself or runs under the interpreter PATH holds.
+	interpreter string
+	cmd         *exec.Cmd
+	writerCh    chan *Frame
 	// stderrTail is the cartridge's stderr, drained CONTINUOUSLY by a
 	// goroutine for the process's whole life (mirrors the reference host's
 	// line-by-line forwarding). A pipe nobody reads fills its 64 KiB buffer
@@ -733,7 +737,10 @@ func evictOldest[K comparable, V any](primary map[K]V, touched map[K]uint64, n i
 // Mirrors the parameters of RegisterCartridgeDir so a caller can describe the
 // full desired registered-dir set without reaching into host internals.
 type RegisteredDirSpec struct {
-	EntryPoint  string
+	EntryPoint string
+	// Interpreter is the interpreter its install recorded for a script entry
+	// (DiscoveredCartridge's Interpreter); empty for none.
+	Interpreter string
 	VersionDir  string
 	Id          string
 	Channel     CartridgeChannel
@@ -908,6 +915,7 @@ func (h *CartridgeHost) RegisterCartridgeDir(spec RegisteredDirSpec) {
 func (h *CartridgeHost) registerCartridgeDirLocked(spec RegisteredDirSpec) {
 	cartridge := &ManagedCartridge{
 		path:              spec.EntryPoint,
+		interpreter:       spec.Interpreter,
 		cartridgeDir:      spec.VersionDir,
 		capGroups:         spec.CapGroups,
 		caps:              capURNsFromGroups(spec.CapGroups),
@@ -2223,7 +2231,7 @@ func (h *CartridgeHost) spawnCartridgeLocked(cartridgeIdx int) error {
 		}
 	}
 
-	cmd := Command(cartridge.path)
+	cmd := Command(cartridge.path, cartridge.interpreter)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cartridge.helloFailed = true

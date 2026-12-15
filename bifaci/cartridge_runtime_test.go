@@ -4791,6 +4791,39 @@ func Test7063_grants_flushed_before_waiting_on_empty_input(t *testing.T) {
 	assert.Equal(t, uint64(3), total, "the three chunks taken are granted before the handler waits, got %v", grants)
 }
 
+// TEST8173: a request whose id is a number, as a host may send it, is answered:
+// the response's streams are named without assuming the id is a UUID, where
+// the runtime took the id's first eight characters and stopped with "slice
+// bounds out of range" on a one-digit id.
+func Test8173_a_request_with_a_numeric_id_is_answered(t *testing.T) {
+	rt, err := NewCartridgeRuntime([]byte(testManifest))
+	require.NoError(t, err)
+	rt.Register(testCapUrn, drainingHandler)
+	hostWriter, outFrames, _ := startTestCartridge(t, rt, 8)
+
+	rid := NewMessageIdFromUint(1)
+	openRequest(t, hostWriter, rid)
+	require.NoError(t, hostWriter.WriteFrame(NewStreamEnd(rid, "s1", 0)))
+	require.NoError(t, hostWriter.WriteFrame(NewEnd(rid, nil)))
+
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case f, ok := <-outFrames:
+			require.True(t, ok, "the cartridge closed its output before answering request 1")
+			if !f.Id.Equals(rid) {
+				continue
+			}
+			require.NotEqual(t, FrameTypeErr, f.FrameType, "request 1 was refused")
+			if f.FrameType == FrameTypeEnd {
+				return
+			}
+		case <-deadline:
+			t.Fatal("request 1 was not answered with END")
+		}
+	}
+}
+
 // TEST7052: input credit follows the handler's reads: every chunk the handler
 // takes is granted back, in grants of at most half the window, and a handler
 // that takes nothing produces no grant.
