@@ -1344,8 +1344,11 @@ func runLiveHandler(qr *liveHandlerRequest, manifest *CapManifest, writer *syncF
 	if definition == nil {
 		panic(fmt.Sprintf("BUG: a handler was chosen for '%s', which has no definition", qr.pattern))
 	}
+	// The response's streams are named from a prefix of their own: a request
+	// id may be a number as well as a UUID.
+	streamPrefix := "resp-" + NewMessageIdRandom().ToString()[:8]
 	outputs, deriveErr := responseOutputsForCap(qr.capUrn, definition, implementationName(manifest), func(label string, output *string, rule labelRule) outputStream {
-		streamID := fmt.Sprintf("resp-%s-%d", requestID.ToString()[:8], opened)
+		streamID := fmt.Sprintf("%s-%d", streamPrefix, opened)
 		opened++
 		stream := newThreadSafeEmitter(writer, requestID, qr.routingId, streamID, label, limits.MaxChunk, creditRouter, uint64(limits.InitialCredit))
 		stream.output = output

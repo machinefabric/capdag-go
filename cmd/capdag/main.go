@@ -216,8 +216,12 @@ func cmdDevNew(args []string, g globals) error {
 	}
 	// No default language: a default would make one command mean different
 	// projects as the stub set grows.
+	if lang == "" {
+		return usage(fmt.Sprintf("dev new needs the language to write %s in: --lang <LANGUAGE> [possible values: %s]", path, languageIDs()),
+			fmt.Sprintf("capdag dev new %s --lang %s", path, dev.Languages()[0].ID))
+	}
 	language := dev.Language(lang)
-	if lang == "" || language == nil {
+	if language == nil {
 		return usage(fmt.Sprintf("'%s' is not a language capdag scaffolds", lang), "languages: "+languageIDs())
 	}
 	name := filepath.Base(path)
@@ -233,11 +237,11 @@ func cmdDevNew(args []string, g globals) error {
 	fmt.Fprintf(os.Stderr, "Made the %s cartridge '%s' at %s\n", language.Display, name, projectDir)
 	fmt.Fprintln(os.Stderr, "Next:")
 	fmt.Fprintf(os.Stderr, "  cd %s\n", projectDir)
-	for _, step := range language.Build {
+	for _, step := range append(append([]string{}, dev.Setup(language)...), language.Build...) {
 		fmt.Fprintf(os.Stderr, "  %s\n", strings.ReplaceAll(step, dev.StubPlaceholder, name))
 	}
 	fmt.Fprintln(os.Stderr, "  capdag dev install")
-	fmt.Fprintf(os.Stderr, "  echo \"I love this\" | capdag run %s\n", name)
+	fmt.Fprintf(os.Stderr, "  echo \"I love this\" | capdag run '[in -> %s -> out]' -\n", name)
 	fmt.Println(projectDir)
 	return nil
 }
@@ -263,7 +267,11 @@ func cmdDevInstall(args []string, g globals) error {
 		return &cliError{problem: fmt.Sprintf("%s is not a cartridge project that is built", projectDir),
 			context: []string{err.Error()}, hint: "build it first, as `capdag dev new` said; then run this again", exit: 1}
 	}
-	manifest, err := dev.ReadEntryManifest(entry)
+	interpreter, err := dev.ProjectInterpreter(projectDir, entry)
+	if err != nil {
+		return failed("the cartridge's interpreter could not be found", err.Error())
+	}
+	manifest, err := dev.ReadEntryManifest(entry, interpreter)
 	if err != nil {
 		return failed("the cartridge's manifest could not be read", err.Error())
 	}

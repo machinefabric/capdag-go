@@ -81,7 +81,7 @@ func Test7154_scaffold_writes_a_runnable_project_in_every_language(t *testing.T)
 			// platform with no shebang.
 			if file.Executable {
 				if runtime.GOOS == "windows" {
-					program, leading := bifaci.Launcher(dest)
+					program, leading := bifaci.Launcher(dest, "")
 					if program == dest || len(leading) == 0 {
 						t.Fatalf(
 							"%s: %q is declared executable and Windows cannot start it: "+
@@ -259,7 +259,7 @@ func Test7156_dev_install_and_find_by_alias(t *testing.T) {
 	if err != nil {
 		t.Fatalf("entry discovery: %v", err)
 	}
-	manifest, err := ReadEntryManifest(entry)
+	manifest, err := ReadEntryManifest(entry, "")
 	if err != nil {
 		t.Fatalf("reading manifest: %v", err)
 	}
@@ -304,6 +304,189 @@ func Test7156_dev_install_and_find_by_alias(t *testing.T) {
 	}
 	if !hasAlias {
 		t.Fatalf("resolved cap does not carry the alias: %v", found.GetAliases())
+	}
+}
+
+// installedRecord is the cartridge.json a dev install wrote into versionDir.
+func installedRecord(t *testing.T, versionDir string) bifaci.CartridgeJson {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(versionDir, "cartridge.json"))
+	if err != nil {
+		t.Fatalf("reading the installed cartridge.json: %v", err)
+	}
+	var cj bifaci.CartridgeJson
+	if err := json.Unmarshal(raw, &cj); err != nil {
+		t.Fatalf("parsing the installed cartridge.json: %v", err)
+	}
+	return cj
+}
+
+// TEST7450: a project is found, and installs, by a path with no last part.
+// `capdag dev new` tells you to run `capdag dev install` in the project's own
+// folder, where the path is `.`. A compiled entry is named for the project, so
+// the name has to be the canonical folder's: read from `.` it named nothing,
+// and the built project was "not a project".
+func Test7450_a_project_is_found_by_a_path_with_no_last_part(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in compiled entry is a script with a shebang, which Windows does not start; the reference runs this on Unix alone")
+	}
+	root := tempRoot(t, "nolastpart")
+	project := filepath.Join(root, "greeter")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatalf("creating project: %v", err)
+	}
+	// The Go language's entry is the binary named for the project; a stub
+	// entry with a shebang stands in for it.
+	script := writeStubEntry(t, project, "greeter", "greet", `cap:greet;in="media:enc=utf8";out="media:enc=utf8;greeting"`)
+	golang := Language("go")
+	if golang == nil {
+		t.Fatal("the contract must cover go")
+	}
+	compiled := filepath.Join(project, EntryFile(golang, "greeter"))
+	if err := os.Rename(script, compiled); err != nil {
+		t.Fatalf("placing the stand-in binary: %v", err)
+	}
+
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	defer os.Chdir(cwd)
+	if err := os.Chdir(project); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	entry, err := ProjectEntry(".")
+	if err != nil {
+		t.Fatalf("the project is found by '.': %v", err)
+	}
+	if filepath.Base(entry) != "greeter" {
+		t.Fatalf("found %s, expected the binary named for the project", entry)
+	}
+	manifest, err := ReadEntryManifest(entry, "")
+	if err != nil {
+		t.Fatalf("reading manifest: %v", err)
+	}
+	versionDir, err := StageDevCartridge(".", manifest, filepath.Join(root, "cartridges"), 1, 7)
+	if err != nil {
+		t.Fatalf("staging from '.': %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(versionDir, "greeter")); err != nil {
+		t.Fatalf("entry not installed: %v", err)
+	}
+}
+
+// TEST7451: `dev install` records the interpreter that has the cartridge's
+// runtime: the project venv's, by the venv's own path (not the base interpreter
+// it links to), else the one PATH holds. The venv is not copied into the
+// install. A venv with no interpreter is refused, and a compiled entry records
+// none.
+func Test7451_dev_install_records_the_interpreter_that_has_the_runtime(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a venv is made here by linking its interpreter, which Windows grants only to an elevated process; the reference runs this on Unix alone")
+	}
+	root := tempRoot(t, "interpreter")
+	userDir := filepath.Join(root, "cartridges")
+	urn := func(tag string) string {
+		return fmt.Sprintf(`cap:%s;in="media:enc=utf8";out="media:enc=utf8;greeting"`, tag)
+	}
+	onPath := bifaci.PathInterpreter("cartridge.py")
+	if onPath == "" {
+		t.Fatal("the test needs the interpreter PATH holds for a .py")
+	}
+	stage := func(project string, interpreter string, entry string) string {
+		manifest, err := ReadEntryManifest(entry, interpreter)
+		if err != nil {
+			t.Fatalf("reading manifest: %v", err)
+		}
+		versionDir, err := StageDevCartridge(project, manifest, userDir, 1, 7)
+		if err != nil {
+			t.Fatalf("staging %s: %v", project, err)
+		}
+		return versionDir
+	}
+
+	plain := filepath.Join(root, "plain")
+	if err := os.MkdirAll(plain, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	entry := writeStubEntry(t, plain, "plain", "plain-greet", urn("plain-greet"))
+	if got := installedRecord(t, stage(plain, "", entry)).Interpreter; got != onPath {
+		t.Fatalf("with no venv the interpreter PATH holds is recorded: %q, expected %q", got, onPath)
+	}
+
+	withVenv := filepath.Join(root, "venvd")
+	bin := filepath.Join(withVenv, ProjectVenv, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(onPath, filepath.Join(bin, "python")); err != nil {
+		t.Fatal(err)
+	}
+	entry = writeStubEntry(t, withVenv, "venvd", "venvd-greet", urn("venvd-greet"))
+	interpreter, err := ProjectInterpreter(withVenv, entry)
+	if err != nil {
+		t.Fatalf("the venv's interpreter: %v", err)
+	}
+	if interpreter != filepath.Join(bin, "python") {
+		t.Fatalf("the venv's own path, not the base interpreter: %q", interpreter)
+	}
+	installed := stage(withVenv, interpreter, entry)
+	if got := installedRecord(t, installed).Interpreter; got != filepath.Join(bin, "python") {
+		t.Fatalf("recorded %q, expected the venv's interpreter", got)
+	}
+	if _, err := os.Stat(filepath.Join(installed, ProjectVenv)); !os.IsNotExist(err) {
+		t.Fatalf("the venv is the project's, not the install's: %v", err)
+	}
+
+	broken := filepath.Join(root, "broken")
+	if err := os.MkdirAll(filepath.Join(broken, ProjectVenv), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	entry = writeStubEntry(t, broken, "broken", "broken-greet", urn("broken-greet"))
+	_, err = ProjectInterpreter(broken, entry)
+	var venvErr *VenvWithoutInterpreterError
+	if !errors.As(err, &venvErr) {
+		t.Fatalf("a venv with no interpreter must be refused: %v", err)
+	}
+	if !strings.Contains(err.Error(), "python3 -m venv .venv") {
+		t.Fatalf("the refusal says how to make it: %v", err)
+	}
+
+	if got, err := ProjectInterpreter(plain, filepath.Join("target", "release", "tagger")); err != nil || got != "" {
+		t.Fatalf("a compiled entry records no interpreter: %q %v", got, err)
+	}
+}
+
+// TEST7453: a script's manifest is read under the interpreter it is given, and
+// not the one PATH holds: the given one is the one with the runtime. Here it is
+// a stand-in that answers with a manifest of its own, which the entry itself
+// would never print.
+func Test7453_a_scripts_manifest_is_read_under_the_interpreter_it_is_given(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in interpreter is a shell script, which Windows does not start; the reference runs this on Unix alone")
+	}
+	root := tempRoot(t, "given-interpreter")
+	urn := `cap:tag;in="media:enc=utf8";out="media:enc=utf8;greeting"`
+	project := filepath.Join(root, "tagger")
+	other := filepath.Join(root, "other")
+	for _, dir := range []string{project, other} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entry := writeStubEntry(t, project, "tagger", "tag", urn)
+	answer := writeStubEntry(t, other, "from-the-interpreter", "other-tag", urn)
+	interpreter := filepath.Join(root, "venv-python")
+	script := "#!/bin/sh\n# Run as `<interpreter> <entry> manifest`: answers for the other entry.\nexec python3 " + answer + " \"$2\"\n"
+	if err := os.WriteFile(interpreter, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if manifest, err := ReadEntryManifest(entry, ""); err != nil || manifest.Name != "tagger" {
+		t.Fatalf("under PATH's interpreter the entry answers for itself: %v %v", manifest, err)
+	}
+	if manifest, err := ReadEntryManifest(entry, interpreter); err != nil || manifest.Name != "from-the-interpreter" {
+		t.Fatalf("under the given interpreter it is the interpreter that answers: %v %v", manifest, err)
 	}
 }
 
@@ -724,7 +907,7 @@ func Test12716_an_entry_manifest_with_an_invalid_definition_is_refused(t *testin
 	if err != nil {
 		t.Fatalf("entry discovery: %v", err)
 	}
-	_, err = ReadEntryManifest(entry)
+	_, err = ReadEntryManifest(entry, "")
 	if err == nil {
 		t.Fatal("an invalid definition must be refused")
 	}
