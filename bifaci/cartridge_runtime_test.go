@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1855,9 +1856,16 @@ func Test352_FilePermissionDeniedClearError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to build payload: %v", err)
 	}
-	_, err = extractEffectivePayload(rawPayload, "application/cbor", firstCap(manifest), true)
+	// Root reads past a file's mode, so the read runs where the mode binds
+	// whoever the suite runs as.
+	withFileModesEnforced(t, func() {
+		_, err = extractEffectivePayload(rawPayload, "application/cbor", firstCap(manifest), true)
+	})
 	if err == nil {
 		t.Fatal("Expected error for permission denied")
+	}
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("Error should be the read's permission denial: %v", err)
 	}
 	if !strings.Contains(err.Error(), "test352_noperm.txt") {
 		t.Errorf("Error should mention the file: %s", err.Error())
