@@ -44,14 +44,16 @@ func LlmGenerateTextUrn() string {
 	return fmt.Sprintf(`cap:in="%s";llm;ml-model;generate-text;out="%s"`, MediaPlainText, MediaTXT)
 }
 
-// ModelAvailabilityUrn builds a URN string for model-availability capability
+// ModelAvailabilityUrn builds the URN for the model-availability capability:
+// a model spec in, an availability record out.
 func ModelAvailabilityUrn() string {
-	return "cap:in=media:enc=utf8;model-spec;model-availability;out=media:availability-output"
+	return fmt.Sprintf(`cap:in="%s";model-availability;out="%s"`, MediaModelSpec, MediaAvailabilityOutput)
 }
 
-// ModelPathUrn builds a URN string for model-path capability
+// ModelPathUrn builds the URN for the model-path capability: a model spec in,
+// a path record out.
 func ModelPathUrn() string {
-	return "cap:in=media:enc=utf8;model-spec;model-path;out=media:path-output"
+	return fmt.Sprintf(`cap:in="%s";model-path;out="%s"`, MediaModelSpec, MediaPathOutput)
 }
 
 // MediaUrnForType maps a type name to its media URN constant.
