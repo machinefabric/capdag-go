@@ -315,26 +315,61 @@ func Test12379_a_grant_reaches_the_stream_it_is_for(t *testing.T) {
 // TEST12380: frames arriving out of order are handed on in the order they
 // were written — each arrival delivers exactly what the model says, holds
 // what it says, and is refused when it says: a number already handed on, one
-// already held, or one more than the buffer may hold.
+// already held, one more than the buffer may hold, or any arrival once a gap
+// has been held past its deadline. Looking at the buffer with nothing
+// arriving finds the flow overdue exactly when the model says, and the buffer
+// names the time its next deadline comes exactly as the model does.
 func Test12380_reorder_buffer_follows_the_model(t *testing.T) {
+	type op struct {
+		Op  string `json:"op"`
+		Seq uint64 `json:"seq"`
+		At  uint64 `json:"at"`
+	}
 	type script struct {
-		Limit    int      `json:"limit"`
-		Arrivals []uint64 `json:"arrivals"`
-		Steps    []struct {
-			Deliver *[]uint64 `json:"deliver"`
-			Hold    *bool     `json:"hold"`
-			Error   *string   `json:"error"`
+		Limit int  `json:"limit"`
+		Ops   []op `json:"ops"`
+		Steps []struct {
+			Deliver *[]uint64        `json:"deliver"`
+			Hold    *bool            `json:"hold"`
+			Error   *string          `json:"error"`
+			Missing *uint64          `json:"missing"`
+			Due     json.RawMessage `json:"due"`
 		} `json:"steps"`
 	}
 	scripts := bifaciRows[script](t, "reorder")
+	origin := time.Now()
+	at := func(ms uint64) time.Time { return origin.Add(time.Duration(ms) * time.Millisecond) }
 	var wrong []string
 	for index, s := range scripts {
-		buffer := NewReorderBuffer(s.Limit)
-		for at, seq := range s.Arrivals {
-			step := s.Steps[at]
-			frame := NewFrame(FrameTypeLog, NewMessageIdFromUint(1))
-			frame.Seq = seq
-			delivered, err := buffer.Accept(frame)
+		buffer := NewReorderBuffer(s.Limit, origin)
+		for n, o := range s.Ops {
+			step := s.Steps[n]
+			var delivered []*Frame
+			var err error
+			switch o.Op {
+			case "arrive":
+				frame := NewFrame(FrameTypeLog, NewMessageIdFromUint(1))
+				frame.Seq = o.Seq
+				delivered, err = buffer.Accept(frame, at(o.At))
+			case "look":
+				err = buffer.Expire(at(o.At))
+			default:
+				t.Fatalf("unknown reorder operation '%s'", o.Op)
+			}
+			dueAgrees := func() bool {
+				if len(step.Due) == 0 {
+					t.Fatalf("step %d of script %d names no due", n, index)
+				}
+				due, waiting := buffer.NextDue()
+				var want *uint64
+				if err := json.Unmarshal(step.Due, &want); err != nil {
+					t.Fatalf("step %d of script %d: due %s: %v", n, index, step.Due, err)
+				}
+				if want == nil {
+					return !waiting
+				}
+				return waiting && due.Equal(at(*want))
+			}
 			agrees := false
 			switch {
 			case step.Deliver != nil:
@@ -342,24 +377,30 @@ func Test12380_reorder_buffer_follows_the_model(t *testing.T) {
 				for _, f := range delivered {
 					got = append(got, f.Seq)
 				}
-				agrees = err == nil && reflect.DeepEqual(got, *step.Deliver)
-			case step.Hold != nil:
-				agrees = err == nil && len(delivered) == 0
-			case step.Error != nil && err != nil:
-				switch *step.Error {
-				case "stale":
-					agrees = strings.Contains(err.Error(), "stale/duplicate seq: expected")
-				case "duplicate":
-					agrees = strings.Contains(err.Error(), "already buffered")
-				case "overflow":
-					agrees = strings.Contains(err.Error(), "reorder buffer overflow")
-				default:
-					t.Fatalf("unknown reorder refusal '%s'", *step.Error)
+				agrees = err == nil && reflect.DeepEqual(got, *step.Deliver) && dueAgrees()
+			case step.Error != nil:
+				if err != nil {
+					switch *step.Error {
+					case "stale":
+						agrees = strings.Contains(err.Error(), "stale/duplicate seq: expected")
+					case "duplicate":
+						agrees = strings.Contains(err.Error(), "already buffered")
+					case "overflow":
+						agrees = strings.Contains(err.Error(), "reorder buffer overflow")
+					case "expired":
+						agrees = strings.Contains(err.Error(), fmt.Sprintf(
+							"reorder gap past its deadline: flow rid=1 is missing seq %d", *step.Missing))
+					default:
+						t.Fatalf("unknown reorder refusal '%s'", *step.Error)
+					}
 				}
+			default:
+				// A frame held, or a look that found nothing overdue.
+				agrees = err == nil && len(delivered) == 0 && dueAgrees()
 			}
 			if !agrees {
-				wrong = append(wrong, fmt.Sprintf("step %d of script %d (limit %d, arrivals %v): %d frames, %v",
-					at, index, s.Limit, s.Arrivals, len(delivered), err))
+				wrong = append(wrong, fmt.Sprintf("step %d of script %d (limit %d, ops %v): %d frames, %v",
+					n, index, s.Limit, s.Ops, len(delivered), err))
 				break
 			}
 		}
