@@ -273,8 +273,8 @@ func Test324_cartridge_repo_server_transform_to_array(t *testing.T) {
 	if arr[0].Version != "1.0.0" {
 		t.Errorf("Expected version '1.0.0', got '%s'", arr[0].Version)
 	}
-	// Verify build is accessible via BuildForPlatform
-	build := arr[0].BuildForPlatform("darwin-arm64")
+	// The version's build for a darwin-arm64 host at manifest 23
+	build := arr[0].buildForHost(arr[0].Version, "darwin-arm64", 23)
 	if build == nil {
 		t.Fatal("Expected build for darwin-arm64")
 	}
@@ -769,7 +769,7 @@ func Test335_cartridge_repo_server_client_integration(t *testing.T) {
 	}
 
 	// Verify build is accessible
-	build := c.BuildForPlatform("darwin-arm64")
+	build := c.buildForHost(c.Version, "darwin-arm64", 23)
 	if build == nil {
 		t.Fatal("Expected build for darwin-arm64")
 	}

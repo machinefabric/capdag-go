@@ -412,6 +412,39 @@ type CartridgeCompatibilityResolution struct {
 	Reason string
 }
 
+// HostPlatform returns the platform string ({os}-{arch}) of the binary
+// that calls this, in the exact form the registry uses
+// (`darwin-arm64`, `darwin-x86_64`, `linux-x86_64`, `windows-x86_64`).
+// Derived from runtime.GOOS/runtime.GOARCH — the engine binary literally
+// runs on this platform, so this is the authoritative host string for
+// compatibility resolution. Single source of truth: every consumer that
+// needs "what am I running on?" calls this rather than re-deriving the
+// os/arch mapping.
+func HostPlatform() string {
+	var os string
+	switch runtime.GOOS {
+	case "darwin":
+		os = "darwin"
+	case "linux":
+		os = "linux"
+	case "windows":
+		os = "windows"
+	default:
+		os = runtime.GOOS
+	}
+	arch := runtime.GOARCH
+	switch arch {
+	case "arm64":
+		arch = "arm64"
+	case "amd64":
+		// Go reports x86-64 as "amd64"; the registry uses "x86_64".
+		arch = "x86_64"
+	case "aarch64":
+		arch = "arm64"
+	}
+	return fmt.Sprintf("%s-%s", os, arch)
+}
+
 // installable reports whether a build is one a host on hostPlatform at
 // fabric manifest hostManifest installs: for the platform, recorded at the
 // host's manifest, with an installer package.
