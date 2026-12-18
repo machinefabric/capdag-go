@@ -1,9 +1,11 @@
 package bifaci
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -106,9 +108,49 @@ func PathInterpreter(entry string) string {
 // same way at once. It tells the cartridge the level this process's default
 // logger listens at: the level it sends its log at, as LOG frames
 // (cartridge_log.go).
+//
+// The process is started in a process group of its own (on Windows, with
+// CREATE_NEW_PROCESS_GROUP): a terminal's Ctrl-C, Ctrl-\ and hangup go to the
+// terminal's foreground group, which is its host's, and reach only the host.
+// The host turns a Ctrl-C into the run's stop, which reaches the cartridge
+// through the protocol. Its stdin, stdout and stderr are pipes to the host,
+// never the terminal, so a cartridge in a background group is never stopped
+// for reading or writing it.
 func Command(entry string, interpreter string, arguments ...string) *exec.Cmd {
 	program, leading := Launcher(entry, interpreter)
 	cmd := exec.Command(program, append(leading, arguments...)...)
 	cmd.Env = CartridgeEnv()
+	ownProcessGroup(cmd)
 	return cmd
+}
+
+// HostPidEnv is the variable a host names its own process id in, for each
+// cartridge it starts. The cartridge's runtime watches that process and, when
+// it ends, stops as it does when its stdin closes (docs 13.1). A cartridge
+// run from a command line, with no host, has no such variable and watches
+// nothing.
+const HostPidEnv = "CAPDAG_HOST_PID"
+
+// StartCartridge starts cmd (one Command made, with its pipes set) so that
+// the cartridge does not outlive this process:
+//
+//   - it is told this process's id in HostPidEnv, which its runtime watches;
+//   - on Linux, the kernel sends it SIGKILL when the thread that started it
+//     ends (Pdeathsig). That is the thread's death, not the process's, so
+//     every cartridge is started from one OS thread locked for the life of
+//     this process. A host that ended before the setting took hold is seen
+//     in the child, which then does not run;
+//   - on Windows, it is put in one job object this process holds, made to end
+//     every process in it when its last handle closes: when this process
+//     ends, however it ends, Windows ends the cartridge.
+func StartCartridge(cmd *exec.Cmd) error {
+	prefix := HostPidEnv + "="
+	env := make([]string, 0, len(cmd.Env)+1)
+	for _, entry := range cmd.Env {
+		if !strings.HasPrefix(entry, prefix) {
+			env = append(env, entry)
+		}
+	}
+	cmd.Env = append(env, prefix+strconv.Itoa(os.Getpid()))
+	return startCartridge(cmd)
 }
