@@ -1409,16 +1409,54 @@ func runLiveHandler(qr *liveHandlerRequest, manifest *CapManifest, writer *syncF
 	}
 }
 
-// runCBORMode runs in Cartridge CBOR mode - binary frame protocol via stdin/stdout
+// HostGoneGrace is how long a cartridge whose host has gone (its stdin
+// closed, or the host's process ended) waits for its cancelled handlers to
+// return before it exits (docs 13.1, "When the host goes"). (matches the
+// reference's HOST_GONE_GRACE)
+const HostGoneGrace = 2 * time.Second
+
+// runCBORMode runs in Cartridge CBOR mode - binary frame protocol via
+// stdin/stdout. When the host has gone — its stdin closed, or the process
+// HostPidEnv names ended — the process exits with status 0 once its handlers
+// have returned or HostGoneGrace has passed.
 func (pr *CartridgeRuntime) runCBORMode() error {
-	return pr.runCBORModeIO(os.Stdin, os.Stdout)
+	hostPid, watched, err := HostPidFromEnv()
+	if err != nil {
+		return err
+	}
+	// Until the main loop serves (during the handshake) no handler runs, and
+	// the host's end ends the process at once.
+	var endInput atomic.Pointer[func()]
+	if watched {
+		WatchHost(hostPid, func() {
+			if end := endInput.Load(); end != nil {
+				(*end)()
+				return
+			}
+			os.Exit(0)
+		})
+	}
+	if err := pr.runCBORModeServing(os.Stdin, os.Stdout, func(end func()) { endInput.Store(&end) }); err != nil {
+		return err
+	}
+	// Exits here rather than returning: a handler still running past the
+	// grace would keep the process alive.
+	os.Exit(0)
+	return nil
 }
 
 // runCBORModeIO is runCBORMode parameterized over its wire I/O, so tests can
 // drive the full protocol loop (handshake, capacity queueing, input credit
 // windows, writer terminal gate) end-to-end against an in-memory pipe instead
-// of the real stdin/stdout.
+// of the real stdin/stdout. It returns when the input ends, once the
+// handlers have returned or HostGoneGrace has passed.
 func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
+	return pr.runCBORModeServing(in, out, nil)
+}
+
+// runCBORModeServing is runCBORModeIO, telling serving, once the main loop
+// takes frames, how to end its input as the end of stdin does.
+func (pr *CartridgeRuntime) runCBORModeServing(in io.Reader, out io.Writer, serving func(endInput func())) error {
 	reader := NewFrameReader(in)
 	rawWriter := NewFrameWriter(out)
 
@@ -1653,6 +1691,9 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 	// A loop that returns early stops the reader too: nothing is left
 	// answering for a runtime that has stopped.
 	defer feed.stop()
+	if serving != nil {
+		serving(feed.hostGone)
+	}
 
 	// Main event loop
 	for received := range feed.Frames() {
@@ -2355,8 +2396,21 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 		return err
 	}
 
-	// Wait for all active handlers to complete before exiting
-	activeHandlers.Wait()
+	// The host has closed stdin, or its process has ended (docs 13.1, "When
+	// the host goes"): every running handler is cancelled as a Cancel does,
+	// writing no frame — its input ended above, its peer calls went
+	// unanswered, and a writer waiting for credit is released here. One
+	// that does not return within the grace is not waited for.
+	creditRouter.CloseAll("CANCELLED")
+	returned := make(chan struct{})
+	go func() {
+		activeHandlers.Wait()
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(HostGoneGrace):
+	}
 
 	return nil
 }
@@ -3136,6 +3190,9 @@ type frameFeed struct {
 	// stopped is set when the main loop has returned: the reader stops at
 	// its next frame, answering nothing more.
 	stopped atomic.Bool
+	// hostEnded is set when the host's process ended: the input is over,
+	// whatever the reader is still waiting on.
+	hostEnded atomic.Bool
 }
 
 // stop tells the reader the main loop is gone and drops what it had queued.
@@ -3149,9 +3206,20 @@ func (f *frameFeed) Frames() <-chan Frame {
 	return f.frames.Chan()
 }
 
-// Err is why the input ended: nil at its end. Valid once Frames() has closed.
+// Err is why the input ended: nil at its end, and when the host's process
+// ended. Valid once Frames() has closed.
 func (f *frameFeed) Err() error {
+	if f.hostEnded.Load() {
+		return nil
+	}
 	return f.err
+}
+
+// hostGone ends the input as the end of stdin does: the host's process has
+// ended. What was already read is still delivered.
+func (f *frameFeed) hostGone() {
+	f.hostEnded.Store(true)
+	f.frames.Close()
 }
 
 // spawnFrameReader reads the host's frames on a goroutine of its own, and

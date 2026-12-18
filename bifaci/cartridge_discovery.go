@@ -310,7 +310,7 @@ func ProbeCartridgeCapGroups(path string, interpreter string) ([]CapGroup, error
 		return nil, fmt.Errorf("cartridge '%s' stderr pipe: %w", path, err)
 	}
 
-	if err := cmd.Start(); err != nil {
+	if err := StartCartridge(cmd); err != nil {
 		return nil, fmt.Errorf("failed to spawn cartridge '%s': %w", path, err)
 	}
 	tail := drainProbeStderr(stderr)
