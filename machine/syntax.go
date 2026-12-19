@@ -1,10 +1,12 @@
 package machine
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/machinefabric/capdag-go/planner"
 	peg "github.com/yhirose/go-peg"
@@ -182,24 +184,132 @@ func syntaxNode(ast *peg.Ast, position int) (string, *MachineSyntaxError) {
 	return ast.Token, nil
 }
 
-func syntaxConstant(ast *peg.Ast) (any, *MachineSyntaxError) {
+func syntaxConstant(ast *peg.Ast, input string) (any, *MachineSyntaxError) {
 	// The grammar's `constant` is JSON's value grammar, but for a string,
 	// which it reads loosely: this is where text that is not JSON is refused.
 	value, err := decodeConstant(ast.S)
 	if err != nil {
+		if fault, found := heldControlFault(input, ast); found {
+			return nil, parseError(fault)
+		}
 		return nil, parseError(fmt.Sprintf("%s is not a JSON value: %v", strings.TrimSpace(ast.S), err))
 	}
 	return value, nil
 }
 
-func syntaxMemberOf(ast *peg.Ast, position int) (syntaxMember, *MachineSyntaxError) {
+// offsetOf is the byte offset of the line and column go-peg gives a place
+// of input: both counted from 1, the column in bytes, and only `\n` ending a
+// line.
+func offsetOf(input string, line, column int) int {
+	offset := 0
+	for ; line > 1; line-- {
+		offset += strings.IndexByte(input[offset:], '\n') + 1
+	}
+	return offset + column - 1
+}
+
+// lineColumn is the line and column of the byte offset of text, both counted
+// from 1, the column in characters. `\r\n`, `\n` and `\r` each end a line.
+func lineColumn(text string, offset int) (int, int) {
+	before := text[:offset]
+	lineStart := strings.LastIndexAny(before, "\n\r") + 1
+	lines := strings.Count(before, "\n") + strings.Count(before, "\r") - strings.Count(before, "\r\n")
+	return lines + 1, utf8.RuneCountInString(before[lineStart:]) + 1
+}
+
+// quotedFault is what is wrong with the quoted value the reading gave up in,
+// at the byte position, and false when it gave up outside every quoted value.
+//
+// Every quote in machine notation opens a quoted value, a JSON string or a
+// cap URN's quoted value, which ends at the next quote no backslash escapes.
+// A value still open where the text ends is never closed. A closed one the
+// reading gave up in holds what a JSON string cannot: a raw control
+// character, a line break the likeliest. The grammar's error, and the JSON
+// decoder's, say only what they expected there, so a refusal says this
+// instead.
+func quotedFault(text string, position int) (string, bool) {
+	opened := -1
+	escaped := false
+	for offset := 0; offset < len(text); offset++ {
+		c := text[offset]
+		switch {
+		case opened < 0:
+			if c == '"' {
+				opened = offset
+			}
+		case escaped:
+			escaped = false
+		case c == '\\':
+			escaped = true
+		case c == '"':
+			if opened <= position && position <= offset {
+				return controlFault(text, opened, offset)
+			}
+			opened = -1
+		}
+	}
+	if opened < 0 || position < opened {
+		return "", false
+	}
+	line, column := lineColumn(text, opened)
+	return fmt.Sprintf("the quote opened at line %d, column %d is not closed", line, column), true
+}
+
+// controlFault is what the quoted value from the quote at byte opened to the
+// one at byte closed holds that a quoted value writes as an escape, and false
+// when it holds none.
+func controlFault(text string, opened, closed int) (string, bool) {
+	for _, c := range text[opened+1 : closed] {
+		var held, escape string
+		switch {
+		case c == '\n' || c == '\r':
+			held, escape = "a line break", `\n`
+		case c == '\t':
+			held, escape = "a tab", `\t`
+		case c < 0x20:
+			held, escape = fmt.Sprintf("the control character U+%04X", c), fmt.Sprintf(`\u%04x`, c)
+		default:
+			continue
+		}
+		line, column := lineColumn(text, opened)
+		return fmt.Sprintf("the quoted value opened at line %d, column %d holds %s, which a quoted value writes as %s", line, column, held, escape), true
+	}
+	return "", false
+}
+
+// heldControlFault is the fault of the first quoted value inside the text of
+// ast that holds a raw control character, where the grammar, which reads a
+// string loosely, let one through; false when none does.
+func heldControlFault(input string, ast *peg.Ast) (string, bool) {
+	start := offsetOf(input, ast.Ln, ast.Col)
+	inside := false
+	escaped := false
+	for offset := 0; offset < len(ast.S); offset++ {
+		c := ast.S[offset]
+		switch {
+		case !inside:
+			inside = c == '"'
+		case escaped:
+			escaped = false
+		case c == '\\':
+			escaped = true
+		case c == '"':
+			inside = false
+		case c < 0x20:
+			return quotedFault(input, start+offset)
+		}
+	}
+	return "", false
+}
+
+func syntaxMemberOf(ast *peg.Ast, position int, input string) (syntaxMember, *MachineSyntaxError) {
 	inner := ast.Nodes[0]
 	switch inner.Name {
 	case "named_member":
 		member := syntaxMember{name: inner.Nodes[0].Token, hasName: true}
 		value := inner.Nodes[1]
 		if value.Name == "constant" {
-			constant, err := syntaxConstant(value)
+			constant, err := syntaxConstant(value, input)
 			if err != nil {
 				return syntaxMember{}, err
 			}
@@ -264,7 +374,7 @@ func syntaxPolicy(ast *peg.Ast, step string, position int) (StepPolicy, *Machine
 	return policy, nil
 }
 
-func syntaxWiringOf(ast *peg.Ast, position int) (syntaxWiring, *MachineSyntaxError) {
+func syntaxWiringOf(ast *peg.Ast, position int, input string) (syntaxWiring, *MachineSyntaxError) {
 	var wiring syntaxWiring
 
 	sources := ast.Nodes[0].Nodes[0]
@@ -277,7 +387,7 @@ func syntaxWiringOf(ast *peg.Ast, position int) (syntaxWiring, *MachineSyntaxErr
 		wiring.sources = []syntaxMember{{node: node}}
 	case "source_group":
 		for _, each := range sources.Nodes {
-			member, err := syntaxMemberOf(each, position)
+			member, err := syntaxMemberOf(each, position, input)
 			if err != nil {
 				return syntaxWiring{}, err
 			}
@@ -347,6 +457,14 @@ func syntaxWiringOf(ast *peg.Ast, position int) (syntaxWiring, *MachineSyntaxErr
 func parseSyntax(input string) ([]syntaxStatement, *MachineSyntaxError) {
 	ast, err := notationParser().ParseAndGetAst(input, nil)
 	if err != nil {
+		var refused *peg.Error
+		if !errors.As(err, &refused) {
+			return nil, parseError(err.Error())
+		}
+		place := refused.Details[0]
+		if fault, found := quotedFault(input, offsetOf(input, place.Ln, place.Col)); found {
+			return nil, parseError(fault)
+		}
 		return nil, parseError(err.Error())
 	}
 	var statements []syntaxStatement
@@ -367,13 +485,18 @@ func parseSyntax(input string) ([]syntaxStatement, *MachineSyntaxError) {
 			statement.alias = content.Nodes[0].Token
 			// Nodes[1] is the `machine` keyword.
 			reference, err := decodeConstant(content.Nodes[2].Token)
+			if err != nil {
+				if fault, found := heldControlFault(input, content.Nodes[2]); found {
+					return nil, parseError(fault)
+				}
+			}
 			text, isString := reference.(string)
 			if err != nil || !isString {
 				return nil, parseError(fmt.Sprintf("%s is not a JSON string", content.Nodes[2].Token))
 			}
 			statement.reference = text
 		case "wiring":
-			wiring, err := syntaxWiringOf(content, position)
+			wiring, err := syntaxWiringOf(content, position, input)
 			if err != nil {
 				return nil, err
 			}
