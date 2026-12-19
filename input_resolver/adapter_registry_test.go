@@ -228,7 +228,10 @@ func Test1318_AdaptersForCandidatesReturnsEveryOwningAdapter(t *testing.T) {
 
 	candidates := []fileMediaCandidate{{urn: recordUrn}, {urn: listUrn}}
 	invoker := &claimsOne{claim: record}
-	verdict := consult(context.Background(), "doc.json", candidates, registry, invoker)
+	verdict, err := consult(context.Background(), "doc.json", candidates, registry, invoker)
+	if err != nil {
+		t.Fatalf("the cartridge answers: %v", err)
+	}
 	if invoker.calls != 1 {
 		t.Fatalf("the cartridge is asked once, was asked %d times", invoker.calls)
 	}

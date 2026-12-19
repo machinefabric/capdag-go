@@ -139,8 +139,8 @@ func Test8083_AFailedHandshakeQuotesTheCartridgesStderr(t *testing.T) {
 	registerScript(t, host, "broken", "echo 'the model file is missing' >&2\nexit 3\n", "cap:broken")
 	err := firstErr(t, host, "cap:broken")
 	require.NotNil(t, err, "the host answers the request")
-	assert.Equal(t, "SPAWN_FAILED", err.ErrorCode())
-	assert.Contains(t, err.ErrorMessage(), "handshake failed")
+	assert.Equal(t, "CARTRIDGE_UNAVAILABLE", err.ErrorCode())
+	assert.Contains(t, err.ErrorMessage(), "HELLO failed")
 	assert.Contains(t, err.ErrorMessage(), "stderr:\nthe model file is missing", "the failure quotes what the cartridge wrote")
 	debug := false
 	for _, line := range strings.Split(logged.String(), "\n") {
@@ -161,4 +161,23 @@ func Test8084_ACartridgesDeathQuotesItsStderr(t *testing.T) {
 	require.NotNil(t, died, "the host answers the request")
 	assert.Equal(t, "CARTRIDGE_DIED", died.ErrorCode())
 	assert.Contains(t, died.ErrorMessage(), "the native library aborted", "the death quotes the cartridge's stderr")
+}
+
+// TEST1714: a cartridge that ends while it starts, before it greets its host,
+// is said to have: the request that started it is answered
+// CARTRIDGE_UNAVAILABLE with how the process ended and what it wrote on
+// stderr, and the failure is recorded against the cartridge and advertised.
+func Test1714_ACartridgeThatEndsWhileStartingAnswersItsRequestWithHow(t *testing.T) {
+	host := newTestHost()
+	registerScript(t, host, "endingcartridge", "echo 'the model file is missing' >&2\nexit 3\n", "cap:ending")
+	answer := firstErr(t, host, "cap:ending")
+	require.NotNil(t, answer, "the request that started it is answered")
+	assert.Equal(t, "CARTRIDGE_UNAVAILABLE", answer.ErrorCode())
+	assert.Contains(t, answer.ErrorMessage(), "ended while starting (exit code 3)", "how it ended is said")
+	assert.Contains(t, answer.ErrorMessage(), "stderr:\nthe model file is missing", "what it wrote is quoted")
+	advertised := host.buildInstalledCartridgeIdentities()
+	require.Len(t, advertised, 1)
+	require.NotNil(t, advertised[0].AttachmentError, "the failure is advertised")
+	assert.Equal(t, CartridgeAttachmentErrorKindHandshakeFailed, advertised[0].AttachmentError.Kind)
+	assert.Equal(t, answer.ErrorMessage(), advertised[0].AttachmentError.Message, "the inventory says what the request was told")
 }

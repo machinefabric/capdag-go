@@ -512,3 +512,58 @@ func Test1984_SettleAsksNoValueAdapterOfBinaryContent(t *testing.T) {
 		t.Fatalf("UTF-8 content must be refined to %s, got %v", refined, text)
 	}
 }
+
+// txtInspectors are cartridges asked what a .txt is: prosecartridge claims
+// prose, and brokencartridge fails, as a cartridge that could not be started
+// or whose answer was an error does.
+type txtInspectors struct{ t *testing.T }
+
+func (i txtInspectors) InvokeAdapterSelection(_ context.Context, cartridgeID, filePath string) ([]string, error) {
+	switch cartridgeID {
+	case "prosecartridge":
+		return []string{"media:enc=utf8;ext=txt;text=prose"}, nil
+	case "brokencartridge":
+		return nil, InspectionFailedError(filePath, "it ended while starting")
+	}
+	i.t.Fatalf("%s was not expected to be asked", cartridgeID)
+	return nil, nil
+}
+
+// TEST1716: a file whose owning cartridge fails is not inspected: a .txt
+// whose lines match pip requirements' pattern, owned by a cartridge that
+// fails, is refused naming the cartridge and why, and is neither prose nor
+// pip requirements
+func Test1716_AFileWhoseInspectorFailsIsNotInspected(t *testing.T) {
+	registry := warmMachineRegistry(t)
+	adapters := NewMediaAdapterRegistry(registry)
+	require.NoError(t, adapters.RegisterCapGroup("txt", []string{"media:enc=utf8;ext=txt"}, "brokencartridge"))
+	path := writeFile(t, t.TempDir(), "requirements.txt", "numpy>=1.26\n")
+	found, err := DetectFileMedia(context.Background(), path, registry, adapters, txtInspectors{t: t}, NewValueAdapterRegistry())
+	require.Nil(t, found, "a file its inspector could not judge is not detected")
+	var refused *InputResolverError
+	require.ErrorAs(t, err, &refused)
+	assert.Equal(t, InputErrNotInspected, refused.Kind, "%v", err)
+	assert.Equal(t, []InspectionFailure{{Cartridge: "brokencartridge", Reason: "it ended while starting"}}, refused.Failures)
+	assert.Equal(t, path+" could not be inspected: the cartridge 'brokencartridge' failed: it ended while starting", err.Error())
+}
+
+// TEST1717: of two cartridges owning a file's candidates, one failing leaves
+// the file not inspected, naming that one only, and the other's claim decides
+// nothing
+func Test1717_OneFailingOwnerOfTwoLeavesTheFileNotInspected(t *testing.T) {
+	registry := warmMachineRegistry(t)
+	adapters := NewMediaAdapterRegistry(registry)
+	require.NoError(t, adapters.RegisterCapGroup("prose", []string{"media:enc=utf8;ext=txt;text=prose"}, "prosecartridge"))
+	require.NoError(t, adapters.RegisterCapGroup("pip", []string{"media:enc=utf8;ext=txt;text=pip-requirements"}, "brokencartridge"))
+	path := writeFile(t, t.TempDir(), "notes.txt", "A line of text.\n")
+	found, err := DetectFileMedia(context.Background(), path, registry, adapters, txtInspectors{t: t}, NewValueAdapterRegistry())
+	require.Nil(t, found, "prose's claim does not decide a file another owner could not judge")
+	var refused *InputResolverError
+	require.ErrorAs(t, err, &refused)
+	require.Equal(t, InputErrNotInspected, refused.Kind, "%v", err)
+	named := make([]string, 0, len(refused.Failures))
+	for _, failure := range refused.Failures {
+		named = append(named, failure.Cartridge)
+	}
+	assert.Equal(t, []string{"brokencartridge"}, named, "only the cartridge that failed is named")
+}

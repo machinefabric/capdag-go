@@ -182,6 +182,15 @@ func makeRxidKey(xid, rid MessageId) rxidKey {
 // RETIRE_DRAIN_TIMEOUT.
 const retireDrainTimeout = 600 * time.Second
 
+// CartridgeStartTimeout is how long a cartridge the host starts has to greet
+// it (HELLO), from the spawn. A process that ends before then is seen at once,
+// by the end of its output, and reported as having ended while starting; this
+// bounds only a process that is alive and says nothing. Everything that waits
+// on a start (the switch's identity probe among them) waits at least this
+// long, so the host's verdict comes first. Mirrors the reference
+// CARTRIDGE_START_TIMEOUT.
+const CartridgeStartTimeout = 60 * time.Second
+
 // incomingRoute is the value stored in `incomingRxids`: which cartridge
 // is handling the request, plus the original typed XID/RID needed to
 // synthesize a terminal ERR frame on cartridge death.
@@ -1586,15 +1595,24 @@ func (h *CartridgeHost) handleRelayFrame(frame *Frame, relayWriter *relayOutboun
 
 		if !cartridge.running {
 			if err := h.spawnCartridgeLocked(cartridgeIdx); err != nil {
-				// A bundled cartridge the host will not start is refused by
-				// name, with why; any other failure to start is SPAWN_FAILED.
-				// Both are deployment problems — Environment.
-				code := "SPAWN_FAILED"
-				var refusal *BundleError
-				if errors.As(err, &refusal) && refusal.Kind == BundleErrorContentMismatch {
-					code = "CARTRIDGE_REFUSED"
+				// A cartridge that could not be started is told why: one the
+				// host refused CARTRIDGE_REFUSED, any other
+				// CARTRIDGE_UNAVAILABLE, with the failure recorded against it
+				// when there is one. Both are deployment problems —
+				// Environment. The host and its other cartridges go on.
+				// Mirrors the reference host.
+				code := "CARTRIDGE_UNAVAILABLE"
+				if refusedCode, _, refused := cartridge.namedRefusal(target); refused {
+					code = refusedCode
 				}
-				errFrame := NewErr(frame.Id, code, AttributionClassEnvironment, err.Error(), nil)
+				message := err.Error()
+				if record := cartridge.installedIdentity; record != nil && record.AttachmentError != nil {
+					message = record.AttachmentError.Message
+				}
+				// The failure rides the next RelayNotify, so the switch sees
+				// it against the cartridge.
+				h.rebuildCapabilitiesLocked(relayWriter)
+				errFrame := NewErr(frame.Id, code, AttributionClassEnvironment, message, nil)
 				errFrame.RoutingId = frame.RoutingId
 				relayWriter.WriteFrame(errFrame)
 				return nil
@@ -2249,8 +2267,9 @@ func (h *CartridgeHost) spawnCartridgeLocked(cartridgeIdx int) error {
 	}
 
 	if err := cmd.Start(); err != nil {
-		cartridge.helloFailed = true
-		return fmt.Errorf("failed to start cartridge: %w", err)
+		msg := fmt.Sprintf("failed to start cartridge: %v", err)
+		cartridge.recordAttachmentError(CartridgeAttachmentErrorKindEntryPointMissing, msg)
+		return errors.New(msg)
 	}
 	cartridge.cmd = cmd
 	cartridge.pipes = []io.Closer{stdout, stderr}
@@ -2267,10 +2286,45 @@ func (h *CartridgeHost) spawnCartridgeLocked(cartridgeIdx int) error {
 	reader := NewFrameReader(stdout)
 	writer := NewFrameWriter(stdin)
 
-	manifest, limits, poolStates, err := HandshakeInitiate(reader, writer)
+	// The greeting has one deadline from the spawn. A process that ends
+	// before it greets ends its output, which ends the handshake at once.
+	type greeting struct {
+		manifest   []byte
+		limits     Limits
+		poolStates PoolStates
+		err        error
+	}
+	greeted := make(chan greeting, 1)
+	go func() {
+		manifest, limits, poolStates, err := HandshakeInitiate(reader, writer)
+		greeted <- greeting{manifest, limits, poolStates, err}
+	}()
+	deadline := time.NewTimer(CartridgeStartTimeout)
+	defer deadline.Stop()
+	var hello greeting
+	select {
+	case hello = <-greeted:
+	case <-deadline.C:
+		said := stderrSaid(cartridge.stoppedStderr(cmd))
+		<-greeted // the process is stopped, so its output ends
+		awaitExit(cmd.Process, exitWaitLimit)
+		msg := fmt.Sprintf("Cartridge '%s' was started but did not greet its host within %d s, so it was stopped%s",
+			cartridge.path, int(CartridgeStartTimeout/time.Second), said)
+		cartridge.recordAttachmentError(CartridgeAttachmentErrorKindHandshakeFailed, msg)
+		return errors.New(msg)
+	}
+	manifest, limits, poolStates, err := hello.manifest, hello.limits, hello.poolStates, hello.err
 	if err != nil {
-		cartridge.helloFailed = true
-		return fmt.Errorf("handshake failed: %w%s", err, stderrSaid(cartridge.stoppedStderr(cmd)))
+		ended := "did not start"
+		switch end := awaitExit(cmd.Process, exitWaitLimit); end.kind {
+		case processExited:
+			ended = fmt.Sprintf("ended while starting (%s)", describeExit(end.state))
+		case processUnknown:
+			ended = fmt.Sprintf("did not start, and whether it exited could not be read (%s)", end.err)
+		}
+		msg := fmt.Sprintf("Cartridge '%s' %s: HELLO failed: %v%s", cartridge.path, ended, err, stderrSaid(cartridge.stoppedStderr(cmd)))
+		cartridge.recordAttachmentError(CartridgeAttachmentErrorKindHandshakeFailed, msg)
+		return errors.New(msg)
 	}
 
 	reader.SetLimits(limits)

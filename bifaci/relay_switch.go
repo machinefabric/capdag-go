@@ -1186,6 +1186,18 @@ func (sw *RelaySwitch) runProbeDriver() {
 	}
 }
 
+// identityProbeAnswerTimeout is how long a cartridge's answer to the identity
+// probe is waited for once it is running.
+const identityProbeAnswerTimeout = 10 * time.Second
+
+// IdentityProbeTimeout is how long the identity probe of a master waits for
+// its echo. The probe is addressed to a cartridge, and a host starts a
+// cartridge that is not running to answer it, so the probe waits as long as a
+// host gives a start (CartridgeStartTimeout) and then for the answer. A start
+// that fails is answered at once, with the host's reason. Mirrors the
+// reference IDENTITY_PROBE_TIMEOUT.
+const IdentityProbeTimeout = CartridgeStartTimeout + identityProbeAnswerTimeout
+
 // runIdentityProbeViaRelay runs an end-to-end CAP_IDENTITY probe against a
 // single master through the relay's normal master writer + reader path. The
 // probe is registered on the unified request table (L7) exactly like any
@@ -1200,7 +1212,7 @@ func (sw *RelaySwitch) runProbeDriver() {
 // returns a typed error suitable for MasterConnection.lastError. Mirrors
 // Rust's run_identity_probe_via_relay + register_external.
 func (sw *RelaySwitch) runIdentityProbeViaRelay(masterIdx int) error {
-	const probeTimeout = 10 * time.Second
+	probeTimeout := IdentityProbeTimeout
 
 	rid := NewMessageIdRandom()
 	xid := NewMessageIdFromUint(atomic.AddUint64(&sw.xidCounter, 1))
