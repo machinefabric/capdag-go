@@ -217,16 +217,18 @@ func lineColumn(text string, offset int) (int, int) {
 	return lines + 1, utf8.RuneCountInString(before[lineStart:]) + 1
 }
 
-// quotedFault is what is wrong with the quoted value the reading gave up in,
-// at the byte position, and false when it gave up outside every quoted value.
+// quotedFault is what is wrong with the quoted values of a text the reading
+// refused, having given up at the byte position, and false when nothing is.
 //
 // Every quote in machine notation opens a quoted value, a JSON string or a
 // cap URN's quoted value, which ends at the next quote no backslash escapes.
-// A value still open where the text ends is never closed. A closed one the
-// reading gave up in holds what a JSON string cannot: a raw control
+// A value still open where the text ends is never closed, and no reading of
+// the text can close it, so it is named wherever the reading gave up: the
+// grammar gives up at the start of the statement it could not read. A closed
+// one the reading gave up in holds what a JSON string cannot: a raw control
 // character, a line break the likeliest. The grammar's error, and the JSON
-// decoder's, say only what they expected there, so a refusal says this
-// instead.
+// decoder's, say only what they expected where they gave up, so a refusal
+// says this instead.
 func quotedFault(text string, position int) (string, bool) {
 	opened := -1
 	escaped := false
@@ -248,7 +250,7 @@ func quotedFault(text string, position int) (string, bool) {
 			opened = -1
 		}
 	}
-	if opened < 0 || position < opened {
+	if opened < 0 {
 		return "", false
 	}
 	line, column := lineColumn(text, opened)
