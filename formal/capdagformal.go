@@ -3314,7 +3314,7 @@ type Listed struct {
 }
 
 // ListedFingerprint is the layout fingerprint of Lean's CapDAG.Registry.Install.Listed: a package using Listed from this one checks it.
-const ListedFingerprint = "a9d1504710310141186652fb4afa7ad50aee3e130a3309bff21f40f8b137981d"
+const ListedFingerprint = "48e7c7120264c56c60edc93a737f06cfc85633ef51a393826f1a0dc512096fc4"
 
 type listedDescriptor struct{}
 
@@ -3358,7 +3358,67 @@ func (t listedDescriptor) Decode(r *lungo.Reader) (Listed, error) {
 	return v, nil
 }
 
-// Choice is Lean's CapDAG.Registry.Install.Choice: one of ChoiceCurrent, ChoiceOutdated, ChoiceNoPlatform, ChoiceOtherManifests.
+// Glibc is Lean's CapDAG.Registry.Runs.Glibc.
+type Glibc struct {
+	Major *big.Int
+	Minor *big.Int
+	Patch *big.Int
+}
+
+// GlibcFingerprint is the layout fingerprint of Lean's CapDAG.Registry.Runs.Glibc: a package using Glibc from this one checks it.
+const GlibcFingerprint = "c0b7a32b5b899aa486c48fa272607ae91cfb32ebc48edbe495a676f9f449030d"
+
+type glibcDescriptor struct{}
+
+// GlibcType describes CapDAG.Registry.Runs.Glibc for polymorphic functions.
+func GlibcType() lungo.Type[Glibc] {
+	return glibcDescriptor{}
+}
+
+func (t glibcDescriptor) Expr() []byte { return lungo.InductiveExpr(39) }
+
+func (t glibcDescriptor) Encode(w *lungo.Writer, v Glibc) error {
+	w.U32(0)
+	if err := lungo.NatType.Encode(w, v.Major); err != nil {
+		return err
+	}
+	if err := lungo.NatType.Encode(w, v.Minor); err != nil {
+		return err
+	}
+	if err := lungo.NatType.Encode(w, v.Patch); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (t glibcDescriptor) Decode(r *lungo.Reader) (Glibc, error) {
+	var v Glibc
+	c, err := r.U32()
+	if err != nil {
+		return v, err
+	}
+	if c != 0 {
+		return v, lungo.Malformed("constructor index %d of CapDAG.Registry.Runs.Glibc", c)
+	}
+	f0, err := lungo.NatType.Decode(r)
+	if err != nil {
+		return v, err
+	}
+	v.Major = f0
+	f1, err := lungo.NatType.Decode(r)
+	if err != nil {
+		return v, err
+	}
+	v.Minor = f1
+	f2, err := lungo.NatType.Decode(r)
+	if err != nil {
+		return v, err
+	}
+	v.Patch = f2
+	return v, nil
+}
+
+// Choice is Lean's CapDAG.Registry.Install.Choice: one of ChoiceCurrent, ChoiceOutdated, ChoiceNeedsNewer, ChoiceNoPlatform, ChoiceOtherManifests.
 type Choice interface{ isChoice() }
 
 // ChoiceCurrent is Lean's CapDAG.Registry.Install.Choice.current.
@@ -3371,9 +3431,18 @@ func (ChoiceCurrent) isChoice() {}
 // ChoiceOutdated is Lean's CapDAG.Registry.Install.Choice.outdated.
 type ChoiceOutdated struct {
 	Version string
+	Why     Passed
 }
 
 func (ChoiceOutdated) isChoice() {}
+
+// ChoiceNeedsNewer is Lean's CapDAG.Registry.Install.Choice.needsNewer.
+type ChoiceNeedsNewer struct {
+	Version string
+	Glibc   Glibc
+}
+
+func (ChoiceNeedsNewer) isChoice() {}
 
 // ChoiceNoPlatform is Lean's CapDAG.Registry.Install.Choice.noPlatform.
 type ChoiceNoPlatform struct{}
@@ -3388,7 +3457,7 @@ type ChoiceOtherManifests struct {
 func (ChoiceOtherManifests) isChoice() {}
 
 // ChoiceFingerprint is the layout fingerprint of Lean's CapDAG.Registry.Install.Choice: a package using Choice from this one checks it.
-const ChoiceFingerprint = "efe94ecda994535082b1722d5b6752b7b7ced1becf55bd799d05b048f4ace2a2"
+const ChoiceFingerprint = "7eda9e5ace8e0ceb60fa6ac9709fcb64dbf8c4e5d7012a006128e161ff3980a3"
 
 type choiceDescriptor struct{}
 
@@ -3397,7 +3466,7 @@ func ChoiceType() lungo.Type[Choice] {
 	return choiceDescriptor{}
 }
 
-func (t choiceDescriptor) Expr() []byte { return lungo.InductiveExpr(39) }
+func (t choiceDescriptor) Expr() []byte { return lungo.InductiveExpr(40) }
 
 func (t choiceDescriptor) Encode(w *lungo.Writer, v Choice) error {
 	switch x := v.(type) {
@@ -3417,14 +3486,31 @@ func (t choiceDescriptor) Encode(w *lungo.Writer, v Choice) error {
 		if err := lungo.StringType.Encode(w, x.Version); err != nil {
 			return err
 		}
+		if err := PassedType().Encode(w, x.Why); err != nil {
+			return err
+		}
 		return nil
 	case *ChoiceOutdated:
 		if x == nil {
 			return lungo.Malformed("a nil *ChoiceOutdated")
 		}
 		return t.Encode(w, *x)
-	case ChoiceNoPlatform:
+	case ChoiceNeedsNewer:
 		w.U32(2)
+		if err := lungo.StringType.Encode(w, x.Version); err != nil {
+			return err
+		}
+		if err := GlibcType().Encode(w, x.Glibc); err != nil {
+			return err
+		}
+		return nil
+	case *ChoiceNeedsNewer:
+		if x == nil {
+			return lungo.Malformed("a nil *ChoiceNeedsNewer")
+		}
+		return t.Encode(w, *x)
+	case ChoiceNoPlatform:
+		w.U32(3)
 		return nil
 	case *ChoiceNoPlatform:
 		if x == nil {
@@ -3432,7 +3518,7 @@ func (t choiceDescriptor) Encode(w *lungo.Writer, v Choice) error {
 		}
 		return t.Encode(w, *x)
 	case ChoiceOtherManifests:
-		w.U32(3)
+		w.U32(4)
 		if err := lungo.ListType(lungo.NatType).Encode(w, x.Manifests); err != nil {
 			return err
 		}
@@ -3467,11 +3553,29 @@ func (t choiceDescriptor) Decode(r *lungo.Reader) (Choice, error) {
 			return nil, err
 		}
 		v.Version = f0
+		f1, err := PassedType().Decode(r)
+		if err != nil {
+			return nil, err
+		}
+		v.Why = f1
 		return v, nil
 	case 2:
-		var v ChoiceNoPlatform
+		var v ChoiceNeedsNewer
+		f0, err := lungo.StringType.Decode(r)
+		if err != nil {
+			return nil, err
+		}
+		v.Version = f0
+		f1, err := GlibcType().Decode(r)
+		if err != nil {
+			return nil, err
+		}
+		v.Glibc = f1
 		return v, nil
 	case 3:
+		var v ChoiceNoPlatform
+		return v, nil
+	case 4:
 		var v ChoiceOtherManifests
 		f0, err := lungo.ListType(lungo.NatType).Decode(r)
 		if err != nil {
@@ -3516,7 +3620,7 @@ func RunPhaseType() lungo.Type[RunPhase] {
 	return runPhaseDescriptor{}
 }
 
-func (t runPhaseDescriptor) Expr() []byte { return lungo.InductiveExpr(40) }
+func (t runPhaseDescriptor) Expr() []byte { return lungo.InductiveExpr(41) }
 
 func (t runPhaseDescriptor) Encode(w *lungo.Writer, v RunPhase) error {
 	switch x := v.(type) {
@@ -3616,7 +3720,7 @@ func RunOutcomeType() lungo.Type[RunOutcome] {
 	return runOutcomeDescriptor{}
 }
 
-func (t runOutcomeDescriptor) Expr() []byte { return lungo.InductiveExpr(41) }
+func (t runOutcomeDescriptor) Expr() []byte { return lungo.InductiveExpr(42) }
 
 func (t runOutcomeDescriptor) Encode(w *lungo.Writer, v RunOutcome) error {
 	switch x := v.(type) {
@@ -3727,7 +3831,7 @@ func RunAskType() lungo.Type[RunAsk] {
 	return runAskDescriptor{}
 }
 
-func (t runAskDescriptor) Expr() []byte { return lungo.InductiveExpr(42) }
+func (t runAskDescriptor) Expr() []byte { return lungo.InductiveExpr(43) }
 
 func (t runAskDescriptor) Encode(w *lungo.Writer, v RunAsk) error {
 	switch x := v.(type) {
@@ -3816,7 +3920,7 @@ func RunNextType() lungo.Type[RunNext] {
 	return runNextDescriptor{}
 }
 
-func (t runNextDescriptor) Expr() []byte { return lungo.InductiveExpr(43) }
+func (t runNextDescriptor) Expr() []byte { return lungo.InductiveExpr(44) }
 
 func (t runNextDescriptor) Encode(w *lungo.Writer, v RunNext) error {
 	w.U32(0)
@@ -3904,7 +4008,7 @@ func StepStateType() lungo.Type[StepState] {
 	return stepStateDescriptor{}
 }
 
-func (t stepStateDescriptor) Expr() []byte { return lungo.InductiveExpr(44) }
+func (t stepStateDescriptor) Expr() []byte { return lungo.InductiveExpr(45) }
 
 func (t stepStateDescriptor) Encode(w *lungo.Writer, v StepState) error {
 	switch x := v.(type) {
@@ -4053,7 +4157,7 @@ func StepReportType() lungo.Type[StepReport] {
 	return stepReportDescriptor{}
 }
 
-func (t stepReportDescriptor) Expr() []byte { return lungo.InductiveExpr(45) }
+func (t stepReportDescriptor) Expr() []byte { return lungo.InductiveExpr(46) }
 
 func (t stepReportDescriptor) Encode(w *lungo.Writer, v StepReport) error {
 	switch x := v.(type) {
@@ -4176,7 +4280,7 @@ func ConstraintType() lungo.Type[Constraint] {
 	return constraintDescriptor{}
 }
 
-func (t constraintDescriptor) Expr() []byte { return lungo.InductiveExpr(46) }
+func (t constraintDescriptor) Expr() []byte { return lungo.InductiveExpr(47) }
 
 func (t constraintDescriptor) Encode(w *lungo.Writer, v Constraint) error {
 	switch x := v.(type) {
@@ -4249,7 +4353,7 @@ func PoolType() lungo.Type[Pool] {
 	return poolDescriptor{}
 }
 
-func (t poolDescriptor) Expr() []byte { return lungo.InductiveExpr(47) }
+func (t poolDescriptor) Expr() []byte { return lungo.InductiveExpr(48) }
 
 func (t poolDescriptor) Encode(w *lungo.Writer, v Pool) error {
 	w.U32(0)
@@ -4320,7 +4424,7 @@ func RulesType() lungo.Type[Rules] {
 	return rulesDescriptor{}
 }
 
-func (t rulesDescriptor) Expr() []byte { return lungo.InductiveExpr(48) }
+func (t rulesDescriptor) Expr() []byte { return lungo.InductiveExpr(49) }
 
 func (t rulesDescriptor) Encode(w *lungo.Writer, v Rules) error {
 	switch x := v.(type) {
@@ -4410,7 +4514,7 @@ func WfAskType() lungo.Type[WfAsk] {
 	return wfAskDescriptor{}
 }
 
-func (t wfAskDescriptor) Expr() []byte { return lungo.InductiveExpr(49) }
+func (t wfAskDescriptor) Expr() []byte { return lungo.InductiveExpr(50) }
 
 func (t wfAskDescriptor) Encode(w *lungo.Writer, v WfAsk) error {
 	switch x := v.(type) {
@@ -4501,10 +4605,11 @@ type Build struct {
 	Platform    string
 	Manifest    *big.Int
 	Installable bool
+	Needs       lungo.Option[Glibc]
 }
 
 // BuildFingerprint is the layout fingerprint of Lean's CapDAG.Registry.Install.Build: a package using Build from this one checks it.
-const BuildFingerprint = "2ee272be940bda8cd38085fb09279af33eca7baa110bcd6e776b24cf30140fe1"
+const BuildFingerprint = "918794805b825e2a45c79811ef445ca7b1052675d6c3ea81a793cb08a484ad37"
 
 type buildDescriptor struct{}
 
@@ -4513,7 +4618,7 @@ func BuildType() lungo.Type[Build] {
 	return buildDescriptor{}
 }
 
-func (t buildDescriptor) Expr() []byte { return lungo.InductiveExpr(50) }
+func (t buildDescriptor) Expr() []byte { return lungo.InductiveExpr(51) }
 
 func (t buildDescriptor) Encode(w *lungo.Writer, v Build) error {
 	w.U32(0)
@@ -4524,6 +4629,9 @@ func (t buildDescriptor) Encode(w *lungo.Writer, v Build) error {
 		return err
 	}
 	if err := lungo.BoolType.Encode(w, v.Installable); err != nil {
+		return err
+	}
+	if err := lungo.OptionType(GlibcType()).Encode(w, v.Needs); err != nil {
 		return err
 	}
 	return nil
@@ -4553,7 +4661,85 @@ func (t buildDescriptor) Decode(r *lungo.Reader) (Build, error) {
 		return v, err
 	}
 	v.Installable = f2
+	f3, err := lungo.OptionType(GlibcType()).Decode(r)
+	if err != nil {
+		return v, err
+	}
+	v.Needs = f3
 	return v, nil
+}
+
+// Passed is Lean's CapDAG.Registry.Install.Passed: one of PassedNoBuild, PassedNeeds.
+type Passed interface{ isPassed() }
+
+// PassedNoBuild is Lean's CapDAG.Registry.Install.Passed.noBuild.
+type PassedNoBuild struct{}
+
+func (PassedNoBuild) isPassed() {}
+
+// PassedNeeds is Lean's CapDAG.Registry.Install.Passed.needs.
+type PassedNeeds struct {
+	Glibc Glibc
+}
+
+func (PassedNeeds) isPassed() {}
+
+// PassedFingerprint is the layout fingerprint of Lean's CapDAG.Registry.Install.Passed: a package using Passed from this one checks it.
+const PassedFingerprint = "19f9a6da6b396244bf1cd350a2f28bce5233f0ce308e523afb5127ba18482f0a"
+
+type passedDescriptor struct{}
+
+// PassedType describes CapDAG.Registry.Install.Passed for polymorphic functions.
+func PassedType() lungo.Type[Passed] {
+	return passedDescriptor{}
+}
+
+func (t passedDescriptor) Expr() []byte { return lungo.InductiveExpr(52) }
+
+func (t passedDescriptor) Encode(w *lungo.Writer, v Passed) error {
+	switch x := v.(type) {
+	case PassedNoBuild:
+		w.U32(0)
+		return nil
+	case *PassedNoBuild:
+		if x == nil {
+			return lungo.Malformed("a nil *PassedNoBuild")
+		}
+		return t.Encode(w, *x)
+	case PassedNeeds:
+		w.U32(1)
+		if err := GlibcType().Encode(w, x.Glibc); err != nil {
+			return err
+		}
+		return nil
+	case *PassedNeeds:
+		if x == nil {
+			return lungo.Malformed("a nil *PassedNeeds")
+		}
+		return t.Encode(w, *x)
+	}
+	return lungo.Malformed("a nil Passed")
+}
+
+func (t passedDescriptor) Decode(r *lungo.Reader) (Passed, error) {
+	c, err := r.U32()
+	if err != nil {
+		return nil, err
+	}
+	switch c {
+	case 0:
+		var v PassedNoBuild
+		return v, nil
+	case 1:
+		var v PassedNeeds
+		f0, err := GlibcType().Decode(r)
+		if err != nil {
+			return nil, err
+		}
+		v.Glibc = f0
+		return v, nil
+	}
+	return nil, lungo.Malformed("constructor index %d of CapDAG.Registry.Install.Passed", c)
 }
 
 // RunAct is Lean's CapDAG.Run.Control.RunAct: one of RunActNone, RunActStop, RunActCancel, RunActKill, RunActFinish.
@@ -4594,7 +4780,7 @@ func RunActType() lungo.Type[RunAct] {
 	return runActDescriptor{}
 }
 
-func (t runActDescriptor) Expr() []byte { return lungo.InductiveExpr(51) }
+func (t runActDescriptor) Expr() []byte { return lungo.InductiveExpr(53) }
 
 func (t runActDescriptor) Encode(w *lungo.Writer, v RunAct) error {
 	switch x := v.(type) {
@@ -4694,7 +4880,7 @@ func ValuesType() lungo.Type[Values] {
 	return valuesDescriptor{}
 }
 
-func (t valuesDescriptor) Expr() []byte { return lungo.InductiveExpr(52) }
+func (t valuesDescriptor) Expr() []byte { return lungo.InductiveExpr(54) }
 
 func (t valuesDescriptor) Encode(w *lungo.Writer, v Values) error {
 	switch x := v.(type) {
@@ -5937,8 +6123,8 @@ func WithinComplete(stated formal.Wf, output formal.Wf) (result bool, err error)
 	return lungo.DecodeValue(program(), status, out, lungo.BoolType)
 }
 
-// Resolve is Lean's CapDAG.Registry.Install.resolve : String → List CapDAG.Registry.Install.Listed → String → Nat → CapDAG.Registry.Install.Choice
-func Resolve(latest string, versions []Listed, platform string, manifest *big.Int) (result Choice, err error) {
+// Resolve is Lean's CapDAG.Registry.Install.resolve : String →   List CapDAG.Registry.Install.Listed →     String → Nat → Option CapDAG.Registry.Runs.Glibc → CapDAG.Registry.Install.Choice
+func Resolve(latest string, versions []Listed, platform string, manifest *big.Int, has lungo.Option[Glibc]) (result Choice, err error) {
 	w := lungo.NewCall(program())
 	defer w.Release()
 	if err = lungo.StringType.Encode(w, latest); err != nil {
@@ -5953,8 +6139,25 @@ func Resolve(latest string, versions []Listed, platform string, manifest *big.In
 	if err = lungo.NatType.Encode(w, manifest); err != nil {
 		return
 	}
+	if err = lungo.OptionType(GlibcType()).Encode(w, has); err != nil {
+		return
+	}
 	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dRegistry_dInstall_dresolve), w.Bytes())
 	return lungo.DecodeValue(program(), status, out, ChoiceType())
+}
+
+// Runs is Lean's CapDAG.Registry.Runs.runs : Option CapDAG.Registry.Runs.Glibc → Option CapDAG.Registry.Runs.Glibc → Bool
+func Runs(needs lungo.Option[Glibc], has lungo.Option[Glibc]) (result bool, err error) {
+	w := lungo.NewCall(program())
+	defer w.Release()
+	if err = lungo.OptionType(GlibcType()).Encode(w, needs); err != nil {
+		return
+	}
+	if err = lungo.OptionType(GlibcType()).Encode(w, has); err != nil {
+		return
+	}
+	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dRegistry_dRuns_druns), w.Bytes())
+	return lungo.DecodeValue(program(), status, out, lungo.BoolType)
 }
 
 // Admits is Lean's CapDAG.Run.Control.admits : CapDAG.Run.Control.RunPhase → Bool

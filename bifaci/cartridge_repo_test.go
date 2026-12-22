@@ -274,7 +274,7 @@ func Test324_cartridge_repo_server_transform_to_array(t *testing.T) {
 		t.Errorf("Expected version '1.0.0', got '%s'", arr[0].Version)
 	}
 	// The version's build for a darwin-arm64 host at manifest 23
-	build := arr[0].buildForHost(arr[0].Version, "darwin-arm64", 23)
+	build := arr[0].buildForHost(arr[0].Version, "darwin-arm64", nil, 23)
 	if build == nil {
 		t.Fatal("Expected build for darwin-arm64")
 	}
@@ -769,7 +769,7 @@ func Test335_cartridge_repo_server_client_integration(t *testing.T) {
 	}
 
 	// Verify build is accessible
-	build := c.buildForHost(c.Version, "darwin-arm64", 23)
+	build := c.buildForHost(c.Version, "darwin-arm64", nil, 23)
 	if build == nil {
 		t.Fatal("Expected build for darwin-arm64")
 	}
@@ -1254,7 +1254,7 @@ func versionWithBuild(t *testing.T, build string) CartridgeVersionData {
 
 // TEST7400: a build that declares no `packages[]` is refused, naming the cartridge, version, build and platform, whatever singular `package` it carries: nothing is installed from `package`.
 func Test7400_a_build_without_packages_is_refused_whatever_package_it_carries(t *testing.T) {
-	onlyPackage := versionWithBuild(t, `{"platform": "linux-x86_64", "fabricManifestVersion": 23,
+	onlyPackage := versionWithBuild(t, `{"platform": "linux-x86_64", "fabricManifestVersion": 23, "glibc": "2.34",
 		"package": {"name": "c-1.2.3.deb", "url": "https://x/c-1.2.3.deb", "sha256": "aa", "size": 1}}`)
 	if onlyPackage.Builds[0].Packages != nil {
 		t.Errorf("an absent packages[] is read as absent, got %v", onlyPackage.Builds[0].Packages)
@@ -1285,7 +1285,7 @@ func Test7401_a_build_with_empty_packages_is_refused(t *testing.T) {
 
 // TEST7402: a build carrying both `packages[]` and the singular `package` is installed from `packages[]`, the host's native format first; the singular `package` is not read.
 func Test7402_a_build_with_packages_and_package_uses_packages(t *testing.T) {
-	both := versionWithBuild(t, `{"platform": "linux-x86_64", "fabricManifestVersion": 23,
+	both := versionWithBuild(t, `{"platform": "linux-x86_64", "fabricManifestVersion": 23, "glibc": "2.34",
 		"package": {"name": "legacy.deb", "url": "https://x/legacy.deb", "sha256": "dead", "size": 1},
 		"packages": [
 			{"name": "c.rpm", "url": "https://x/c.rpm", "sha256": "a", "size": 2, "format": "rpm"},
@@ -1301,7 +1301,7 @@ func Test7402_a_build_with_packages_and_package_uses_packages(t *testing.T) {
 
 // TEST7403: a package that declares no `format` is refused, naming the cartridge, version, build, platform and package, rather than read as a format that is empty.
 func Test7403_a_package_without_format_is_refused(t *testing.T) {
-	noFormat := versionWithBuild(t, `{"platform": "linux-x86_64", "fabricManifestVersion": 23,
+	noFormat := versionWithBuild(t, `{"platform": "linux-x86_64", "fabricManifestVersion": 23, "glibc": "2.34",
 		"packages": [{"name": "c.deb", "url": "https://x/c.deb", "sha256": "a", "size": 1}]}`)
 	if format := (*noFormat.Builds[0].Packages)[0].Format; format != nil {
 		t.Errorf("an absent format is read as absent, got %q", *format)
@@ -1313,13 +1313,21 @@ func Test7403_a_package_without_format_is_refused(t *testing.T) {
 	}
 }
 
+// glibcOf is a system's glibc, or the newest a build asks for.
+func glibcOf(version string) *string { return &version }
+
 // buildForPlatformWithFormat builds a CartridgeBuild carrying a single
 // native-format package, so a resolution test can assert exactly which
 // package URL the host gets. Mirrors Rust build_for_platform_with_format.
 func buildForPlatformWithFormat(platform, format, pkgName string, fabricManifestVersion uint32) CartridgeBuild {
+	var glibc *string
+	if strings.HasPrefix(platform, "linux-") {
+		glibc = glibcOf("2.34")
+	}
 	return CartridgeBuild{
 		Platform:              platform,
 		FabricManifestVersion: &fabricManifestVersion,
+		Glibc:                 glibc,
 		Packages: &[]CartridgeDistributionInfo{
 			{
 				Name:   pkgName,
@@ -1395,7 +1403,7 @@ func Test1849_resolve_for_host_compatible_latest(t *testing.T) {
 		}},
 	})
 
-	r := cartridge.ResolveForHost("linux-x86_64", 23)
+	r := cartridge.ResolveForHost("linux-x86_64", glibcOf("2.41"), 23)
 	if r.Status != CompatStatusCompatible {
 		t.Errorf("Expected Compatible, got %v", r.Status)
 	}
@@ -1430,7 +1438,7 @@ func Test1850_resolve_for_host_compatible_outdated(t *testing.T) {
 		{version: "1.1.0", builds: []platformBuild{{"linux-x86_64", "deb", "c-1.1.0.deb", 23}}},
 	})
 
-	r := cartridge.ResolveForHost("linux-x86_64", 23)
+	r := cartridge.ResolveForHost("linux-x86_64", glibcOf("2.41"), 23)
 	if r.Status != CompatStatusCompatibleOutdated {
 		t.Errorf("Expected CompatibleOutdated, got %v", r.Status)
 	}
@@ -1459,7 +1467,7 @@ func Test1851_resolve_for_host_incompatible(t *testing.T) {
 		{version: "1.1.0", builds: []platformBuild{{"darwin-arm64", "pkg", "c-1.1.0.pkg", 23}}},
 	})
 
-	r := cartridge.ResolveForHost("windows-x86_64", 23)
+	r := cartridge.ResolveForHost("windows-x86_64", glibcOf("2.41"), 23)
 	if r.Status != CompatStatusIncompatible {
 		t.Errorf("Expected Incompatible, got %v", r.Status)
 	}
@@ -1486,7 +1494,7 @@ func Test1852_resolve_for_host_skips_build_with_no_installer(t *testing.T) {
 	v2.Builds[0].Packages = &[]CartridgeDistributionInfo{}
 	cartridge.Versions["2.0.0"] = v2
 
-	r := cartridge.ResolveForHost("linux-x86_64", 23)
+	r := cartridge.ResolveForHost("linux-x86_64", glibcOf("2.41"), 23)
 	// 2.0.0 is skipped (no installer); newest USABLE host build is 1.0.0.
 	if r.Status != CompatStatusCompatibleOutdated {
 		t.Errorf("Expected CompatibleOutdated, got %v", r.Status)
@@ -1512,7 +1520,7 @@ func Test7406_resolve_for_host_passes_over_a_build_for_another_fabric_manifest(t
 		}},
 	})
 
-	oldHost := cartridge.ResolveForHost("linux-x86_64", 21)
+	oldHost := cartridge.ResolveForHost("linux-x86_64", glibcOf("2.41"), 21)
 	if oldHost.Status != CompatStatusCompatibleOutdated || oldHost.ResolvedVersion != "1.405.1007" {
 		t.Fatalf("a host at 21 takes 1.405.1007, outdated; got %v %q", oldHost.Status, oldHost.ResolvedVersion)
 	}
@@ -1522,12 +1530,12 @@ func Test7406_resolve_for_host_passes_over_a_build_for_another_fabric_manifest(t
 	if pkg := oldHost.ResolvedBuild.PrimaryPackage(); pkg == nil || pkg.Name != "pdfcartridge-1.405.1007.deb" {
 		t.Errorf("expected pdfcartridge-1.405.1007.deb, got %v", pkg)
 	}
-	want := "Latest 1.406.0 has no linux-x86_64 build for fabric manifest 21; newest for it is 1.405.1007"
+	want := "pdfcartridge 1.406.0, the newest, has no linux-x86_64 build for fabric manifest 21; 1.405.1007 is the newest that runs here"
 	if oldHost.Reason != want {
 		t.Errorf("expected %q, got %q", want, oldHost.Reason)
 	}
 
-	newHost := cartridge.ResolveForHost("linux-x86_64", 23)
+	newHost := cartridge.ResolveForHost("linux-x86_64", glibcOf("2.41"), 23)
 	if newHost.Status != CompatStatusCompatible || newHost.ResolvedVersion != "1.406.0" {
 		t.Fatalf("a host at 23 takes 1.406.0; got %v %q", newHost.Status, newHost.ResolvedVersion)
 	}
@@ -1544,7 +1552,7 @@ func Test7407_resolve_for_host_installs_nothing_built_for_another_manifest(t *te
 		{version: "1.404.1005", builds: []platformBuild{{"linux-x86_64", "deb", "pdfcartridge-1.404.1005.deb", 21}}},
 	})
 
-	r := cartridge.ResolveForHost("linux-x86_64", 22)
+	r := cartridge.ResolveForHost("linux-x86_64", glibcOf("2.41"), 22)
 	if r.Status != CompatStatusIncompatible || r.ResolvedVersion != "" || r.ResolvedBuild != nil {
 		t.Fatalf("a host at 22 installs nothing; got %v %q %v", r.Status, r.ResolvedVersion, r.ResolvedBuild)
 	}
@@ -1553,10 +1561,82 @@ func Test7407_resolve_for_host_installs_nothing_built_for_another_manifest(t *te
 		t.Errorf("expected %q, got %q", want, r.Reason)
 	}
 
-	none := cartridge.ResolveForHost("windows-x86_64", 23)
+	none := cartridge.ResolveForHost("windows-x86_64", glibcOf("2.41"), 23)
 	want = "No installable windows-x86_64 build of pdfcartridge in any version"
 	if none.Status != CompatStatusIncompatible || none.Reason != want {
 		t.Errorf("expected Incompatible %q, got %v %q", want, none.Status, none.Reason)
+	}
+}
+
+// TEST7461: a host installs only a build its system has the glibc for. The newest version that needs a newer one is passed over for an older one that runs, saying what the newest needs and what the system has; when none runs, nothing is installed and the reason names the newest and its glibc; a system with that glibc takes the newest.
+func Test7461_resolve_for_host_installs_what_the_systems_glibc_runs(t *testing.T) {
+	cartridge := cartridgeWithVersions("pdfcartridge", []versionSpec{
+		{version: "1.409.1021", builds: []platformBuild{{"linux-x86_64", "deb", "pdfcartridge-1.409.1021.deb", 23}}},
+		{version: "1.405.1007", builds: []platformBuild{{"linux-x86_64", "deb", "pdfcartridge-1.405.1007.deb", 23}}},
+	})
+	cartridge.Versions["1.409.1021"].Builds[0].Glibc = glibcOf("2.43")
+
+	newest := cartridge.ResolveForHost("linux-x86_64", glibcOf("2.43"), 23)
+	if newest.Status != CompatStatusCompatible || newest.ResolvedVersion != "1.409.1021" || newest.Reason != "" || newest.PassedOver != "" {
+		t.Errorf("a system with 2.43 takes the newest, passing over nothing; got %+v", newest)
+	}
+
+	older := cartridge.ResolveForHost("linux-x86_64", glibcOf("2.41"), 23)
+	if older.Status != CompatStatusCompatibleOutdated || older.ResolvedVersion != "1.405.1007" {
+		t.Fatalf("a system with 2.41 takes 1.405.1007, outdated; got %v %q", older.Status, older.ResolvedVersion)
+	}
+	if pkg := older.ResolvedBuild.PrimaryPackage(); pkg == nil || pkg.Name != "pdfcartridge-1.405.1007.deb" {
+		t.Errorf("expected pdfcartridge-1.405.1007.deb, got %v", pkg)
+	}
+	passed := "pdfcartridge 1.409.1021, the newest, needs glibc 2.43 and this system has 2.41"
+	if older.PassedOver != passed {
+		t.Errorf("expected %q, got %q", passed, older.PassedOver)
+	}
+	if want := passed + "; 1.405.1007 is the newest that runs here"; older.Reason != want {
+		t.Errorf("expected %q, got %q", want, older.Reason)
+	}
+
+	// 2.9 is older than 2.34: releases are numbers, not text.
+	for has, glibc := range map[string]*string{
+		"this system has 2.31": glibcOf("2.31"), "this system has 2.9": glibcOf("2.9"), "this system has no glibc": nil,
+	} {
+		none := cartridge.ResolveForHost("linux-x86_64", glibc, 23)
+		if none.Status != CompatStatusIncompatible || none.ResolvedVersion != "" || none.ResolvedBuild != nil {
+			t.Errorf("%s: nothing is installed; got %+v", has, none)
+		}
+		if want := "pdfcartridge 1.409.1021 needs glibc 2.43 and " + has + ", and no older version runs here"; none.Reason != want {
+			t.Errorf("expected %q, got %q", want, none.Reason)
+		}
+	}
+}
+
+// TEST7462: every Linux build declares the newest glibc it asks for, and no other build does: either is refused, naming the cartridge, the version, the build and its platform, and so is one that is no release.
+func Test7462_a_linux_build_declares_its_glibc_and_no_other_does(t *testing.T) {
+	refusal := func(platform, glibc string) string {
+		data := versionWithBuild(t, `{"platform": "`+platform+`", "fabricManifestVersion": 23, `+glibc+`
+			"packages": [{"name": "c", "url": "https://x/c", "sha256": "aa", "size": 1, "format": "deb"}]}`)
+		if err := validateVersionData("pdfcartridge", "1.2.3", &data); err != nil {
+			return err.Error()
+		}
+		return ""
+	}
+	for _, valid := range [][2]string{{"linux-x86_64", `"glibc": "2.34",`}, {"darwin-arm64", ""}} {
+		if err := refusal(valid[0], valid[1]); err != "" {
+			t.Errorf("%v is valid: %s", valid, err)
+		}
+	}
+	for _, refused := range [][3]string{
+		{"linux-x86_64", "", "Cartridge pdfcartridge v1.2.3: build[0] (linux-x86_64) declares no `glibc`"},
+		{"windows-x86_64", `"glibc": "2.34",`, "Cartridge pdfcartridge v1.2.3: build[0] (windows-x86_64) declares `glibc` 2.34"},
+		{"linux-x86_64", `"glibc": "2",`, "is not a glibc release"},
+		{"linux-x86_64", `"glibc": "2.x",`, "is not a glibc release"},
+		{"linux-x86_64", `"glibc": "",`, "is not a glibc release"},
+		{"linux-x86_64", `"glibc": "2.34-1",`, "is not a glibc release"},
+		{"linux-x86_64", `"glibc": "GLIBC_2.34",`, "is not a glibc release"},
+	} {
+		if err := refusal(refused[0], refused[1]); !strings.Contains(err, refused[2]) {
+			t.Errorf("%s %s: expected %q, got %q", refused[0], refused[1], refused[2], err)
+		}
 	}
 }
 
@@ -1579,7 +1659,7 @@ func Test7408_a_build_without_a_fabric_manifest_is_refused(t *testing.T) {
 		t.Errorf("manifest 0 is refused, got %v", err)
 	}
 
-	recorded := versionWithBuild(t, `{"platform": "linux-x86_64", "fabricManifestVersion": 23, `+pkg+`}`)
+	recorded := versionWithBuild(t, `{"platform": "linux-x86_64", "fabricManifestVersion": 23, "glibc": "2.34", `+pkg+`}`)
 	if m := recorded.Builds[0].FabricManifestVersion; m == nil || *m != 23 {
 		t.Errorf("the recorded manifest is read, got %v", m)
 	}

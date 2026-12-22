@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"os"
 	"runtime"
@@ -18,6 +19,7 @@ import (
 	"github.com/machinefabric/capdag-go/cap"
 	model "github.com/machinefabric/capdag-go/formal"
 	"github.com/machinefabric/capdag-go/urn"
+	lungo "github.com/machinefabric/lungo-go"
 )
 
 // CartridgeRepoError represents errors from cartridge repository operations
@@ -116,6 +118,11 @@ type CartridgeBuild struct {
 	// when the manifest does not declare it; validation refuses that, and 0,
 	// naming the build.
 	FabricManifestVersion *uint32 `json:"fabricManifestVersion,omitempty"`
+	// The newest glibc a Linux build asks for, measured when it was
+	// published. A host whose system has an older one cannot start the build,
+	// so it does not install it (ResolveForHost). Every Linux build declares
+	// one and no other does; validation refuses either, naming the build.
+	Glibc *string `json:"glibc,omitempty"`
 	// Per-format installer list (`.pkg`/`.deb`/`.rpm`/`.msi`/`.exe`): what
 	// installs the build, and the only field read for it. nil when the
 	// manifest does not declare it; validation refuses that by name, and an
@@ -410,6 +417,44 @@ type CartridgeCompatibilityResolution struct {
 	ResolvedBuild *CartridgeBuild
 	// Reason is the explanation, set whenever Status is not Compatible.
 	Reason string
+	// PassedOver is why the cartridge's newest version is not the one
+	// resolved, set exactly when an older one is (CompatibleOutdated): a host
+	// installing it says so. Reason is this and the version resolved.
+	PassedOver string
+}
+
+// parseGlibc reads the glibc release text names ("2.35", or "2.2.5" for the
+// three-part names of its early versions), as the install model takes it.
+func parseGlibc(text string) (model.Glibc, error) {
+	parts := strings.Split(text, ".")
+	numbers := [3]*big.Int{nat(0), nat(0), nat(0)}
+	valid := len(parts) == 2 || len(parts) == 3
+	for i := 0; valid && i < len(parts); i++ {
+		n, err := strconv.ParseUint(parts[i], 10, 32)
+		valid = err == nil
+		numbers[i] = nat(n)
+	}
+	if !valid {
+		return model.Glibc{}, fmt.Errorf("'%s' is not a glibc release, which is two or three numbers, as 2.35", text)
+	}
+	return model.Glibc{Major: numbers[0], Minor: numbers[1], Patch: numbers[2]}, nil
+}
+
+// modelGlibc is a glibc a validated manifest or the host declares, nil for
+// none, as the install model takes it.
+func modelGlibc(text *string) lungo.Option[model.Glibc] {
+	if text == nil {
+		return lungo.None[model.Glibc]()
+	}
+	return lungo.Some(decided(parseGlibc(*text)))
+}
+
+func glibcName(glibc model.Glibc) string {
+	name := fmt.Sprintf("%s.%s", glibc.Major, glibc.Minor)
+	if glibc.Patch.Sign() != 0 {
+		name += "." + glibc.Patch.String()
+	}
+	return name
 }
 
 // HostPlatform returns the platform string ({os}-{arch}) of the binary
@@ -445,23 +490,25 @@ func HostPlatform() string {
 	return fmt.Sprintf("%s-%s", os, arch)
 }
 
-// installable reports whether a build is one a host on hostPlatform at
-// fabric manifest hostManifest installs: for the platform, recorded at the
-// host's manifest, with an installer package.
-func (b *CartridgeBuild) installable(hostPlatform string, hostManifest uint32) bool {
+// installable reports whether a build is one a host on hostPlatform, whose
+// system has the glibc hostGlibc, installs at fabric manifest hostManifest:
+// for the platform, recorded at the host's manifest, with an installer
+// package, that the system runs.
+func (b *CartridgeBuild) installable(hostPlatform string, hostGlibc *string, hostManifest uint32) bool {
 	return b.Platform == hostPlatform && b.FabricManifestVersion != nil &&
-		*b.FabricManifestVersion == hostManifest && b.PrimaryPackage() != nil
+		*b.FabricManifestVersion == hostManifest && b.PrimaryPackage() != nil &&
+		decided(model.Runs(modelGlibc(b.Glibc), modelGlibc(hostGlibc)))
 }
 
 // buildForHost finds the build of a version a host on hostPlatform at
 // fabric manifest hostManifest installs, if that version holds one.
-func (p *CartridgeInfo) buildForHost(version, hostPlatform string, hostManifest uint32) *CartridgeBuild {
+func (p *CartridgeInfo) buildForHost(version, hostPlatform string, hostGlibc *string, hostManifest uint32) *CartridgeBuild {
 	vd, ok := p.Versions[version]
 	if !ok {
 		return nil
 	}
 	for i := range vd.Builds {
-		if vd.Builds[i].installable(hostPlatform, hostManifest) {
+		if vd.Builds[i].installable(hostPlatform, hostGlibc, hostManifest) {
 			return &vd.Builds[i]
 		}
 	}
@@ -472,20 +519,23 @@ func (p *CartridgeInfo) buildForHost(version, hostPlatform string, hostManifest 
 // versions, newest first (AvailableVersions is the authoritative
 // newest-first ordering), the newest holding a build for hostPlatform,
 // recorded at the host's own fabric manifest version, that carries an
-// installer package. A host admits a cartridge only at its own fabric
-// manifest version, so it never installs a build for another one. The
-// decision is the proved model's (CapDAG.Registry.Install.resolve):
+// installer package and asks for no newer glibc than the system has
+// (hostGlibc, "2.36"; nil where it has none). A host admits a cartridge only
+// at its own fabric manifest version, and its system starts only what it has
+// the glibc for, so it never installs a build it would refuse or could not
+// start. The decision is the proved model's (CapDAG.Registry.Install.resolve):
 //   - the version found IS the latest → Compatible
-//   - it is older than the latest → CompatibleOutdated
-//   - none holds one → Incompatible, saying whether the platform has no
-//     installable build at all or only builds for other manifests, and
-//     naming those
+//   - it is older than the latest → CompatibleOutdated, saying why the latest
+//     is passed over
+//   - none holds one → Incompatible, saying whether the newest build for the
+//     host needs a newer glibc, or the platform has no installable build at
+//     all, or only builds for other manifests, and naming those
 //
 // "Latest" is p.Version, not AvailableVersions[0]. A build that records no
 // fabric manifest is read as built for 0, a version no host is built
 // against: validation refuses such a build in a manifest, so it reaches no
 // host.
-func (p *CartridgeInfo) ResolveForHost(hostPlatform string, hostFabricManifestVersion uint32) CartridgeCompatibilityResolution {
+func (p *CartridgeInfo) ResolveForHost(hostPlatform string, hostGlibc *string, hostFabricManifestVersion uint32) CartridgeCompatibilityResolution {
 	listed := make([]model.Listed, 0, len(p.AvailableVersions))
 	for _, ver := range p.AvailableVersions {
 		vd, ok := p.Versions[ver]
@@ -503,19 +553,28 @@ func (p *CartridgeInfo) ResolveForHost(hostPlatform string, hostFabricManifestVe
 				Platform:    b.Platform,
 				Manifest:    nat(manifest),
 				Installable: b.PrimaryPackage() != nil,
+				Needs:       modelGlibc(b.Glibc),
 			})
 		}
 		listed = append(listed, model.Listed{Version: ver, Builds: builds})
 	}
 	latest := p.Version
-	choice := decided(model.Resolve(latest, listed, hostPlatform, nat(uint64(hostFabricManifestVersion))))
-	resolved := func(status CompatStatus, version, reason string) CartridgeCompatibilityResolution {
-		build := p.buildForHost(version, hostPlatform, hostFabricManifestVersion)
+	choice := decided(model.Resolve(latest, listed, hostPlatform, nat(uint64(hostFabricManifestVersion)), modelGlibc(hostGlibc)))
+	has := "this system has no glibc"
+	if hostGlibc != nil {
+		has = "this system has " + *hostGlibc
+	}
+	resolved := func(status CompatStatus, version, passedOver string) CartridgeCompatibilityResolution {
+		build := p.buildForHost(version, hostPlatform, hostGlibc, hostFabricManifestVersion)
 		if build == nil {
 			panic(fmt.Sprintf("BUG: the install model chose %s v%s, which holds no installable %s build for fabric manifest %d",
 				p.Id, version, hostPlatform, hostFabricManifestVersion))
 		}
 		copied := *build
+		reason := ""
+		if passedOver != "" {
+			reason = fmt.Sprintf("%s; %s is the newest that runs here", passedOver, version)
+		}
 		return CartridgeCompatibilityResolution{
 			Status:                    status,
 			HostPlatform:              hostPlatform,
@@ -523,6 +582,7 @@ func (p *CartridgeInfo) ResolveForHost(hostPlatform string, hostFabricManifestVe
 			ResolvedVersion:           version,
 			ResolvedBuild:             &copied,
 			Reason:                    reason,
+			PassedOver:                passedOver,
 		}
 	}
 	nothing := func(reason string) CartridgeCompatibilityResolution {
@@ -537,9 +597,14 @@ func (p *CartridgeInfo) ResolveForHost(hostPlatform string, hostFabricManifestVe
 	case model.ChoiceCurrent:
 		return resolved(CompatStatusCompatible, c.Version, "")
 	case model.ChoiceOutdated:
-		return resolved(CompatStatusCompatibleOutdated, c.Version, fmt.Sprintf(
-			"Latest %s has no %s build for fabric manifest %d; newest for it is %s",
-			latest, hostPlatform, hostFabricManifestVersion, c.Version,
+		why := fmt.Sprintf("has no %s build for fabric manifest %d", hostPlatform, hostFabricManifestVersion)
+		if needs, ok := c.Why.(model.PassedNeeds); ok {
+			why = fmt.Sprintf("needs glibc %s and %s", glibcName(needs.Glibc), has)
+		}
+		return resolved(CompatStatusCompatibleOutdated, c.Version, fmt.Sprintf("%s %s, the newest, %s", p.Id, latest, why))
+	case model.ChoiceNeedsNewer:
+		return nothing(fmt.Sprintf(
+			"%s %s needs glibc %s and %s, and no older version runs here", p.Id, c.Version, glibcName(c.Glibc), has,
 		))
 	case model.ChoiceNoPlatform:
 		return nothing(fmt.Sprintf("No installable %s build of %s in any version", hostPlatform, p.Id))
@@ -553,7 +618,7 @@ func (p *CartridgeInfo) ResolveForHost(hostPlatform string, hostFabricManifestVe
 			hostPlatform, p.Id, hostFabricManifestVersion, strings.Join(manifests, ", "),
 		))
 	default:
-		panic("BUG: the model's Choice has four constructors")
+		panic("BUG: the model's Choice has five constructors")
 	}
 }
 
@@ -662,6 +727,23 @@ func validateVersionData(id, version string, versionData *CartridgeVersionData) 
 				"Cartridge %s v%s: build[%d] (%s) records fabric manifest 0, which names no manifest; a build is built against manifest 1 or later",
 				id, version, i, build.Platform,
 			))
+		}
+		if linux := strings.HasPrefix(build.Platform, "linux-"); linux && build.Glibc == nil {
+			return NewParseError(fmt.Sprintf(
+				"Cartridge %s v%s: build[%d] (%s) declares no `glibc`: a Linux build says the newest one it asks for",
+				id, version, i, build.Platform,
+			))
+		} else if !linux && build.Glibc != nil {
+			return NewParseError(fmt.Sprintf(
+				"Cartridge %s v%s: build[%d] (%s) declares `glibc` %s, which only a Linux build asks for",
+				id, version, i, build.Platform, *build.Glibc,
+			))
+		} else if linux {
+			if _, err := parseGlibc(*build.Glibc); err != nil {
+				return NewParseError(fmt.Sprintf(
+					"Cartridge %s v%s: build[%d] (%s) declares `glibc` %v", id, version, i, build.Platform, err,
+				))
+			}
 		}
 		if build.Packages == nil {
 			return NewParseError(fmt.Sprintf(
