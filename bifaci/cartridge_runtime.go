@@ -1208,7 +1208,6 @@ func (pr *CartridgeRuntime) Run() error {
 // arrive rather than only after STREAM_END/END (protocol v4, L16).
 type incomingStream struct {
 	mediaUrn string
-	complete bool
 	// broken is set once a chunk beyond the window has broken this stream
 	// (L12): its error has gone to the handler as a stream-scoped ERR, and
 	// its later CHUNK and STREAM_END frames are not forwarded.
@@ -1480,21 +1479,19 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 		routingId *MessageId                 // XID from the REQ frame (preserved for response routing)
 		streams   map[string]*incomingStream // stream_id → live demux state
 		frames    *unboundedFrameChan
-		ended     bool // True after END frame - any stream activity after is FATAL
 		// flow checks the call's frames in order with the proved model (12.4).
 		flow *ReceivedFlow
 	}
 	pendingIncoming := make(map[string]*pendingIncomingRequest)
 	pendingIncomingMu := &sync.Mutex{}
 
-	// abortRequest fails an in-flight request hard: writes ERR directly
-	// (claiming the flow's terminal slot — the writer gate then silently
-	// drops anything the handler itself later tries to write), closes its
-	// live frame channel so the handler goroutine's `for range frames` (or
-	// queued dispatch) terminates naturally, and stops tracking it. Used for
-	// protocol violations discovered after the handler may already be
-	// running (live dispatch means we can no longer simply refuse to
-	// dispatch — see FrameTypeStreamEnd's mid-item truncation check).
+	// abortRequest refuses an in-flight request: every refusal of a request
+	// whose handler is dispatched goes through here. The refusal's ERR is
+	// written first, on the request's own flow (its routing id included), which
+	// ends that flow: the writer gate then suppresses whatever the handler
+	// writes. Only then does its input close, so the handler, which sees its
+	// frames stop before END and returns, can never answer before the refusal
+	// or beside it. The caller holds pendingIncomingMu.
 	abortRequest := func(rid MessageId, routingId *MessageId, req *pendingIncomingRequest, code, message string) {
 		delete(pendingIncoming, rid.ToString())
 		errFrame := NewErr(rid, code, AttributionClassInternal, message, nil)
@@ -1505,6 +1502,19 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 		if req != nil && req.frames != nil {
 			req.frames.Close()
 		}
+	}
+
+	// refuseIncoming is abortRequest for a frame not yet known to belong to an
+	// incoming request: false, with nothing written, when it does not.
+	refuseIncoming := func(rid MessageId, code, message string) bool {
+		pendingIncomingMu.Lock()
+		defer pendingIncomingMu.Unlock()
+		req, exists := pendingIncoming[rid.ToString()]
+		if !exists {
+			return false
+		}
+		abortRequest(rid, req.routingId, req, code, message)
+		return true
 	}
 
 	// creditRouter routes inbound CREDIT frames (grants from the host for our
@@ -1762,7 +1772,6 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 				capUrn:    capUrn,
 				routingId: frame.RoutingId, // Preserve XID for response routing
 				streams:   make(map[string]*incomingStream),
-				ended:     false,
 				flow:      NewReceivedFlow(),
 			}
 			// Input credit is granted as the handler TAKES each chunk, and
@@ -1847,6 +1856,9 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 
 			// Verify checksum (protocol v2 integrity check)
 			if err := VerifyChunkChecksum(frame); err != nil {
+				if refuseIncoming(frame.Id, "CORRUPTED_DATA", err.Error()) {
+					continue
+				}
 				errFrame := NewErr(frame.Id, "CORRUPTED_DATA", AttributionClassInternal, err.Error(), nil)
 				if err := writer.WriteFrame(errFrame); err != nil {
 					slog.Error(fmt.Sprintf("Failed to write error: %v", err))
@@ -1859,50 +1871,11 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 			// Check if this is a chunk for an incoming request
 			pendingIncomingMu.Lock()
 			if pendingReq, exists := pendingIncoming[frame.Id.ToString()]; exists {
-				// FAIL HARD: Request already ended
-				if pendingReq.ended {
-					delete(pendingIncoming, frame.Id.ToString())
-					// The refused request's input ends here: its handler sees its
-					// frames stop before END and returns, instead of waiting for
-					// input that will never come.
-					pendingReq.frames.Close()
-					pendingIncomingMu.Unlock()
-					errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal, "CHUNK after request END", nil)
-					if err := writer.WriteFrame(errFrame); err != nil {
-						slog.Error(fmt.Sprintf("Failed to write error: %v", err))
-					}
-					continue
-				}
-
-				// FAIL HARD: Unknown or inactive stream
+				// The flow check above took this chunk in, so its stream is
+				// open here.
 				foundStream := pendingReq.streams[streamID]
-
 				if foundStream == nil {
-					delete(pendingIncoming, frame.Id.ToString())
-					// The refused request's input ends here: its handler sees its
-					// frames stop before END and returns, instead of waiting for
-					// input that will never come.
-					pendingReq.frames.Close()
-					pendingIncomingMu.Unlock()
-					errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal, fmt.Sprintf("CHUNK for unknown stream_id: %s", streamID), nil)
-					if err := writer.WriteFrame(errFrame); err != nil {
-						slog.Error(fmt.Sprintf("Failed to write error: %v", err))
-					}
-					continue
-				}
-
-				if foundStream.complete {
-					delete(pendingIncoming, frame.Id.ToString())
-					// The refused request's input ends here: its handler sees its
-					// frames stop before END and returns, instead of waiting for
-					// input that will never come.
-					pendingReq.frames.Close()
-					pendingIncomingMu.Unlock()
-					errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal, fmt.Sprintf("CHUNK for ended stream: %s", streamID), nil)
-					if err := writer.WriteFrame(errFrame); err != nil {
-						slog.Error(fmt.Sprintf("Failed to write error: %v", err))
-					}
-					continue
+					panic(fmt.Sprintf("BUG: a chunk in order on stream %s, which was never opened", streamID))
 				}
 
 				// A broken stream forwards nothing more: its error has been
@@ -1996,7 +1969,6 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 			pendingIncomingMu.Lock()
 			pendingReq, exists := pendingIncoming[frame.Id.ToString()]
 			if exists {
-				pendingReq.ended = true
 				delete(pendingIncoming, frame.Id.ToString())
 				pendingReq.frames.Send(*frame)
 				pendingReq.frames.Close()
@@ -2137,6 +2109,9 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 			}
 
 			if frame.MediaUrn == nil {
+				if refuseIncoming(frame.Id, "PROTOCOL_ERROR", "STREAM_START missing media_urn") {
+					continue
+				}
 				errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal, "STREAM_START missing media_urn", nil)
 				if err := writer.WriteFrame(errFrame); err != nil {
 					slog.Error(fmt.Sprintf("Failed to write error: %v", err))
@@ -2152,51 +2127,13 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 			// STRICT: Add stream with validation
 			pendingIncomingMu.Lock()
 			if pendingReq, exists := pendingIncoming[frame.Id.ToString()]; exists {
-				// FAIL HARD: Request already ended
-				if pendingReq.ended {
-					delete(pendingIncoming, frame.Id.ToString())
-					// The refused request's input ends here: its handler sees its
-					// frames stop before END and returns, instead of waiting for
-					// input that will never come.
-					pendingReq.frames.Close()
-					pendingIncomingMu.Unlock()
-					errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal, "STREAM_START after request END", nil)
-					if err := writer.WriteFrame(errFrame); err != nil {
-						slog.Error(fmt.Sprintf("Failed to write error: %v", err))
-					}
-					continue
-				}
-
 				// FAIL HARD: a request stream is an argument, identified by
 				// its media URN alone. One that names an output is a
 				// response stream where an argument belongs.
 				if frame.Output != nil {
-					delete(pendingIncoming, frame.Id.ToString())
-					// The refused request's input ends here: its handler sees its
-					// frames stop before END and returns, instead of waiting for
-					// input that will never come.
-					pendingReq.frames.Close()
+					abortRequest(frame.Id, pendingReq.routingId, pendingReq, "PROTOCOL_ERROR",
+						fmt.Sprintf("request stream '%s' names an output ('%s'): a request stream is an argument", streamID, *frame.Output))
 					pendingIncomingMu.Unlock()
-					errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal,
-						fmt.Sprintf("request stream '%s' names an output ('%s'): a request stream is an argument", streamID, *frame.Output), nil)
-					if err := writer.WriteFrame(errFrame); err != nil {
-						slog.Error(fmt.Sprintf("Failed to write error: %v", err))
-					}
-					continue
-				}
-
-				// FAIL HARD: Duplicate stream_id
-				if _, dup := pendingReq.streams[streamID]; dup {
-					delete(pendingIncoming, frame.Id.ToString())
-					// The refused request's input ends here: its handler sees its
-					// frames stop before END and returns, instead of waiting for
-					// input that will never come.
-					pendingReq.frames.Close()
-					pendingIncomingMu.Unlock()
-					errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal, fmt.Sprintf("Duplicate stream_id: %s", streamID), nil)
-					if err := writer.WriteFrame(errFrame); err != nil {
-						slog.Error(fmt.Sprintf("Failed to write error: %v", err))
-					}
 					continue
 				}
 
@@ -2211,7 +2148,6 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 				}
 				pendingReq.streams[streamID] = &incomingStream{
 					mediaUrn: mediaUrn,
-					complete: false,
 					seq:      seq,
 					window:   NewCreditWindow(uint64(negotiatedLimits.InitialCredit)),
 				}
@@ -2255,23 +2191,13 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 			if pendingReq, exists := pendingIncoming[frame.Id.ToString()]; exists {
 				foundStream := pendingReq.streams[streamID]
 
+				// The flow check above took this end in, so its stream is open
+				// here.
 				if foundStream == nil {
-					// FAIL HARD: STREAM_END for unknown stream
-					delete(pendingIncoming, frame.Id.ToString())
-					// The refused request's input ends here: its handler sees its
-					// frames stop before END and returns, instead of waiting for
-					// input that will never come.
-					pendingReq.frames.Close()
-					pendingIncomingMu.Unlock()
-					errFrame := NewErr(frame.Id, "PROTOCOL_ERROR", AttributionClassInternal, fmt.Sprintf("STREAM_END for unknown stream_id: %s", streamID), nil)
-					if err := writer.WriteFrame(errFrame); err != nil {
-						slog.Error(fmt.Sprintf("Failed to write error: %v", err))
-					}
-					continue
+					panic(fmt.Sprintf("BUG: an end in order for stream %s, which was never opened", streamID))
 				}
 
-				foundStream.complete = true
-				slog.Debug(fmt.Sprintf("Incoming stream marked complete: %s", streamID))
+				slog.Debug(fmt.Sprintf("Incoming stream ended: %s", streamID))
 
 				// A broken stream ended with its error; its STREAM_END is
 				// not forwarded (L12).
