@@ -2,7 +2,7 @@
 
 Generated from the test catalogue. Edit the tests, not this file.
 
-1547 tests: 1523 numbered, 24 unnumbered.
+1549 tests: 1525 numbered, 24 unnumbered.
 
 ## Numbered
 
@@ -1395,6 +1395,8 @@ Generated from the test catalogue. Edit the tests, not this file.
 | TEST7453 | capdag/capdag-go | go | `Test7453_a_scripts_manifest_is_read_under_the_interpreter_it_is_given` | dev/dev_test.go:464 | TEST7453: a script's manifest is read under the interpreter it is given, and not the one PATH holds: the given one is the one with the runtime. Here it is a stand-in that answers with a manifest of its own, which the entry itself would never print. |
 | TEST7460 | capdag/capdag-go | go | `Test7460_every_library_reads_the_standard_cap_urns_go_writes` | standard/written_urns_test.go:92 | TEST7460: every capdag library reads the standard cap URNs capdag-go writes: each one its fixture holds parses as a cap URN; and the URNs this library writes are the ones its fixture holds, byte for byte |
 | TEST7471 | capdag/capdag-go | go | `Test7471_reorder_gap_past_deadline_is_protocol_error` | bifaci/frame_test.go:1332 | TEST7471: A gap held past its deadline ends its flow with a protocol error naming the flow and the missing seq — when the owner looks with nothing arriving, and when the missing frame arrives too late. Frames held behind the gap do not put the deadline off, a delivery that leaves frames held starts the next gap's clock, and before the deadline the gap still fills. |
+| TEST7475 | capdag/capdag-go | go | `Test7475_a_refused_request_is_answered_only_by_its_refusal` | bifaci/refused_request_test.go:67 | TEST7475: a refused request is answered with exactly one frame, the refusal's ERR, carrying the request's routing id; its handler, whose input ends short of END only once that ERR is written, writes nothing, whether or not the request was routed. A stream that names an output, one started twice, one with no media URN and a corrupted chunk are each refused. A stream started after END is not: the request was complete, and its handler's answer stands as its only one. |
+| TEST7476 | capdag/capdag-go | go | `Test7476_a_refused_requests_handler_never_waits_for_credit` | bifaci/refused_request_test.go:147 | TEST7476: a refused request's handler never waits for credit the host will not grant (L13). One already waiting when the refusal comes, and one that writes for the first time after it, are each told the request is over, so the handler returns while the host is still connected. |
 | TEST8064 | capdag/capdag-go | go | `Test8064_sequence_consumer_never_follows_foreach_directly` | planner/live_cap_fab_test.go:407 | TEST8064: a sequence-consuming cap is reached directly from sequence data, never through a dangling ForEach boundary. A ForEach followed by a SCALAR cap stays legal — that is the map half of the ordinary map-then-fold plan — so the invariant is about what may follow the boundary, not about ForEach appearing. |
 | TEST8065 | capdag/capdag-go | go | `Test8065_SequenceShapeUsesMainInputIdentityNotArgumentOrder` | cap/definition_test.go:1068 | TEST8065: cardinality follows the declared main input even when another stdin-capable argument appears first. |
 | TEST8066 | capdag/capdag-go | go | `Test8066_VoidInputSequenceShapeIsScalarWithoutArguments` | cap/definition_test.go:1096 | TEST8066: a void-input cap has scalar input cardinality without inventing an arg. |
