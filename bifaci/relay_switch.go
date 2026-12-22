@@ -428,15 +428,7 @@ type RelaySwitch struct {
 	// one stream, handled in order, so a held request's replay is ordered
 	// with every frame its caller sends after.
 	frameRx chan inbound
-	// expectedMasterCount is the number of cardinality slots the
-	// engine intends to wire up. Set once via SetExpectedMasterCount
-	// shortly after construction (the engine knows the count only
-	// after it decides how many cartridges to register). Defaults to
-	// 0; AllMastersReady returns false until it is declared so an
-	// engine that forgets to declare it hangs at "configuring"
-	// rather than advancing to "ready" prematurely.
-	expectedMasterCount int
-	mu                  sync.Mutex
+	mu      sync.Mutex
 	// pendingProbes queues master indices that went from no attached
 	// cartridge to one in the last RelayNotify update and
 	// therefore need an end-to-end identity probe before their caps may
@@ -1307,57 +1299,6 @@ func (sw *RelaySwitch) SlotAcceptsAttach(id string) bool {
 	for _, m := range sw.masters {
 		if m.id == id {
 			return m.detached
-		}
-	}
-	return true
-}
-
-// SetExpectedMasterCount declares how many cardinality slots the
-// engine intends to wire up. The host's ".configuring → .ready"
-// advance is gated on AllMastersReady, which returns false until this
-// count is both declared (non-zero) and met. Both editions expect 2
-// masters (internal + external/XPC); set once at engine boot from the
-// same call site that registers the cartridges.
-func (sw *RelaySwitch) SetExpectedMasterCount(expected int) {
-	sw.mu.Lock()
-	defer sw.mu.Unlock()
-	sw.expectedMasterCount = expected
-}
-
-// AllMastersReady reports true when:
-//
-//  1. The number of connected masters is at least
-//     expectedMasterCount (declared via SetExpectedMasterCount), AND
-//  2. Every connected master is healthy.
-//
-// Cap-set non-emptiness is intentionally NOT required. A master can be
-// healthy and connected with zero caps while its cartridges are still
-// inspecting / verifying — see `macfloom/docs/cartridge state
-// machine.md`. Tying readiness to caps would mean the splash screen
-// waits for every cartridge to clear inspection + verification, which
-// can take many seconds for large model cartridges + slow registry
-// fetches. Caps register incrementally as cartridges progress to
-// Operational; the dispatch table grows under the engine over time.
-//
-// When expectedMasterCount is 0 the engine never declared a count, so
-// this returns false — treat as not-yet-configured rather than guess.
-func (sw *RelaySwitch) AllMastersReady() bool {
-	sw.mu.Lock()
-	defer sw.mu.Unlock()
-
-	expected := sw.expectedMasterCount
-	if expected == 0 {
-		// Engine never declared an expected count — treat as
-		// not-yet-configured rather than guess. Caller bug.
-		return false
-	}
-	if len(sw.masters) < expected {
-		return false
-	}
-	for _, master := range sw.masters {
-		// An unhealthy master is by definition not ready.
-		if !master.healthy {
-			return false
 		}
 	}
 	return true

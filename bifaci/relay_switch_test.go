@@ -1821,55 +1821,6 @@ func Test488_relay_switch_identity_verification_fails(t *testing.T) {
 	}
 }
 
-// =========================================================================
-// all_masters_ready / SetExpectedMasterCount
-// =========================================================================
-//
-// The host's `.configuring → .ready` advance is gated on AllMastersReady,
-// so its corner cases matter:
-//
-//   - Returns false when expected count is unset (default 0).
-//   - Returns false when only some of the expected masters connected.
-//   - Returns true once the expected count is met AND every connected
-//     master is healthy (caps may be empty — they register
-//     incrementally as cartridges progress to Operational).
-
-// buildSwitchWithNMasters builds a switch whose constructor reads
-// RelayNotify from n slaves, each registering identity + one cap, and
-// answering the construction-time identity probe. Mirrors Rust's
-// build_switch_with_n_masters.
-func buildSwitchWithNMasters(t *testing.T, n int) *RelaySwitch {
-	t.Helper()
-	sockets := make([]SocketPair, 0, n)
-	for i := 0; i < n; i++ {
-		engineRead, slaveWrite := net.Pipe()
-		slaveRead, engineWrite := net.Pipe()
-		capURN := fmt.Sprintf(`cap:in="media:t%d";noop;out="media:t%d"`, i, i)
-		go func() {
-			reader := NewFrameReader(slaveRead)
-			writer := NewFrameWriter(slaveWrite)
-			if !serveRelayHandshake(t, reader, writer, []string{testCapIdentity, capURN}) {
-				return
-			}
-			for {
-				if _, err := reader.ReadFrame(); err != nil {
-					return
-				}
-			}
-		}()
-		sockets = append(sockets, SocketPair{
-			ID:    fmt.Sprintf("test-master-%d", i),
-			Read:  engineRead,
-			Write: engineWrite,
-		})
-	}
-	sw, err := NewRelaySwitch(sockets, HostPolicy{Network: NetworkPolicyFull})
-	if err != nil {
-		t.Fatalf("buildSwitchWithNMasters(%d): %v", n, err)
-	}
-	return sw
-}
-
 // buildSwitchWithNCaplessMasters builds a switch whose masters connect
 // but RelayNotify an EMPTY cap set — mirrors the real-world "cartridges
 // still inspecting / verifying" state where the master has connected
@@ -1905,64 +1856,6 @@ func buildSwitchWithNCaplessMasters(t *testing.T, n int) *RelaySwitch {
 		t.Fatalf("buildSwitchWithNCaplessMasters(%d): %v", n, err)
 	}
 	return sw
-}
-
-// TEST136: All masters ready false when expected count unset
-func Test0136_all_masters_ready_false_when_expected_count_unset(t *testing.T) {
-	// Even with a connected, fully-RelayNotify'd master, the
-	// predicate must return false until the engine explicitly
-	// declares its expected master count via SetExpectedMasterCount.
-	// The default-zero policy is the safety net that makes "engine
-	// boot forgot to declare its expected count" surface as a hung
-	// readiness gate rather than a false-positive ready signal.
-	sw := buildSwitchWithNMasters(t, 1)
-	if sw.AllMastersReady() {
-		t.Errorf("all_masters_ready must return false when expected_master_count is 0")
-	}
-}
-
-// TEST137: All masters ready false when partially connected
-func Test0137_all_masters_ready_false_when_partially_connected(t *testing.T) {
-	// 1 master connected, 2 expected. This is the live regression we
-	// shipped: the internal master had caps from t=0 but the
-	// external-cartridges master was still spawning cartridges. The
-	// host saw ready immediately and the bidi never started.
-	sw := buildSwitchWithNMasters(t, 1)
-	sw.SetExpectedMasterCount(2)
-	if sw.AllMastersReady() {
-		t.Errorf("all_masters_ready must return false until masters.len() reaches expected_master_count")
-	}
-}
-
-// TEST139: All masters ready true when masters connected but capless
-func Test0139_all_masters_ready_true_when_masters_connected_but_capless(t *testing.T) {
-	// Cartridges in `.discovered` / `.inspecting` / `.verifying`
-	// contribute zero caps to their master's RelayNotify. The engine
-	// readiness gate must still fire so the splash screen can unblock
-	// — caps register incrementally as cartridges progress to
-	// `.operational`. A regression that re-coupled readiness to
-	// cap-set non-emptiness would make this test fail (and would hang
-	// the splash screen on every cold start with slow cartridges).
-	sw := buildSwitchWithNCaplessMasters(t, 2)
-	sw.SetExpectedMasterCount(2)
-	if !sw.AllMastersReady() {
-		t.Errorf("all_masters_ready must NOT require master.caps to be non-empty — caps register asynchronously as cartridges progress to Operational")
-	}
-}
-
-// TEST140: All masters ready does not overshoot
-func Test0140_all_masters_ready_does_not_overshoot(t *testing.T) {
-	// 2 masters connected, 1 expected. The predicate should still
-	// report ready — the engine got more masters than it declared,
-	// which is fine; "at least expected" is the semantic. (A
-	// regression that used `==` instead of `>=` would make this case
-	// false and break edition setups where an extra master arrives
-	// later.)
-	sw := buildSwitchWithNMasters(t, 2)
-	sw.SetExpectedMasterCount(1)
-	if !sw.AllMastersReady() {
-		t.Errorf("all_masters_ready uses >= not == against expected_master_count")
-	}
 }
 
 // constHandler returns a constant byte string (ignores input).
