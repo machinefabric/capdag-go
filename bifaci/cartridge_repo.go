@@ -415,12 +415,21 @@ type CartridgeCompatibilityResolution struct {
 	// Incompatible). Copied from the registry data; its PrimaryPackage is
 	// what the host installs.
 	ResolvedBuild *CartridgeBuild
-	// Reason is the explanation, set whenever Status is not Compatible.
+	// Reason is what is said of it, set whenever Status is not Compatible: the
+	// version installed and why it is not the newest, or why nothing is
+	// installed.
 	Reason string
-	// PassedOver is why the cartridge's newest version is not the one
-	// resolved, set exactly when an older one is (CompatibleOutdated): a host
-	// installing it says so. Reason is this and the version resolved.
-	PassedOver string
+	// Newest is the cartridge's newest version, when it is not the one
+	// resolved, and why: set exactly when an older one is (CompatibleOutdated).
+	// A host that installs the older one says so.
+	Newest *PassedOver
+}
+
+// PassedOver is the newest version a registry lists of a cartridge, passed over
+// for an older one. Reason is what its nearest build lacks, naming the version.
+type PassedOver struct {
+	Version string
+	Reason  string
 }
 
 // parseGlibc reads the glibc release text names ("2.35", or "2.2.5" for the
@@ -520,22 +529,25 @@ func (p *CartridgeInfo) buildForHost(version, hostPlatform string, hostGlibc *st
 // newest-first ordering), the newest holding a build for hostPlatform,
 // recorded at the host's own fabric manifest version, that carries an
 // installer package and asks for no newer glibc than the system has
-// (hostGlibc, "2.36"; nil where it has none). A host admits a cartridge only
+// (hostGlibc, "2.36"; nil for a system that is not Linux). A host admits a cartridge only
 // at its own fabric manifest version, and its system starts only what it has
 // the glibc for, so it never installs a build it would refuse or could not
 // start. The decision is the proved model's (CapDAG.Registry.Install.resolve):
 //   - the version found IS the latest → Compatible
-//   - it is older than the latest → CompatibleOutdated, saying why the latest
-//     is passed over
-//   - none holds one → Incompatible, saying whether the newest build for the
-//     host needs a newer glibc, or the platform has no installable build at
-//     all, or only builds for other manifests, and naming those
+//   - it is older than the latest → CompatibleOutdated, naming the latest and
+//     what its nearest build lacks
+//   - none holds one → Incompatible, by what the nearest build of all lacks: the
+//     platform has none this host installs from, or only for other manifests,
+//     naming them, or each needs a newer glibc, naming the least
 //
-// "Latest" is p.Version, not AvailableVersions[0]. A build that records no
+// "Latest" is the first of AvailableVersions. A build that records no
 // fabric manifest is read as built for 0, a version no host is built
 // against: validation refuses such a build in a manifest, so it reaches no
 // host.
 func (p *CartridgeInfo) ResolveForHost(hostPlatform string, hostGlibc *string, hostFabricManifestVersion uint32) CartridgeCompatibilityResolution {
+	if strings.HasPrefix(hostPlatform, "linux-") && hostGlibc == nil {
+		panic("BUG: a Linux host names its glibc: whether a build runs on it is never guessed")
+	}
 	listed := make([]model.Listed, 0, len(p.AvailableVersions))
 	for _, ver := range p.AvailableVersions {
 		vd, ok := p.Versions[ver]
@@ -558,13 +570,15 @@ func (p *CartridgeInfo) ResolveForHost(hostPlatform string, hostGlibc *string, h
 		}
 		listed = append(listed, model.Listed{Version: ver, Builds: builds})
 	}
-	latest := p.Version
-	choice := decided(model.Resolve(latest, listed, hostPlatform, nat(uint64(hostFabricManifestVersion)), modelGlibc(hostGlibc)))
-	has := "this system has no glibc"
-	if hostGlibc != nil {
-		has = "this system has " + *hostGlibc
+	choice := decided(model.Resolve(listed, hostPlatform, nat(uint64(hostFabricManifestVersion)), modelGlibc(hostGlibc)))
+	manifests := func(of []*big.Int) string {
+		names := make([]string, len(of))
+		for i, m := range of {
+			names[i] = m.String()
+		}
+		return strings.Join(names, ", ")
 	}
-	resolved := func(status CompatStatus, version, passedOver string) CartridgeCompatibilityResolution {
+	resolved := func(status CompatStatus, version string, newest *PassedOver) CartridgeCompatibilityResolution {
 		build := p.buildForHost(version, hostPlatform, hostGlibc, hostFabricManifestVersion)
 		if build == nil {
 			panic(fmt.Sprintf("BUG: the install model chose %s v%s, which holds no installable %s build for fabric manifest %d",
@@ -572,8 +586,8 @@ func (p *CartridgeInfo) ResolveForHost(hostPlatform string, hostGlibc *string, h
 		}
 		copied := *build
 		reason := ""
-		if passedOver != "" {
-			reason = fmt.Sprintf("%s; %s is the newest that runs here", passedOver, version)
+		if newest != nil {
+			reason = fmt.Sprintf("%s %s, not the newest: %s", p.Id, version, newest.Reason)
 		}
 		return CartridgeCompatibilityResolution{
 			Status:                    status,
@@ -582,43 +596,48 @@ func (p *CartridgeInfo) ResolveForHost(hostPlatform string, hostGlibc *string, h
 			ResolvedVersion:           version,
 			ResolvedBuild:             &copied,
 			Reason:                    reason,
-			PassedOver:                passedOver,
+			Newest:                    newest,
 		}
 	}
-	nothing := func(reason string) CartridgeCompatibilityResolution {
+	switch c := choice.(type) {
+	case model.ChoiceCurrent:
+		return resolved(CompatStatusCompatible, c.Version, nil)
+	case model.ChoiceOutdated:
+		var reason string
+		switch why := c.Why.(type) {
+		case model.MissNoBuild:
+			reason = fmt.Sprintf("%s has no build for %s that this host installs", c.Newest, hostPlatform)
+		case model.MissOtherManifests:
+			reason = fmt.Sprintf("%s is for fabric manifest %s, and this host has %d",
+				c.Newest, manifests(why.Manifests), hostFabricManifestVersion)
+		case model.MissNeedsGlibc:
+			reason = fmt.Sprintf("%s needs glibc %s or later, and this system has %s", c.Newest, glibcName(why.Least), *hostGlibc)
+		default:
+			panic("BUG: the model's Miss has three constructors")
+		}
+		return resolved(CompatStatusCompatibleOutdated, c.Version, &PassedOver{Version: c.Newest, Reason: reason})
+	case model.ChoiceNothing:
+		var reason string
+		switch why := c.Why.(type) {
+		case model.MissNoBuild:
+			reason = fmt.Sprintf("no version of %s has a build for %s that this host installs", p.Id, hostPlatform)
+		case model.MissOtherManifests:
+			reason = fmt.Sprintf("no version of %s runs here: its builds for %s are for fabric manifest %s, and this host has %d",
+				p.Id, hostPlatform, manifests(why.Manifests), hostFabricManifestVersion)
+		case model.MissNeedsGlibc:
+			reason = fmt.Sprintf("no version of %s runs here: the least any needs is glibc %s, and this system has %s",
+				p.Id, glibcName(why.Least), *hostGlibc)
+		default:
+			panic("BUG: the model's Miss has three constructors")
+		}
 		return CartridgeCompatibilityResolution{
 			Status:                    CompatStatusIncompatible,
 			HostPlatform:              hostPlatform,
 			HostFabricManifestVersion: hostFabricManifestVersion,
 			Reason:                    reason,
 		}
-	}
-	switch c := choice.(type) {
-	case model.ChoiceCurrent:
-		return resolved(CompatStatusCompatible, c.Version, "")
-	case model.ChoiceOutdated:
-		why := fmt.Sprintf("has no %s build for fabric manifest %d", hostPlatform, hostFabricManifestVersion)
-		if needs, ok := c.Why.(model.PassedNeeds); ok {
-			why = fmt.Sprintf("needs glibc %s and %s", glibcName(needs.Glibc), has)
-		}
-		return resolved(CompatStatusCompatibleOutdated, c.Version, fmt.Sprintf("%s %s, the newest, %s", p.Id, latest, why))
-	case model.ChoiceNeedsNewer:
-		return nothing(fmt.Sprintf(
-			"%s %s needs glibc %s and %s, and no older version runs here", p.Id, c.Version, glibcName(c.Glibc), has,
-		))
-	case model.ChoiceNoPlatform:
-		return nothing(fmt.Sprintf("No installable %s build of %s in any version", hostPlatform, p.Id))
-	case model.ChoiceOtherManifests:
-		manifests := make([]string, len(c.Manifests))
-		for i, m := range c.Manifests {
-			manifests[i] = m.String()
-		}
-		return nothing(fmt.Sprintf(
-			"No installable %s build of %s for fabric manifest %d; its builds are for manifest %s",
-			hostPlatform, p.Id, hostFabricManifestVersion, strings.Join(manifests, ", "),
-		))
 	default:
-		panic("BUG: the model's Choice has five constructors")
+		panic("BUG: the model's Choice has three constructors")
 	}
 }
 

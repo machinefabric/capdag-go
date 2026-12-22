@@ -1530,7 +1530,7 @@ func Test7406_resolve_for_host_passes_over_a_build_for_another_fabric_manifest(t
 	if pkg := oldHost.ResolvedBuild.PrimaryPackage(); pkg == nil || pkg.Name != "pdfcartridge-1.405.1007.deb" {
 		t.Errorf("expected pdfcartridge-1.405.1007.deb, got %v", pkg)
 	}
-	want := "pdfcartridge 1.406.0, the newest, has no linux-x86_64 build for fabric manifest 21; 1.405.1007 is the newest that runs here"
+	want := "pdfcartridge 1.405.1007, not the newest: 1.406.0 is for fabric manifest 23, and this host has 21"
 	if oldHost.Reason != want {
 		t.Errorf("expected %q, got %q", want, oldHost.Reason)
 	}
@@ -1556,58 +1556,70 @@ func Test7407_resolve_for_host_installs_nothing_built_for_another_manifest(t *te
 	if r.Status != CompatStatusIncompatible || r.ResolvedVersion != "" || r.ResolvedBuild != nil {
 		t.Fatalf("a host at 22 installs nothing; got %v %q %v", r.Status, r.ResolvedVersion, r.ResolvedBuild)
 	}
-	want := "No installable linux-x86_64 build of pdfcartridge for fabric manifest 22; its builds are for manifest 23, 21"
+	want := "no version of pdfcartridge runs here: its builds for linux-x86_64 are for fabric manifest 23, 21, and this host has 22"
 	if r.Reason != want {
 		t.Errorf("expected %q, got %q", want, r.Reason)
 	}
 
 	none := cartridge.ResolveForHost("windows-x86_64", glibcOf("2.41"), 23)
-	want = "No installable windows-x86_64 build of pdfcartridge in any version"
+	want = "no version of pdfcartridge has a build for windows-x86_64 that this host installs"
 	if none.Status != CompatStatusIncompatible || none.Reason != want {
 		t.Errorf("expected Incompatible %q, got %v %q", want, none.Status, none.Reason)
 	}
 }
 
-// TEST7461: a host installs only a build its system has the glibc for. The newest version that needs a newer one is passed over for an older one that runs, saying what the newest needs and what the system has; when none runs, nothing is installed and the reason names the newest and its glibc; a system with that glibc takes the newest.
+// TEST7461: a host installs only a build its system has the glibc for. The newest version that needs a newer one is passed over for an older one that runs, naming both, what the newest needs and what the system has; when none runs, nothing is installed and the reason names the least any version needs; a system with the newest's glibc takes the newest.
 func Test7461_resolve_for_host_installs_what_the_systems_glibc_runs(t *testing.T) {
 	cartridge := cartridgeWithVersions("pdfcartridge", []versionSpec{
 		{version: "1.409.1021", builds: []platformBuild{{"linux-x86_64", "deb", "pdfcartridge-1.409.1021.deb", 23}}},
 		{version: "1.405.1007", builds: []platformBuild{{"linux-x86_64", "deb", "pdfcartridge-1.405.1007.deb", 23}}},
+		{version: "1.404.1005", builds: []platformBuild{{"linux-x86_64", "deb", "pdfcartridge-1.404.1005.deb", 23}}},
 	})
-	cartridge.Versions["1.409.1021"].Builds[0].Glibc = glibcOf("2.43")
+	for version, glibc := range map[string]string{"1.409.1021": "2.43", "1.405.1007": "2.35", "1.404.1005": "2.36"} {
+		cartridge.Versions[version].Builds[0].Glibc = glibcOf(glibc)
+	}
 
 	newest := cartridge.ResolveForHost("linux-x86_64", glibcOf("2.43"), 23)
-	if newest.Status != CompatStatusCompatible || newest.ResolvedVersion != "1.409.1021" || newest.Reason != "" || newest.PassedOver != "" {
+	if newest.Status != CompatStatusCompatible || newest.ResolvedVersion != "1.409.1021" || newest.Reason != "" || newest.Newest != nil {
 		t.Errorf("a system with 2.43 takes the newest, passing over nothing; got %+v", newest)
 	}
 
-	older := cartridge.ResolveForHost("linux-x86_64", glibcOf("2.41"), 23)
-	if older.Status != CompatStatusCompatibleOutdated || older.ResolvedVersion != "1.405.1007" {
-		t.Fatalf("a system with 2.41 takes 1.405.1007, outdated; got %v %q", older.Status, older.ResolvedVersion)
-	}
-	if pkg := older.ResolvedBuild.PrimaryPackage(); pkg == nil || pkg.Name != "pdfcartridge-1.405.1007.deb" {
-		t.Errorf("expected pdfcartridge-1.405.1007.deb, got %v", pkg)
-	}
-	passed := "pdfcartridge 1.409.1021, the newest, needs glibc 2.43 and this system has 2.41"
-	if older.PassedOver != passed {
-		t.Errorf("expected %q, got %q", passed, older.PassedOver)
-	}
-	if want := passed + "; 1.405.1007 is the newest that runs here"; older.Reason != want {
-		t.Errorf("expected %q, got %q", want, older.Reason)
+	// 2.35 runs a build that needs 2.35.
+	for _, has := range []string{"2.41", "2.35"} {
+		older := cartridge.ResolveForHost("linux-x86_64", glibcOf(has), 23)
+		if older.Status != CompatStatusCompatibleOutdated || older.ResolvedVersion != "1.405.1007" {
+			t.Fatalf("a system with %s takes 1.405.1007, outdated; got %v %q", has, older.Status, older.ResolvedVersion)
+		}
+		if pkg := older.ResolvedBuild.PrimaryPackage(); pkg == nil || pkg.Name != "pdfcartridge-1.405.1007.deb" {
+			t.Errorf("expected pdfcartridge-1.405.1007.deb, got %v", pkg)
+		}
+		reason := "1.409.1021 needs glibc 2.43 or later, and this system has " + has
+		if want := "pdfcartridge 1.405.1007, not the newest: " + reason; older.Reason != want {
+			t.Errorf("expected %q, got %q", want, older.Reason)
+		}
+		if older.Newest == nil || *older.Newest != (PassedOver{Version: "1.409.1021", Reason: reason}) {
+			t.Errorf("the newest is named with why, got %+v", older.Newest)
+		}
 	}
 
-	// 2.9 is older than 2.34: releases are numbers, not text.
-	for has, glibc := range map[string]*string{
-		"this system has 2.31": glibcOf("2.31"), "this system has 2.9": glibcOf("2.9"), "this system has no glibc": nil,
-	} {
-		none := cartridge.ResolveForHost("linux-x86_64", glibc, 23)
-		if none.Status != CompatStatusIncompatible || none.ResolvedVersion != "" || none.ResolvedBuild != nil {
+	// 2.9 is older than 2.35: releases are numbers, not text.
+	for _, has := range []string{"2.31", "2.9"} {
+		none := cartridge.ResolveForHost("linux-x86_64", glibcOf(has), 23)
+		if none.Status != CompatStatusIncompatible || none.ResolvedVersion != "" || none.ResolvedBuild != nil || none.Newest != nil {
 			t.Errorf("%s: nothing is installed; got %+v", has, none)
 		}
-		if want := "pdfcartridge 1.409.1021 needs glibc 2.43 and " + has + ", and no older version runs here"; none.Reason != want {
+		if want := "no version of pdfcartridge runs here: the least any needs is glibc 2.35, and this system has " + has; none.Reason != want {
 			t.Errorf("expected %q, got %q", want, none.Reason)
 		}
 	}
+
+	// Whether a build runs on a Linux system whose glibc is not known is never guessed.
+	defer func() {
+		if recover() == nil {
+			t.Error("a Linux host with no glibc is refused")
+		}
+	}()
+	cartridge.ResolveForHost("linux-x86_64", nil, 23)
 }
 
 // TEST7462: every Linux build declares the newest glibc it asks for, and no other build does: either is refused, naming the cartridge, the version, the build and its platform, and so is one that is no release.
