@@ -72,7 +72,7 @@ Every CapDAG CLI renders the same canonical starter project:
 capdag dev new sentiment-tagger --lang go
 cd sentiment-tagger
 go mod tidy
-go build -buildvcs=false -o sentiment-tagger .
+go build -buildvcs=false .
 capdag dev install
 echo "I love this" | capdag run '[in -> sentiment-tagger -> out]' -
 ```
