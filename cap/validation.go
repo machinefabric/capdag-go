@@ -20,7 +20,6 @@ type ValidationError struct {
 	ExpectedType string
 	ActualType   string
 	ActualValue  interface{}
-	Rule         string
 	// MediaUrn is the media URN a reference error is about
 	// (UnresolvableMediaUrn, MediaUrnUnavailable).
 	MediaUrn string
@@ -73,8 +72,8 @@ func NewUnknownArgumentError(capUrn, argumentName string) *ValidationError {
 type MediaDefRefusalKind string
 
 const (
-	// RefusedBySchema: the value does not match the definition's JSON schema
-	// (its own, or its profile's).
+	// RefusedBySchema: the value does not match the definition's own JSON
+	// schema.
 	RefusedBySchema MediaDefRefusalKind = "schema"
 	// RefusedByRule: the value breaks one of the definition's validation
 	// rules.
@@ -212,29 +211,6 @@ func SchemaViolations(schema interface{}, value interface{}) []string {
 		errs = append(errs, fmt.Sprintf("%s: %s", e.Field(), e.String()))
 	}
 	return errs
-}
-
-// NewMediaValidationFailedError creates an error for media validation failures
-func NewMediaValidationFailedError(capUrn, argumentName, rule string, actualValue interface{}) *ValidationError {
-	return &ValidationError{
-		Type:         "MediaValidationFailed",
-		CapUrn:       capUrn,
-		ArgumentName: argumentName,
-		Rule:         rule,
-		ActualValue:  actualValue,
-		Message:      fmt.Sprintf("Cap '%s' argument '%s' failed validation rule '%s' with value: %v", capUrn, argumentName, rule, actualValue),
-	}
-}
-
-// NewOutputValidationFailedError creates an error for output validation failures
-func NewOutputValidationFailedError(capUrn, rule string, actualValue interface{}) *ValidationError {
-	return &ValidationError{
-		Type:        "OutputValidationFailed",
-		CapUrn:      capUrn,
-		Rule:        rule,
-		ActualValue: actualValue,
-		Message:     fmt.Sprintf("Cap '%s' output failed validation rule '%s' with value: %v", capUrn, rule, actualValue),
-	}
 }
 
 // NewSchemaValidationFailedError creates an error for schema validation failures
