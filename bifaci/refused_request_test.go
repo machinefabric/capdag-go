@@ -3,6 +3,7 @@ package bifaci
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -42,8 +43,9 @@ func (w *slowWire) frames(t *testing.T, rid MessageId) []Frame {
 }
 
 // answerInFull runs the runtime over a host's whole conversation — the
-// handshake, the policy, then `frames` — and writes its answers to `wire`. The runtime has stopped and every handler has returned by then, so
-// nothing is left to be written.
+// handshake, the policy, then `frames` — and writes its answers to `wire`.
+// The runtime has stopped and every handler has returned by then, so nothing
+// is left to be written.
 func answerInFull(t *testing.T, runtime *CartridgeRuntime, wire *slowWire, frames ...*Frame) {
 	t.Helper()
 	var host bytes.Buffer
@@ -134,6 +136,67 @@ func Test7461_a_refused_request_is_answered_only_by_its_refusal(t *testing.T) {
 			})
 			assert.Equal(t, 0, countOf(answered, FrameTypeErr))
 			assert.Equal(t, 1, countOf(answered, FrameTypeEnd))
+		})
+	}
+}
+
+// TEST7462: a refused request's handler never waits for credit the host will
+// not grant (L13). One already waiting when the refusal comes, and one that
+// writes for the first time after it, are each told the request is over, so
+// the handler returns while the host is still connected.
+func Test7462_a_refused_requests_handler_never_waits_for_credit(t *testing.T) {
+	const capUrn = `cap:in="media:enc=utf8";stream-refused;out="media:enc=utf8"`
+	const window = 2
+	for _, writesFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("writing before the refusal=%v", writesFirst), func(t *testing.T) {
+			runtime, err := NewCartridgeRuntimeWithManifest(definedCaps(capUrn))
+			require.NoError(t, err)
+			wire := &slowWire{}
+			rid := NewMessageIdRandom()
+			returned := make(chan error, 1)
+			runtime.Register(capUrn, func(input <-chan Frame, emitter StreamEmitter, _ PeerInvoker) error {
+				if !writesFirst {
+					for range input {
+					}
+				}
+				var err error
+				for item := 0; item <= window && err == nil; item++ {
+					err = emitter.EmitListItem(item)
+				}
+				returned <- err
+				return err
+			})
+
+			hostIn, host := io.Pipe()
+			stopped := make(chan error, 1)
+			go func() { stopped <- runtime.runCBORModeIO(hostIn, wire) }()
+			writer := NewFrameWriter(host)
+			send := func(frames ...*Frame) {
+				for _, frame := range frames {
+					require.NoError(t, writer.WriteFrame(frame))
+				}
+			}
+			send(NewHello(DefaultMaxFrame, DefaultMaxChunk, DefaultMaxReorderBuffer, window),
+				NewPolicyFrame(HostPolicy{Network: NetworkPolicyFull}),
+				NewReq(rid, capUrn, []byte{}, "application/cbor"))
+			if writesFirst {
+				require.Eventually(t, func() bool {
+					return countOf(wire.frames(t, rid), FrameTypeChunk) == window
+				}, 5*time.Second, 5*time.Millisecond, "the handler spends its window")
+			}
+			arg := NewStreamStart(rid, "arg0", "media:enc=utf8", nil)
+			send(arg.ForOutput("media:enc=utf8;kept"))
+
+			select {
+			case err := <-returned:
+				var closed *CreditClosed
+				require.ErrorAs(t, err, &closed)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the refused request's handler still waits for credit")
+			}
+			require.NoError(t, host.Close())
+			require.NoError(t, <-stopped)
+			assert.Equal(t, 1, countOf(wire.frames(t, rid), FrameTypeErr), "the refusal is the only ERR")
 		})
 	}
 }

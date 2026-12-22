@@ -1485,13 +1485,22 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 	pendingIncoming := make(map[string]*pendingIncomingRequest)
 	pendingIncomingMu := &sync.Mutex{}
 
+	// creditRouter routes inbound CREDIT frames (grants from the host for our
+	// OUTGOING response/peer-argument streams) to the CreditGate registered
+	// for that stream. Gates register when an emitter starts a credited
+	// stream (protocol v4, L9); CloseRequest releases waiters once the
+	// request is refused or cancelled or its handler finishes, so a
+	// credit-blocked sender never hangs (L13).
+	creditRouter := NewCreditRouter()
+
 	// abortRequest refuses an in-flight request: every refusal of a request
 	// whose handler is dispatched goes through here. The refusal's ERR is
 	// written first, on the request's own flow (its routing id included), which
 	// ends that flow: the writer gate then suppresses whatever the handler
 	// writes. Only then does its input close, so the handler, which sees its
 	// frames stop before END and returns, can never answer before the refusal
-	// or beside it. The caller holds pendingIncomingMu.
+	// or beside it, and its credit waiters are released, since the host grants
+	// an ended request nothing more (L13). The caller holds pendingIncomingMu.
 	abortRequest := func(rid MessageId, routingId *MessageId, req *pendingIncomingRequest, code, message string) {
 		delete(pendingIncoming, rid.ToString())
 		errFrame := NewErr(rid, code, AttributionClassInternal, message, nil)
@@ -1502,6 +1511,7 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 		if req != nil && req.frames != nil {
 			req.frames.Close()
 		}
+		creditRouter.CloseRequest(rid, code)
 	}
 
 	// refuseIncoming is abortRequest for a frame not yet known to belong to an
@@ -1516,13 +1526,6 @@ func (pr *CartridgeRuntime) runCBORModeIO(in io.Reader, out io.Writer) error {
 		abortRequest(rid, req.routingId, req, code, message)
 		return true
 	}
-
-	// creditRouter routes inbound CREDIT frames (grants from the host for our
-	// OUTGOING response/peer-argument streams) to the CreditGate registered
-	// for that stream. Gates register when an emitter starts a credited
-	// stream (protocol v4, L9); closeRequest below releases waiters once a
-	// handler finishes so a credit-blocked sender never hangs (L13).
-	creditRouter := NewCreditRouter()
 
 	// Track active handler goroutines for cleanup
 	var activeHandlers sync.WaitGroup
@@ -3356,7 +3359,16 @@ func (e *threadSafeEmitter) ensureStreamStarted(isSequence bool) error {
 		startFrame.ForOutput(*e.output)
 	}
 	startFrame.RoutingId = e.routingId
-	return e.writer.WriteFrame(startFrame)
+	if err := e.writer.WriteFrame(startFrame); err != nil {
+		return err
+	}
+	// A request refused before this stream started had its credit released
+	// before this gate was registered: the gate is closed here, or its sender
+	// would wait for grants an ended request never gets (L13).
+	if e.creditGate != nil && e.writer.terminated.Contains(FlowKeyFromFrame(startFrame)) {
+		e.creditGate.Close("request already ended")
+	}
+	return nil
 }
 
 // requestOutputs returns the outputs of the request this stream belongs to.
