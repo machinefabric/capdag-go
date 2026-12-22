@@ -300,9 +300,15 @@ func entryCandidatesDescription(projectDir string) string {
 	if err != nil {
 		return "the entry of each supported language"
 	}
+	return entryCandidates(name, bifaci.ExecutableSuffix())
+}
+
+// entryCandidates is each language's entry for a project named `name`, spelled
+// as it is looked for where a compiled program ends in `suffix`.
+func entryCandidates(name, suffix string) string {
 	parts := make([]string, 0, len(StubLanguages))
 	for i := range StubLanguages {
-		parts = append(parts, fmt.Sprintf("%s (%s)", Entry(&StubLanguages[i], name), StubLanguages[i].Display))
+		parts = append(parts, fmt.Sprintf("%s (%s)", entrySpelled(&StubLanguages[i], name, suffix), StubLanguages[i].Display))
 	}
 	return strings.Join(parts, ", ")
 }

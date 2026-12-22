@@ -527,6 +527,21 @@ func Test7157_dev_install_rejects_published_manifest(t *testing.T) {
 	}
 }
 
+// TEST7456: the entries a refusal names are the files that are looked for. On
+// Windows a compiled entry is `<name>.exe`: naming `<name>` there sent a
+// developer to a file that was in the folder all along. A script's entry is the
+// same everywhere.
+func Test7456_the_entries_named_on_windows_are_the_exe_files_looked_for(t *testing.T) {
+	for suffix, want := range map[string]string{
+		".exe": "cartridge.py (Python), target/release/tagger.exe (Rust), tagger.exe (Go), .build/release/tagger.exe (Swift)",
+		"":     "cartridge.py (Python), target/release/tagger (Rust), tagger (Go), .build/release/tagger (Swift)",
+	} {
+		if named := entryCandidates("tagger", suffix); named != want {
+			t.Fatalf("with programs ending in %q the entries named are %s, not %s", suffix, named, want)
+		}
+	}
+}
+
 // TEST7166: a project with no cartridge entry is refused. The error names
 // the project, every entry that would have been taken — each language's,
 // under the project's name — and the command that makes a project.
@@ -553,8 +568,9 @@ func Test7166_a_project_with_no_entry_is_refused_naming_each_entry_and_dev_new(t
 	}
 	for i := range StubLanguages {
 		language := &StubLanguages[i]
-		if !strings.Contains(text, Entry(language, "tagger")) {
-			t.Fatalf("%s's entry is not named: %s", language.Display, text)
+		named := EntryFile(language, "tagger") + " (" + language.Display + ")"
+		if !strings.Contains(text, named) {
+			t.Fatalf("%s is not named: %s", named, text)
 		}
 	}
 	if !strings.Contains(text, "`capdag dev new`") {

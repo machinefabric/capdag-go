@@ -20,11 +20,16 @@ import (
 // on Windows, so a project that had built perfectly reported that it had no
 // entry at all.
 func EntryFile(language *StubLanguage, name string) string {
+	return entrySpelled(language, name, bifaci.ExecutableSuffix())
+}
+
+// entrySpelled is the same entry, where a compiled one ends in `suffix`.
+func entrySpelled(language *StubLanguage, name, suffix string) string {
 	entry := Entry(language, name)
 	if filepath.Ext(entry) != "" {
 		return entry
 	}
-	return entry + bifaci.ExecutableSuffix()
+	return entry + suffix
 }
 
 // Command runs a cartridge entry with `arguments`, under `interpreter` when it
