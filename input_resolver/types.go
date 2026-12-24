@@ -170,7 +170,17 @@ const (
 	// of the extension's kinds, and this join has a shape that is no file
 	// type, so no plan begins on it: the extension names no source.
 	InputErrNamesNoSource InputResolverErrorKind = iota
+	// InputErrNotInspected: a cartridge owning one of the file's candidates
+	// was asked what it is and failed, so nothing was decided.
+	InputErrNotInspected InputResolverErrorKind = iota
 )
+
+// InspectionFailure is a cartridge asked what a file is that failed: its id,
+// and why.
+type InspectionFailure struct {
+	Cartridge string
+	Reason    string
+}
 
 // InputResolverError is an error that can occur during input resolution.
 type InputResolverError struct {
@@ -185,6 +195,9 @@ type InputResolverError struct {
 	Proven    bool     // for TwoKinds: whether the file's bytes prove both
 	Kinds     []string // for NamesNoSource: the kinds the extension names
 	Join      string   // for NamesNoSource: their join, which is no source
+	// Failures, for NotInspected: each cartridge that failed, in the order
+	// the cartridges were asked.
+	Failures []InspectionFailure
 }
 
 // Error implements the error interface.
@@ -228,6 +241,16 @@ func (e *InputResolverError) Error() string {
 			listed = "one of " + strings.Join(named[:len(named)-1], ", ") + " and " + named[len(named)-1]
 		}
 		return fmt.Sprintf("a .%s file names no source: by its extension alone it is %s, whose join '%s' has a shape that is no file type", e.Extension, listed, e.Join)
+	case InputErrNotInspected:
+		said := fmt.Sprintf("%s could not be inspected", e.Path)
+		for i, failure := range e.Failures {
+			joint := ";"
+			if i == 0 {
+				joint = ":"
+			}
+			said += fmt.Sprintf("%s the cartridge '%s' failed: %s", joint, failure.Cartridge, failure.Reason)
+		}
+		return said
 	default:
 		return fmt.Sprintf("InputResolverError(%d)", int(e.Kind))
 	}
@@ -259,6 +282,11 @@ func InvalidGlobError(pattern, reason string) *InputResolverError {
 // IoError creates an IoError InputResolverError.
 func IoError(path string, cause error) *InputResolverError {
 	return &InputResolverError{Kind: InputErrIo, Path: path, Cause: cause}
+}
+
+// NotInspectedError creates a NotInspected InputResolverError.
+func NotInspectedError(path string, failures []InspectionFailure) *InputResolverError {
+	return &InputResolverError{Kind: InputErrNotInspected, Path: path, Failures: failures}
 }
 
 // InspectionFailedError creates an InspectionFailed InputResolverError.

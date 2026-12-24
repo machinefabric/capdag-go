@@ -260,7 +260,7 @@ func Test415_req_triggers_spawn(t *testing.T) {
 			}
 			assert.Equal(t, FrameTypeErr, frame.FrameType)
 			errCode := frame.ErrorCode()
-			assert.Equal(t, "SPAWN_FAILED", errCode, "spawn of nonexistent binary must fail")
+			assert.Equal(t, "CARTRIDGE_UNAVAILABLE", errCode, "a cartridge that cannot be started is unavailable")
 			break
 		}
 
@@ -363,10 +363,11 @@ func Test1962_a_changed_bundled_cartridge_is_refused_when_started(t *testing.T) 
 		require.NoError(t, err)
 		return hash
 	})
-	assert.Equal(t, "SPAWN_FAILED", code, "an unchanged cartridge must pass the check and be started")
+	assert.Equal(t, "CARTRIDGE_UNAVAILABLE", code, "an unchanged cartridge must pass the check and be started")
 	assert.NotContains(t, said, "was changed", "an unchanged cartridge must pass the check")
 	assert.Contains(t, said, "failed to start cartridge", "an unchanged cartridge must be started")
-	assert.Nil(t, record.AttachmentError, "a cartridge that passed the check carries no refusal")
+	require.NotNil(t, record.AttachmentError, "a cartridge that could not be started carries why")
+	assert.Equal(t, CartridgeAttachmentErrorKindEntryPointMissing, record.AttachmentError.Kind, "it passed the check, and was not refused")
 }
 
 // TEST416: Attach cartridge performs HELLO handshake, extracts manifest, updates capabilities

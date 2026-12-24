@@ -2135,6 +2135,14 @@ func deferredIdentityNotify(capURNs []string) []byte {
 // replies ERR (probe fails → master stays unhealthy, caps held back).
 func serveDeferredIdentity(t *testing.T, reader *FrameReader, writer *FrameWriter, capURNs []string, succeed bool) {
 	t.Helper()
+	serveDeferredIdentityAfter(t, reader, writer, capURNs, succeed, 0)
+}
+
+// serveDeferredIdentityAfter is serveDeferredIdentity whose echo comes
+// `starting` after the probe has arrived, as from a host whose cartridge
+// takes that long to start.
+func serveDeferredIdentityAfter(t *testing.T, reader *FrameReader, writer *FrameWriter, capURNs []string, succeed bool, starting time.Duration) {
+	t.Helper()
 
 	// 1. Empty initial RelayNotify — construction skips the probe.
 	empty, _ := json.Marshal(map[string]interface{}{"installed_cartridges": []interface{}{}})
@@ -2179,6 +2187,7 @@ func serveDeferredIdentity(t *testing.T, reader *FrameReader, writer *FrameWrite
 			if probeRid == nil {
 				return
 			}
+			time.Sleep(starting)
 			rid := *probeRid
 			streamID := "identity-echo"
 			ss := NewStreamStart(rid, streamID, "media:", nil)
@@ -2308,6 +2317,53 @@ func Test0135_runtime_identity_probe_success_makes_caps_routable(t *testing.T) {
 	if healthy, _ := masterHealthAndError(sw, 0); !healthy {
 		t.Fatalf("master must be marked healthy after a successful runtime identity probe")
 	}
+}
+
+// TEST1715: a runtime identity probe whose answer comes after longer than the
+// probe's answer alone is given, as when its host starts the cartridge to
+// answer it, passes: the probe waits as long as a host gives a start, and
+// the master's caps become routable.
+func Test1715_an_identity_probe_waits_for_its_cartridge_to_start(t *testing.T) {
+	engineRead, slaveWrite := createSocketPair(t)
+	slaveRead, engineWrite := createSocketPair(t)
+	const starting = 12 * time.Second
+
+	go func() {
+		reader := NewFrameReader(slaveRead)
+		writer := NewFrameWriter(slaveWrite)
+		serveDeferredIdentityAfter(t, reader, writer, []string{
+			testCapIdentity,
+			`cap:in="media:void";test;out="media:void"`,
+		}, true, starting)
+	}()
+
+	sw, err := NewRelaySwitch([]SocketPair{
+		{ID: "test-master-0", Read: engineRead, Write: engineWrite},
+	}, HostPolicy{Network: NetworkPolicyFull})
+	if err != nil {
+		t.Fatalf("construction must succeed for empty-cap initial notify: %v", err)
+	}
+	sw.StartBackgroundPump()
+
+	deadline := time.Now().Add(starting + 15*time.Second)
+	for time.Now().Before(deadline) {
+		sw.mu.Lock()
+		idx, ferr := sw.findMasterForCap(parsedCap(`cap:in="media:void";test;out="media:void"`), nil)
+		sw.mu.Unlock()
+		if ferr == nil && idx == 0 {
+			return
+		}
+		if healthy, hasErr := masterHealthAndError(sw, 0); !healthy && hasErr {
+			sw.mu.Lock()
+			lastErr := sw.masters[0].lastError
+			sw.mu.Unlock()
+			if lastErr != nil && !strings.Contains(*lastErr, "pending") {
+				t.Fatalf("the probe gave up on a cartridge that was starting: %s", *lastErr)
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("the master's caps never became routable")
 }
 
 // TEST1897: the installed-cartridge INVENTORY is NOT health-filtered. A

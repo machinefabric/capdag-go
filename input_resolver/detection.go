@@ -45,6 +45,7 @@ package input_resolver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -472,14 +473,18 @@ func readPrefix(path string) (uint64, []byte, error) {
 }
 
 // consult asks every cartridge whose adapter covers a candidate what the file
-// is. A cartridge that declines, or fails, claims nothing; its domain stays
-// covered, so its candidates fall.
-func consult(ctx context.Context, path string, candidates []fileMediaCandidate, adapters AdapterSource, invoker CartridgeAdapterInvoker) adapterVerdict {
+// is. A cartridge that has nothing to claim gives no answer, and claims
+// nothing. One that fails — its answer an error, or it could not be asked at
+// all — judged nothing, so the file is not inspected: once every owner has
+// been asked, the failures end detection as NotInspected, in the order the
+// cartridges were asked, and no candidate is decided.
+func consult(ctx context.Context, path string, candidates []fileMediaCandidate, adapters AdapterSource, invoker CartridgeAdapterInvoker) (adapterVerdict, error) {
 	urns := make([]*urn.MediaUrn, 0, len(candidates))
 	for _, c := range candidates {
 		urns = append(urns, c.urn)
 	}
 	var verdict adapterVerdict
+	var failures []InspectionFailure
 	asked := make(map[string]bool)
 	for _, match := range adapters.AdaptersFor(urns) {
 		verdict.owners = append(verdict.owners, match.MediaUrn)
@@ -489,9 +494,12 @@ func consult(ctx context.Context, path string, candidates []fileMediaCandidate, 
 		asked[match.CartridgeID] = true
 		claims, err := invoker.InvokeAdapterSelection(ctx, match.CartridgeID, path)
 		if err != nil {
-			fmt.Fprintf(os.Stderr,
-				"[ERROR] the content inspection of cartridge '%s' (adapter '%s') failed for %s: %v\n",
-				match.CartridgeID, match.MediaUrn.String(), path, err)
+			reason := err.Error()
+			var resolverErr *InputResolverError
+			if errors.As(err, &resolverErr) && resolverErr.Kind == InputErrInspectionFailed {
+				reason = resolverErr.Reason
+			}
+			failures = append(failures, InspectionFailure{Cartridge: match.CartridgeID, Reason: reason})
 			continue
 		}
 		for _, claim := range claims {
@@ -505,7 +513,10 @@ func consult(ctx context.Context, path string, candidates []fileMediaCandidate, 
 			verdict.claimed = append(verdict.claimed, u)
 		}
 	}
-	return verdict
+	if len(failures) > 0 {
+		return verdict, NotInspectedError(path, failures)
+	}
+	return verdict, nil
 }
 
 // DetectFileMedia is what a file is, by its extension and its content: the one
@@ -529,7 +540,10 @@ func DetectFileMedia(
 		return nil, err
 	}
 	read := content{bytes: data, whole: uint64(len(data)) == sizeBytes}
-	verdict := consult(ctx, path, candidates, adapters, invoker)
+	verdict, err := consult(ctx, path, candidates, adapters, invoker)
+	if err != nil {
+		return nil, err
+	}
 	survivors, two, err := survivingCandidates(read, candidates, verdict)
 	if err != nil {
 		return nil, InspectionFailedError(path, err.Error())
