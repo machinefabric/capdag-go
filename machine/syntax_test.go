@@ -353,7 +353,7 @@ func Test12832_a_constant_has_one_text(t *testing.T) {
 // TEST7472: a quote that is never closed is refused saying so, and where it
 // was opened, whatever the quote was opening: a constant, a key in one, or a
 // machine reference. Quotes before it that do close, and an escaped quote
-// inside them, do not move it.
+// inside them, do not move it; nor does a fault before it.
 func Test7472_an_unclosed_quote_is_named(t *testing.T) {
 	for _, c := range []struct {
 		input        string
@@ -364,6 +364,7 @@ func Test7472_an_unclosed_quote_is_named(t *testing.T) {
 		{"[a -> f -> b]\n" + `[(k="done", p="say \"hi\" and) -> g -> c]`, 2, 15},
 		{`(a={"k: 1}) -> f -> b`, 1, 5},
 		{`x machine "ref`, 1, 11},
+		{"[a -> -> b]\n" + `[(c="x) -> f -> d]`, 2, 5},
 	} {
 		err := refusedSyntax(t, c.input)
 		assert.Equal(t, ErrParse, err.Kind, c.input)
