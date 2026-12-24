@@ -349,3 +349,56 @@ func Test12832_a_constant_has_one_text(t *testing.T) {
 	_, err = decodeConstant("\"\xff\"")
 	assert.Error(t, err, "bytes that are no text are not read as some other text")
 }
+
+// TEST7472: a quote that is never closed is refused saying so, and where it
+// was opened, whatever the quote was opening: a constant, a key in one, or a
+// machine reference. Quotes before it that do close, and an escaped quote
+// inside them, do not move it.
+func Test7472_an_unclosed_quote_is_named(t *testing.T) {
+	for _, c := range []struct {
+		input        string
+		line, column int
+	}{
+		{`(a="x) -> f -> b`, 1, 4},
+		{`[(image, prompt="Alt text) -> describe -> alt]`, 1, 17},
+		{"[a -> f -> b]\n" + `[(k="done", p="say \"hi\" and) -> g -> c]`, 2, 15},
+		{`(a={"k: 1}) -> f -> b`, 1, 5},
+		{`x machine "ref`, 1, 11},
+	} {
+		err := refusedSyntax(t, c.input)
+		assert.Equal(t, ErrParse, err.Kind, c.input)
+		assert.Equal(t, fmt.Sprintf("parse error: the quote opened at line %d, column %d is not closed", c.line, c.column), err.Message, c.input)
+	}
+}
+
+// TEST7473: a quoted value is a JSON string, which holds no raw control
+// character, so one holding a line break is refused saying so, where the
+// quote opened, and how the break is written; so is a tab, and any other
+// control character, whatever the value is: a constant, a key in one, a
+// machine reference. A line break between tokens is no fault.
+func Test7473_a_raw_line_break_in_a_quoted_value_is_named(t *testing.T) {
+	holds := func(line, column int, held, escape string) string {
+		return fmt.Sprintf("parse error: the quoted value opened at line %d, column %d holds %s, which a quoted value writes as %s", line, column, held, escape)
+	}
+	for _, c := range []struct{ input, message string }{
+		{"[photo -> jpeg2png -> image]\n[(image, prompt=\"Alt text\nin one sentence\") -> describe -> alt]", holds(2, 17, "a line break", `\n`)},
+		{"(a=\"x\r\ny\") -> f -> b", holds(1, 4, "a line break", `\n`)},
+		{"(a=\"x\ry\") -> f -> b", holds(1, 4, "a line break", `\n`)},
+		{"(a=\"x\ty\") -> f -> b", holds(1, 4, "a tab", `\t`)},
+		{"(a=\"x\x01y\") -> f -> b", holds(1, 4, "the control character U+0001", `\u0001`)},
+		{"(a={\"k\nx\": 1}) -> f -> b", holds(1, 5, "a line break", `\n`)},
+		{"x machine \"a\nb\"", holds(1, 11, "a line break", `\n`)},
+	} {
+		err := refusedSyntax(t, c.input)
+		assert.Equal(t, ErrParse, err.Kind, c.input)
+		assert.Equal(t, c.message, err.Message, c.input)
+	}
+	assert.Equal(t, []part{named("a", `="x"`), named("b", `="y"`)}, membersOf(oneWiring(t, "(a=\n\"x\",\n b=\"y\"\n) -> f -> c")))
+}
+
+// TEST7474: a line break in a quoted value is written `\n`, and the value
+// holds the break.
+func Test7474_an_escaped_line_break_is_kept(t *testing.T) {
+	w := oneWiring(t, `[(image, prompt="Alt text\nin one sentence") -> describe -> alt]`)
+	assert.Equal(t, "Alt text\nin one sentence", w.sources[1].constant)
+}
