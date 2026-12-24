@@ -221,10 +221,10 @@ func Test7491AHandlerReadingAFeedWholeDoesNotOutliveStdin(t *testing.T) {
 	closeStdinAndExpectExit(t, child, stdin)
 }
 
-// TEST12901: a cartridge whose handler is writing output its host grants no
+// TEST12926: a cartridge whose handler is writing output its host grants no
 // more credit for exits within 3 s of its stdin closing, with status 0: the
 // writer waiting for credit is released and the handler returns.
-func Test12901AHandlerWaitingForCreditDoesNotOutliveStdin(t *testing.T) {
+func Test12926AHandlerWaitingForCreditDoesNotOutliveStdin(t *testing.T) {
 	child, stdin, stdout, reader, writer := startLifecycleCartridge(t)
 	rid := NewMessageIdRandom()
 	seq := NewSeqAssigner()
