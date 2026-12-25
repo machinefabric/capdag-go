@@ -29,6 +29,8 @@ github.com/machinefabric/lungo-go v1.131.83 h1:jeobQ/ikvSh5L+LYSxd82VMsUVZBNpH7H
 github.com/machinefabric/lungo-go v1.131.83/go.mod h1:EZTrYKKV/3wnLyP7O6jemA3923OcazLAZlVUGFUw5Uk=
 github.com/machinefabric/lungo-go v1.132.0 h1:wj6Drs13LZSEWZa/J+l0jlD8JC6cj6X4GFTjCqfj5U0=
 github.com/machinefabric/lungo-go v1.132.0/go.mod h1:EZTrYKKV/3wnLyP7O6jemA3923OcazLAZlVUGFUw5Uk=
+github.com/machinefabric/lungo-go v1.138.192 h1:M96E/u6FtnfM12oJ8KJaDXIBuembPJvDU8fwE4GeCZc=
+github.com/machinefabric/lungo-go v1.138.192/go.mod h1:EZTrYKKV/3wnLyP7O6jemA3923OcazLAZlVUGFUw5Uk=
 github.com/machinefabric/lungo-go v1.77.3244 h1:/tzLktiPtsFAKsL5MG+j3w2EtN2a/qO4XwVAKL4cGUY=
 github.com/machinefabric/lungo-go v1.77.3244/go.mod h1:arO3X8HvgzGSjh0Re35PsKpCjy58jc7g14i48vQvYEI=
 github.com/machinefabric/lungo-go v1.78.3254 h1:xWNXyACQfTjshQgd5R7/FLzNEnmLGMF3tzAP9Ejc6LQ=
