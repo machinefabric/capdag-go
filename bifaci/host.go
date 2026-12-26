@@ -2266,7 +2266,9 @@ func (h *CartridgeHost) spawnCartridgeLocked(cartridgeIdx int) error {
 		return fmt.Errorf("failed to create stderr pipe: %w", err)
 	}
 
-	if err := cmd.Start(); err != nil {
+	// In a process group of its own, and ended with this process however it
+	// ends (StartCartridge).
+	if err := StartCartridge(cmd); err != nil {
 		msg := fmt.Sprintf("failed to start cartridge: %v", err)
 		cartridge.recordAttachmentError(CartridgeAttachmentErrorKindEntryPointMissing, msg)
 		return errors.New(msg)

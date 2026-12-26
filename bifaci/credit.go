@@ -324,6 +324,21 @@ func (r *CreditRouter) CloseRequest(rid MessageId, reason string) {
 	}
 }
 
+// CloseAll removes and closes every gate: nothing more will grant credit
+// (the host has gone). Every waiter is released with CreditClosed.
+func (r *CreditRouter) CloseAll(reason string) {
+	r.mu.Lock()
+	toClose := make([]*CreditGate, 0, len(r.gates))
+	for key, gate := range r.gates {
+		toClose = append(toClose, gate)
+		delete(r.gates, key)
+	}
+	r.mu.Unlock()
+	for _, gate := range toClose {
+		gate.Close(reason)
+	}
+}
+
 // Grant delivers a CREDIT frame's grant to the matching gate. Returns false
 // when no gate matches (request finished or the sender is not
 // credit-registered) — a correct no-op, since grants only unblock.
