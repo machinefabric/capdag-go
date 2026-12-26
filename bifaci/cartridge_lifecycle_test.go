@@ -178,7 +178,7 @@ func endProcess(pid int) {
 // TEST7492: a cartridge whose host is killed ends within 5 s, though its stdin
 // is held open: by the parent-death signal on Linux, the watch of its host on
 // macOS, and the job object on Windows.
-func Test7492ACartridgeEndsWhenItsHostIsKilled(t *testing.T) {
+func Test7492_ACartridgeEndsWhenItsHostIsKilled(t *testing.T) {
 	host, _, pids := startLifecycleHost(t, "host-killed")
 	cartridge, holder := pids[0], pids[1]
 	// Its runtime is watching by now: the watch starts before its handshake.
@@ -197,7 +197,7 @@ func Test7492ACartridgeEndsWhenItsHostIsKilled(t *testing.T) {
 // TEST7491: a cartridge whose handler reads its input whole while the host
 // streams a feed into it, with no end, exits within 3 s of its stdin closing,
 // with status 0: the handler's input ends and it returns.
-func Test7491AHandlerReadingAFeedWholeDoesNotOutliveStdin(t *testing.T) {
+func Test7491_AHandlerReadingAFeedWholeDoesNotOutliveStdin(t *testing.T) {
 	child, stdin, stdout, _, writer := startLifecycleCartridge(t)
 
 	rid := NewMessageIdRandom()
@@ -224,7 +224,7 @@ func Test7491AHandlerReadingAFeedWholeDoesNotOutliveStdin(t *testing.T) {
 // TEST12926: a cartridge whose handler is writing output its host grants no
 // more credit for exits within 3 s of its stdin closing, with status 0: the
 // writer waiting for credit is released and the handler returns.
-func Test12926AHandlerWaitingForCreditDoesNotOutliveStdin(t *testing.T) {
+func Test12926_AHandlerWaitingForCreditDoesNotOutliveStdin(t *testing.T) {
 	child, stdin, stdout, reader, writer := startLifecycleCartridge(t)
 	rid := NewMessageIdRandom()
 	seq := NewSeqAssigner()

@@ -2,7 +2,7 @@
 
 Generated from the test catalogue. Edit the tests, not this file.
 
-1560 tests: 1532 numbered, 28 unnumbered.
+1560 tests: 1536 numbered, 24 unnumbered.
 
 ## Numbered
 
@@ -1404,6 +1404,9 @@ Generated from the test catalogue. Edit the tests, not this file.
 | TEST7474 | capdag/capdag-go | go | `Test7474_an_escaped_line_break_is_kept` | machine/syntax_test.go:402 | TEST7474: a line break in a quoted value is written `\n`, and the value holds the break. |
 | TEST7475 | capdag/capdag-go | go | `Test7475_a_refused_request_is_answered_only_by_its_refusal` | bifaci/refused_request_test.go:67 | TEST7475: a refused request is answered with exactly one frame, the refusal's ERR, carrying the request's routing id; its handler, whose input ends short of END only once that ERR is written, writes nothing, whether or not the request was routed. A stream that names an output, one started twice, one with no media URN and a corrupted chunk are each refused. A stream started after END is not: the request was complete, and its handler's answer stands as its only one. |
 | TEST7476 | capdag/capdag-go | go | `Test7476_a_refused_requests_handler_never_waits_for_credit` | bifaci/refused_request_test.go:147 | TEST7476: a refused request's handler never waits for credit the host will not grant (L13). One already waiting when the refusal comes, and one that writes for the first time after it, are each told the request is over, so the handler returns while the host is still connected. |
+| TEST7490 | capdag/capdag-go | go | `Test7490_AnInterruptToTheHostsGroupDoesNotReachItsCartridge` | bifaci/cartridge_lifecycle_posix_test.go:37 | TEST7490: a terminal's interrupt goes to its foreground process group, the host's: the host lives through it, and so does its cartridge, which is in a group of its own and is not sent it. |
+| TEST7491 | capdag/capdag-go | go | `Test7491_AHandlerReadingAFeedWholeDoesNotOutliveStdin` | bifaci/cartridge_lifecycle_test.go:200 | TEST7491: a cartridge whose handler reads its input whole while the host streams a feed into it, with no end, exits within 3 s of its stdin closing, with status 0: the handler's input ends and it returns. |
+| TEST7492 | capdag/capdag-go | go | `Test7492_ACartridgeEndsWhenItsHostIsKilled` | bifaci/cartridge_lifecycle_test.go:181 | TEST7492: a cartridge whose host is killed ends within 5 s, though its stdin is held open: by the parent-death signal on Linux, the watch of its host on macOS, and the job object on Windows. |
 | TEST8064 | capdag/capdag-go | go | `Test8064_sequence_consumer_never_follows_foreach_directly` | planner/live_cap_fab_test.go:407 | TEST8064: a sequence-consuming cap is reached directly from sequence data, never through a dangling ForEach boundary. A ForEach followed by a SCALAR cap stays legal — that is the map half of the ordinary map-then-fold plan — so the invariant is about what may follow the boundary, not about ForEach appearing. |
 | TEST8065 | capdag/capdag-go | go | `Test8065_SequenceShapeUsesMainInputIdentityNotArgumentOrder` | cap/definition_test.go:1068 | TEST8065: cardinality follows the declared main input even when another stdin-capable argument appears first. |
 | TEST8066 | capdag/capdag-go | go | `Test8066_VoidInputSequenceShapeIsScalarWithoutArguments` | cap/definition_test.go:1096 | TEST8066: a void-input cap has scalar input cardinality without inventing an arg. |
@@ -1530,6 +1533,7 @@ Generated from the test catalogue. Edit the tests, not this file.
 | TEST12921 | capdag/capdag-go | go | `Test12921_a_stored_charter_holds_its_folder_to_its_slug` | bifaci/charter_test.go:223 | TEST12921: a stored charter proves its folder only under its own slug: a folder renamed after install is refused, though the charter reads. |
 | TEST12922 | capdag/capdag-go | go | `Test12922_registry_folders_are_found_by_their_charters` | bifaci/charter_test.go:241 | TEST12922: a registry folder is opened through its charter, and found by its anchor — never by its name. `dev` is the one folder with no charter. |
 | TEST12923 | capdag/capdag-go | go | `Test12923_a_registry_folder_is_proven_by_its_charter_not_its_name` | bifaci/cartridge_discovery_test.go:275 | TEST12923: a registry folder is what its stored charter proves, never what its name says. The same cartridge, recording the same anchor, is misplaced in a folder with no charter and in a folder whose charter is stored under another name; it reaches its probe only in the folder its charter names. |
+| TEST12926 | capdag/capdag-go | go | `Test12926_AHandlerWaitingForCreditDoesNotOutliveStdin` | bifaci/cartridge_lifecycle_test.go:227 | TEST12926: a cartridge whose handler is writing output its host grants no more credit for exits within 3 s of its stdin closing, with status 0: the writer waiting for credit is released and the handler returns. |
 | TEST13005 | capdag/capdag-go | go | `Test13005_a_cartridge_registry_is_read_through_its_charter` | bifaci/cartridge_repo_fetch_test.go:159 | TEST13005: a cartridge registry is read through its charter. The manifest is fetched from the location the charter names, and the charter is kept by anchor. An anchor with no charter is no registry; a manifest that names another registry, or another fabric than its charter, is refused — nothing of it is ingested. |
 | TEST13010 | capdag/capdag-go | go | `Test13010_a_slug_is_one_registrys` | bifaci/cartridge_repo_fetch_test.go:193 | TEST13010: a slug is one registry's. A second anchor whose charter names a slug another registry already holds is refused at its charter and is never given that registry's folder; the registry that holds the slug syncs again under its own charter. |
 | TEST13210 | capdag/capdag-go | go | `Test13210_a_cartridge_that_exits_mid_frame_is_reported_with_its_read_error_and_exit_code` | bifaci/death_test.go:158 | TEST13210: a cartridge that writes part of a frame and exits is reported with the read error the host saw and the code it exited with — not only as having died, and never as still running. |
@@ -1545,10 +1549,6 @@ Generated from the test catalogue. Edit the tests, not this file.
 
 | Repository | Language | Test | Location |
 |---|---|---|---|
-| capdag/capdag-go | go | `Test7490AnInterruptToTheHostsGroupDoesNotReachItsCartridge` | bifaci/cartridge_lifecycle_posix_test.go:37 |
-| capdag/capdag-go | go | `Test7492ACartridgeEndsWhenItsHostIsKilled` | bifaci/cartridge_lifecycle_test.go:181 |
-| capdag/capdag-go | go | `Test7491AHandlerReadingAFeedWholeDoesNotOutliveStdin` | bifaci/cartridge_lifecycle_test.go:200 |
-| capdag/capdag-go | go | `Test12926AHandlerWaitingForCreditDoesNotOutliveStdin` | bifaci/cartridge_lifecycle_test.go:227 |
 | capdag/capdag-go | go | `TestPeerInvokerArgStreamsAreCredited` | bifaci/cartridge_runtime_test.go:4559 |
 | capdag/capdag-go | go | `TestPoolCapacityQueuesRequestsBeyondLimit` | bifaci/cartridge_runtime_test.go:5250 |
 | capdag/capdag-go | go | `TestOutputStreamFinishSetsEndFinalProgress` | bifaci/cartridge_runtime_test.go:5335 |

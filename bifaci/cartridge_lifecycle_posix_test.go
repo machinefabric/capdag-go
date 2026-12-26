@@ -34,7 +34,7 @@ func processRunning(pid int) bool {
 // TEST7490: a terminal's interrupt goes to its foreground process group, the
 // host's: the host lives through it, and so does its cartridge, which is in a
 // group of its own and is not sent it.
-func Test7490AnInterruptToTheHostsGroupDoesNotReachItsCartridge(t *testing.T) {
+func Test7490_AnInterruptToTheHostsGroupDoesNotReachItsCartridge(t *testing.T) {
 	host, hostStdin, pids := startLifecycleHost(t, "host-interrupted")
 	cartridge := pids[0]
 	require.NoError(t, syscall.Kill(-host.Process.Pid, syscall.SIGINT), "the interrupt is sent to the host's group")
