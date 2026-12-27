@@ -1152,6 +1152,14 @@ func equalStringSetsCap(a, b []string) bool {
 	return true
 }
 
+// TakesInstruction says whether the cap's main input is an instruction and not a
+// text to work on (metadata main_input, whose one value is "instruction"): text
+// generated from a prompt. The planner takes no such cap as a step by itself; a
+// machine that names it runs it. A cap that says nothing works on what it is given.
+func (c *Cap) TakesInstruction() bool {
+	return c.Metadata["main_input"] == "instruction"
+}
+
 // Equals checks if this cap is equal to another
 func (c *Cap) Equals(other *Cap) bool {
 	if other == nil {

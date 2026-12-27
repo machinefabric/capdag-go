@@ -44,6 +44,45 @@ type LiveMachinePlanEdge struct {
 	OutputUrn *urn.MediaUrn
 }
 
+// routeStep is the edge as the proved model reads a step of a route; false for a
+// Collect, which the model does not hold and no search synthesizes.
+func (e *LiveMachinePlanEdge) routeStep() (urn.RouteStep, bool) {
+	switch e.Type {
+	case EdgeTypeCap:
+		return urn.CapRouteStep(e.CapUrnVal, e.ToSpec, e.InputIsSequence, e.OutputIsSequence), true
+	case EdgeTypeForEach:
+		return urn.ForEachRouteStep(), true
+	default:
+		return urn.RouteStep{}, false
+	}
+}
+
+// reachesAnother says whether the edge reaches a type other than the one in hand:
+// a join of one value is no step, and a step that gives back the type and count in
+// hand reaches nothing else. arrivesSequence says whether the route so far arrives
+// with a sequence.
+func (e *LiveMachinePlanEdge) reachesAnother(here *urn.MediaUrn, isSequence, arrivesSequence bool) bool {
+	step, ok := e.routeStep()
+	return !ok || urn.StepReaches(isSequence, !isSequence && !arrivesSequence, here, step)
+}
+
+// arrivesAsSequenceAfter says whether a route arrives with a sequence after this
+// edge, given whether it did before: a sequence-taking cap folds what came before,
+// and a cap that takes one value inside a ForEach runs per item.
+func (e *LiveMachinePlanEdge) arrivesAsSequenceAfter(before bool) bool {
+	switch e.Type {
+	case EdgeTypeCap:
+		if !before || e.InputIsSequence {
+			return e.OutputIsSequence
+		}
+		return true
+	case EdgeTypeCollect:
+		return true
+	default:
+		return before
+	}
+}
+
 // Title returns a human-readable title for this edge.
 func (e *LiveMachinePlanEdge) Title() string {
 	switch e.Type {
@@ -925,6 +964,11 @@ func (g *LiveCapFab) AddCap(c *cap.Cap) {
 	if c.IsAbstract {
 		return
 	}
+	// Nor is a cap whose main input is an instruction: nothing in a text's type
+	// tells a prompt from a report. A machine that names it runs it.
+	if c.TakesInstruction() {
+		return
+	}
 
 	inSpecStr := c.Urn.InSpec()
 	outSpecStr := c.Urn.OutSpec()
@@ -1079,15 +1123,19 @@ func (g *LiveCapFab) GetReachableTargets(source *urn.MediaUrn, isSequence bool, 
 		return nil, err
 	}
 	type visitKey struct {
-		canonical      string
-		isSequence     bool
-		pendingForEach bool
+		canonical       string
+		isSequence      bool
+		pendingForEach  bool
+		arrivesSequence bool
 	}
 	type queueItem struct {
 		urn            *urn.MediaUrn
 		isSequence     bool
 		pendingForEach bool
-		depth          int
+		// arrivesSequence says whether the route so far arrives with a sequence: a
+		// value is alone when it is no sequence and no item of a map.
+		arrivesSequence bool
+		depth           int
 	}
 
 	visited := make(map[string]*ReachableTargetInfo)
@@ -1100,11 +1148,15 @@ func (g *LiveCapFab) GetReachableTargets(source *urn.MediaUrn, isSequence bool, 
 	// Seed
 	edges, outSeqs := g.getOutgoingEdges(source, isSequence)
 	for i, edge := range edges {
+		if !edge.reachesAnother(source, isSequence, isSequence) {
+			continue
+		}
 		queue = append(queue, queueItem{
-			urn:            edge.ToSpec,
-			isSequence:     outSeqs[i],
-			pendingForEach: edge.Type == EdgeTypeForEach,
-			depth:          1,
+			urn:             edge.ToSpec,
+			isSequence:      outSeqs[i],
+			pendingForEach:  edge.Type == EdgeTypeForEach,
+			arrivesSequence: edge.arrivesAsSequenceAfter(isSequence),
+			depth:           1,
 		})
 	}
 
@@ -1117,9 +1169,10 @@ func (g *LiveCapFab) GetReachableTargets(source *urn.MediaUrn, isSequence bool, 
 		}
 
 		vk := visitKey{
-			canonical:      item.urn.String(),
-			isSequence:     item.isSequence,
-			pendingForEach: item.pendingForEach,
+			canonical:       item.urn.String(),
+			isSequence:      item.isSequence,
+			pendingForEach:  item.pendingForEach,
+			arrivesSequence: item.arrivesSequence,
 		}
 		if visitedNodes[vk] {
 			if !item.pendingForEach {
@@ -1161,11 +1214,15 @@ func (g *LiveCapFab) GetReachableTargets(source *urn.MediaUrn, isSequence bool, 
 			if item.pendingForEach && !canFollowForEach(edge) {
 				continue
 			}
+			if !edge.reachesAnother(item.urn, item.isSequence, item.arrivesSequence) {
+				continue
+			}
 			queue = append(queue, queueItem{
-				urn:            edge.ToSpec,
-				isSequence:     nextOutSeqs[i],
-				pendingForEach: edge.Type == EdgeTypeForEach,
-				depth:          item.depth + 1,
+				urn:             edge.ToSpec,
+				isSequence:      nextOutSeqs[i],
+				pendingForEach:  edge.Type == EdgeTypeForEach,
+				arrivesSequence: edge.arrivesAsSequenceAfter(item.arrivesSequence),
+				depth:           item.depth + 1,
 			})
 		}
 	}
@@ -1321,10 +1378,10 @@ func (g *LiveCapFab) FindPathsToExactTarget(
 			break
 		}
 		visited := make(map[searchState]bool)
-		g.iddfsFind(source, source, target, isSequence, distances, nil, visited, depth, maxPaths, &results)
+		g.iddfsFind(source, isSequence, source, a, isSequence, distances, nil, visited, depth, maxPaths, &results)
 	}
 
-	return inRouteOrder(target, results), nil
+	return inRouteOrder(target, isSequence, results), nil
 }
 
 // FindPathsStreaming performs iterative deepening DFS and streams events to onEvent.
@@ -1360,7 +1417,7 @@ func (g *LiveCapFab) FindPathsStreaming(
 		visited := make(map[searchState]bool)
 		pathsBefore := len(results)
 
-		g.iddfsFind(source, source, target, isSequence, distances, nil, visited, depth, maxPaths, &results)
+		g.iddfsFind(source, isSequence, source, a, isSequence, distances, nil, visited, depth, maxPaths, &results)
 
 		nodesThisDepth := len(visited)
 		totalNodesExplored += nodesThisDepth
@@ -1374,7 +1431,7 @@ func (g *LiveCapFab) FindPathsStreaming(
 		})
 	}
 
-	results = inRouteOrder(target, results)
+	results = inRouteOrder(target, isSequence, results)
 
 	onEvent(PathFindingEventComplete{
 		TotalPaths:         len(results),
@@ -1391,24 +1448,29 @@ func (g *LiveCapFab) FindPathsStreaming(
 // inRouteOrder orders the routes to target as the proved model does
 // (urn.RoutesInOrder): the nearest to what was asked first, measured as
 // dispatch ranks caps by what of the route answers the target (routeAnswer),
-// then fewer cap steps, then the higher total specificity. Routes equal in all three keep comparePaths' structural order,
-// which they are handed to the model in.
-func inRouteOrder(target *urn.MediaUrn, routes []*Strand) []*Strand {
+// then fewer cap steps, the joins of a route that gives one result for the whole
+// not counted; then one result for the whole before one for each part; then the
+// higher total specificity. Routes equal in all of these keep comparePaths'
+// structural order, which they are handed to the model in.
+func inRouteOrder(target *urn.MediaUrn, isSequence bool, routes []*Strand) []*Strand {
 	sort.SliceStable(routes, func(i, j int) bool {
 		return comparePaths(routes[i], routes[j]) < 0
 	})
-	caps := make([][]*urn.CapUrn, len(routes))
+	steps := make([][]urn.RouteStep, len(routes))
 	answers := make([]*urn.MediaUrn, len(routes))
 	for i, route := range routes {
 		for _, step := range route.Steps {
-			if step.IsCap() {
-				caps[i] = append(caps[i], step.CapUrnVal)
+			switch step.StepType {
+			case StepTypeCap:
+				steps[i] = append(steps[i], urn.CapRouteStep(step.CapUrnVal, step.ToSpec, step.InputIsSequence, step.OutputIsSequence))
+			case StepTypeForEach:
+				steps[i] = append(steps[i], urn.ForEachRouteStep())
 			}
 		}
 		answers[i] = routeAnswer(route, target)
 	}
 	ordered := make([]*Strand, 0, len(routes))
-	for _, index := range urn.RoutesInOrder(target, caps, answers) {
+	for _, index := range urn.RoutesInOrder(isSequence, target, steps, answers) {
 		ordered = append(ordered, routes[index])
 	}
 	return ordered
@@ -1496,6 +1558,7 @@ func stepRank(stepType StrandStepType) int {
 // last step whatever its result's distance.
 func (g *LiveCapFab) iddfsFind(
 	originalSource *urn.MediaUrn,
+	sourceIsSequence bool,
 	current *urn.MediaUrn,
 	a asked,
 	isSequence bool,
@@ -1511,13 +1574,10 @@ func (g *LiveCapFab) iddfsFind(
 	}
 	pendingForEach := len(path) > 0 && path[len(path)-1].Type == EdgeTypeForEach
 
-	// A route is loop-free: it never steps into a state equivalent to one it
-	// has been at, its start included, so it never returns to the source's own
-	// type.
+	// A route never steps into a state equivalent to one it has been at, its start
+	// included, but for a last step that keeps the type and count in hand
+	// (urn.StepLast, below).
 	vk := searchState{canonical: current.String(), isSequence: isSequence, pendingForEach: pendingForEach}
-	if visited[vk] {
-		return
-	}
 
 	// A route ends where something of it answers the target (answer); not at the
 	// starting node (a route takes a step), and not on a ForEach, whose scalar
@@ -1581,6 +1641,13 @@ func (g *LiveCapFab) iddfsFind(
 	visited[vk] = true
 	defer func() { delete(visited, vk) }()
 
+	taken := make([]urn.RouteStep, 0, len(path))
+	for _, edge := range path {
+		if step, ok := edge.routeStep(); ok {
+			taken = append(taken, step)
+		}
+	}
+
 	edges, outSeqs := g.getOutgoingEdges(current, isSequence)
 	for i, edge := range edges {
 		if pendingForEach && !canFollowForEach(edge) {
@@ -1592,11 +1659,21 @@ func (g *LiveCapFab) iddfsFind(
 		if !leadsThere && !(depthLimit == 1 && g.answer(edge.ToSpec, outSeqs[i], edge, a) != nil) {
 			continue
 		}
+		// What the planner makes of the step: none where it would join one value or
+		// use a cap again; where it keeps the type and count in hand, the last of the
+		// route.
+		use := urn.StepGoesOn
+		if step, ok := edge.routeStep(); ok {
+			use = urn.RouteStepUse(sourceIsSequence, taken, current, step)
+		}
+		if use == urn.StepRefused || (use == urn.StepLast && depthLimit != 1) || (use == urn.StepGoesOn && visited[next]) {
+			continue
+		}
 		// Make a fresh slice to avoid aliasing between recursive branches.
 		newPath := make([]*LiveMachinePlanEdge, len(path)+1)
 		copy(newPath, path)
 		newPath[len(path)] = edge
-		g.iddfsFind(originalSource, edge.ToSpec, a, outSeqs[i], distances, newPath, visited, depthLimit-1, maxPaths, results)
+		g.iddfsFind(originalSource, sourceIsSequence, edge.ToSpec, a, outSeqs[i], distances, newPath, visited, depthLimit-1, maxPaths, results)
 		if len(*results) >= maxPaths {
 			return
 		}

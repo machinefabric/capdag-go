@@ -1824,9 +1824,128 @@ func Test12877_a_sink_is_never_a_step_of_a_path(t *testing.T) {
 		}
 		titles = append(titles, steps)
 	}
-	require.Len(t, paths, 2, "render, and thumbnail on the text itself: %v", titles)
+	// Render, thumbnail on the text itself, and a thumbnail of what was rendered.
+	require.Equal(t, [][]string{{"Render"}, {"Thumbnail"}, {"Render", "Thumbnail"}}, titles)
 	for _, path := range paths {
-		require.Len(t, path.Steps, 1, "%v", titles)
-		assert.False(t, path.Steps[0].ToSpec.IsVoid(), "a step to media:void: %v", titles)
+		for _, step := range path.Steps {
+			assert.False(t, step.ToSpec.IsVoid(), "a step to media:void: %v", titles)
+		}
 	}
+}
+
+const (
+	pagedUrn     = "media:document;ext=pdf"
+	proseUrn     = "media:enc=utf8;text=prose"
+	proseFileUrn = "media:enc=utf8;ext=txt;text=prose"
+)
+
+// pagedGraph takes a document apart into pages of prose, joins prose, merges
+// documents, sums prose up, and writes prose from a prompt, which says so when
+// marked.
+func pagedGraph(t *testing.T, marked bool) *LiveCapFab {
+	takePages := makeTestCapForGraph(pagedUrn, proseFileUrn, "take-pages", "Pages")
+	pages := cap.NewCapOutput(takePages.Urn.OutSpec(), "output", "o")
+	pages.IsSequence = true
+	takePages.Outputs = []cap.CapOutput{*pages}
+	join := makeTestCapForGraph(proseUrn, proseFileUrn, "join", "Join")
+	join.Args[0].IsSequence = true
+	merge := makeTestCapForGraph(pagedUrn, pagedUrn, "merge", "Merge")
+	merge.Args[0].IsSequence = true
+	write := makeTestCapForGraph(proseUrn, proseFileUrn, "write", "Write")
+	if marked {
+		write.Metadata = map[string]string{"main_input": "instruction"}
+	}
+	graph := NewLiveCapFab()
+	for _, c := range []*cap.Cap{takePages, join, merge, makeTestCapForGraph(proseUrn, proseFileUrn, "sum-up", "Sum Up"), write} {
+		graph.AddCap(c)
+	}
+	var files []*urn.MediaUrn
+	for _, file := range []string{pagedUrn, proseFileUrn} {
+		media, err := urn.NewMediaUrnFromString(file)
+		require.NoError(t, err)
+		files = append(files, media)
+	}
+	graph.SetBookends(files)
+	return graph
+}
+
+// routesToProse names the steps of each route from source to a prose file, in
+// their order.
+func routesToProse(t *testing.T, graph *LiveCapFab, source string, isSequence bool) []string {
+	from, err := urn.NewMediaUrnFromString(source)
+	require.NoError(t, err)
+	prose, err := urn.NewMediaUrnFromString(proseFileUrn)
+	require.NoError(t, err)
+	found := []string{}
+	for _, route := range admitted(graph.FindPathsToExactTarget(from, prose, isSequence, 6, 50)) {
+		var steps []string
+		for _, step := range route.Steps {
+			if step.IsCap() {
+				steps = append(steps, step.Title())
+			} else {
+				steps = append(steps, "ForEach")
+			}
+		}
+		found = append(found, strings.Join(steps, " > "))
+	}
+	return found
+}
+
+// TEST7497: One result for the whole of what was given comes before one for each
+// part: a document's text, then the text of each page, then the summary of the
+// document, then a summary of each page. Several documents are each taken whole
+func Test7497_the_whole_comes_before_its_parts(t *testing.T) {
+	graph := pagedGraph(t, true)
+	assert.Equal(t,
+		[]string{"Pages > Join", "Pages", "Pages > Join > Sum Up", "Pages > ForEach > Sum Up"},
+		routesToProse(t, graph, pagedUrn, false))
+	each := routesToProse(t, graph, pagedUrn, true)
+	require.GreaterOrEqual(t, len(each), 2)
+	assert.Equal(t, []string{"ForEach > Pages > Join", "ForEach > Pages"}, each[:2])
+}
+
+// TEST7498: A route may end with one step that keeps the type and count in hand,
+// making something else of the same form: a text's summary is a text. Nothing
+// follows it, and no route uses a cap twice
+func Test7498_a_last_step_may_keep_the_type_in_hand(t *testing.T) {
+	graph := pagedGraph(t, true)
+	assert.Equal(t, []string{"Sum Up"}, routesToProse(t, graph, proseFileUrn, false))
+	for _, route := range routesToProse(t, graph, pagedUrn, true) {
+		assert.LessOrEqual(t, strings.Count(route, "Join"), 1, route)
+		assert.LessOrEqual(t, strings.Count(route, "Sum Up"), 1, route)
+		assert.NotContains(t, route, "Sum Up >")
+	}
+}
+
+// TEST7499: A cap that takes several values and gives one inside what it takes is
+// no step where there is one value alone, in the routes to a target and in what a
+// source can become; the parts a step made of it are joined, and so are the values
+// given together
+func Test7499_one_value_is_not_joined(t *testing.T) {
+	const tableUrn = "media:enc=utf8;ext=csv;fmt=csv"
+	join := makeTestCapForGraph("media:enc=utf8", proseFileUrn, "join-any", "Join Any")
+	join.Args[0].IsSequence = true
+	table, err := urn.NewMediaUrnFromString(tableUrn)
+	require.NoError(t, err)
+	prose, err := urn.NewMediaUrnFromString(proseFileUrn)
+	require.NoError(t, err)
+	graph := NewLiveCapFab()
+	graph.AddCap(join)
+	graph.SetBookends([]*urn.MediaUrn{table, prose})
+	assert.Empty(t, routesToProse(t, graph, tableUrn, false))
+	assert.Equal(t, []string{"Join Any"}, routesToProse(t, graph, tableUrn, true))
+	alone, refused := graph.GetReachableTargets(table, false, 4)
+	require.Nil(t, refused)
+	assert.Empty(t, alone)
+	several, refused := graph.GetReachableTargets(table, true, 4)
+	require.Nil(t, refused)
+	assert.Len(t, several, 1)
+	assert.Equal(t, "Pages > Join", routesToProse(t, pagedGraph(t, true), pagedUrn, false)[0])
+}
+
+// TEST7500: A cap whose definition says that its main input is an instruction is
+// in no route the planner finds; one that says nothing is
+func Test7500_a_cap_given_an_instruction_is_no_step_of_the_planner(t *testing.T) {
+	assert.NotContains(t, routesToProse(t, pagedGraph(t, true), proseFileUrn, false), "Write")
+	assert.Contains(t, routesToProse(t, pagedGraph(t, false), proseFileUrn, false), "Write")
 }
