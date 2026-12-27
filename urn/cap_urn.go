@@ -954,26 +954,90 @@ func RouteAnswer(holdsFile bool, target, given *MediaUrn, last *CapUrn, taken *M
 	return mediaFromFormal(answer.Value)
 }
 
-// RoutesInOrder orders the routes to target, route i being the caps caps[i]
-// and answers[i] what of it answers the target: it returns their indices, the nearest to target first,
-// measured as dispatch ranks caps (exactly as specific, then the nearest more
-// specific, then the nearest less specific), then fewer caps, then the more
-// specific caps. Routes equal in all three keep the order they are given in.
+// RouteStep is a step of a planned route as the proved model reads it: a cap
+// with what it gives here, and whether it takes and gives a sequence; or a
+// ForEach, which runs what follows once for each item.
+type RouteStep struct {
+	formal capformal.RouteStep
+}
+
+// CapRouteStep is the step of a route that runs a cap.
+func CapRouteStep(c *CapUrn, gives *MediaUrn, takesMany, givesMany bool) RouteStep {
+	return RouteStep{formal: capformal.RouteStepCap{C: c.formal, Gives: gives.Formal(), TakesMany: takesMany, GivesMany: givesMany}}
+}
+
+// ForEachRouteStep is the step of a route that opens a map.
+func ForEachRouteStep() RouteStep {
+	return RouteStep{formal: capformal.RouteStepForEach{}}
+}
+
+func formalSteps(steps []RouteStep) []capformal.RouteStep {
+	formals := make([]capformal.RouteStep, len(steps))
+	for i, step := range steps {
+		formals[i] = step.formal
+	}
+	return formals
+}
+
+// StepUse is what the planner makes of a step (CapDAG.StepUse).
+type StepUse int
+
+const (
+	// StepRefused: it is no step here. It would join one value, or the route has
+	// used its cap.
+	StepRefused StepUse = iota
+	// StepGoesOn: it is a step, and the route may go on from it.
+	StepGoesOn
+	// StepLast: it is a step only where the route ends with it. It keeps what is in
+	// hand at its type and count, and makes something else of the same form.
+	StepLast
+)
+
+// RouteStepUse is what the planner makes of a step after a route's path, from
+// one value or a sequence, with here in hand.
+//
+// Decided by the proved model (CapDAG.Exec.routeStepUse).
+func RouteStepUse(isSequence bool, path []RouteStep, here *MediaUrn, step RouteStep) StepUse {
+	switch use := decided(capformal.RouteStepUse(isSequence, formalSteps(path), here.Formal(), step.formal)).(type) {
+	case capformal.StepUseRefused:
+		return StepRefused
+	case capformal.StepUseGoesOn:
+		return StepGoesOn
+	case capformal.StepUseLast:
+		return StepLast
+	default:
+		panic(fmt.Sprintf("capdag: the model's step use is %T", use))
+	}
+}
+
+// StepReaches says whether a step reaches another node from here: it joins no
+// value that is alone (no sequence, no item of a map), and does not give back the
+// type and count in hand.
+//
+// Decided by the proved model (CapDAG.Exec.stepReaches).
+func StepReaches(isSequence, alone bool, here *MediaUrn, step RouteStep) bool {
+	return decided(capformal.StepReaches(isSequence, alone, here.Formal(), step.formal))
+}
+
+// RoutesInOrder orders the routes to target from one value or a sequence, route
+// i being the steps routes[i] and answers[i] what of it answers the target: it
+// returns their indices, the nearest to target first, measured as dispatch ranks
+// caps (exactly as specific, then the nearest more specific, then the nearest
+// less specific); then fewer caps, the joins of a route that gives one result for
+// the whole not counted; then one result for the whole before one for each part;
+// then the more specific caps. Routes equal in all of these keep the order they
+// are given in.
 //
 // Decided by the proved model (CapDAG.Exec.routesInOrder).
-func RoutesInOrder(target *MediaUrn, caps [][]*CapUrn, answers []*MediaUrn) []int {
-	if len(caps) != len(answers) {
-		panic(fmt.Sprintf("capdag: %d routes and %d answers to order", len(caps), len(answers)))
+func RoutesInOrder(isSequence bool, target *MediaUrn, routes [][]RouteStep, answers []*MediaUrn) []int {
+	if len(routes) != len(answers) {
+		panic(fmt.Sprintf("capdag: %d routes and %d answers to order", len(routes), len(answers)))
 	}
-	routes := make([]lungo.Pair[[]capformal.WfCap, taggedformal.Wf], len(caps))
-	for i, route := range caps {
-		handles := make([]capformal.WfCap, len(route))
-		for j, c := range route {
-			handles[j] = c.formal
-		}
-		routes[i] = lungo.Pair[[]capformal.WfCap, taggedformal.Wf]{First: handles, Second: answers[i].Formal()}
+	given := make([]lungo.Pair[[]capformal.RouteStep, taggedformal.Wf], len(routes))
+	for i, route := range routes {
+		given[i] = lungo.Pair[[]capformal.RouteStep, taggedformal.Wf]{First: formalSteps(route), Second: answers[i].Formal()}
 	}
-	indices := decided(capformal.RoutesInOrder(target.Formal(), routes))
+	indices := decided(capformal.RoutesInOrder(isSequence, target.Formal(), given))
 	order := make([]int, len(indices))
 	for i, index := range indices {
 		if !index.IsInt64() {
