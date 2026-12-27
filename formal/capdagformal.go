@@ -5534,6 +5534,17 @@ func CapRequires(c_ WfCap, r_ formal.Wf) (result lungo.Option[formal.Wf], err er
 	return lungo.DecodeValue(program(), status, out, lungo.OptionType(extWfType()))
 }
 
+// CapSaves is Lean's CapDAG.Exec.capSaves : CapDAG.Exec.WfCap → Bool
+func CapSaves(c_ WfCap) (result bool, err error) {
+	w := lungo.NewCall(program())
+	defer w.Release()
+	if err = WfCapType().Encode(w, c_); err != nil {
+		return
+	}
+	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dExec_dcapSaves), w.Bytes())
+	return lungo.DecodeValue(program(), status, out, lungo.BoolType)
+}
+
 // Comparable is Lean's CapDAG.Exec.comparable : CapDAG.Exec.WfCap → CapDAG.Exec.WfCap → Bool
 func Comparable(a WfCap, b WfCap) (result bool, err error) {
 	w := lungo.NewCall(program())
@@ -5828,6 +5839,26 @@ func RankingKey(candidate WfCap, request WfCap) (result lungo.Pair[*big.Int, *bi
 	return lungo.DecodeValue(program(), status, out, lungo.PairType(lungo.NatType, lungo.NatType))
 }
 
+// RouteAnswer is Lean's CapDAG.Exec.routeAnswer : Bool → TaggedUrn.Exec.Wf → TaggedUrn.Exec.Wf → Option (CapDAG.Exec.WfCap × TaggedUrn.Exec.Wf) → Option TaggedUrn.Exec.Wf
+func RouteAnswer(holdsFile bool, target formal.Wf, given formal.Wf, last lungo.Option[lungo.Pair[WfCap, formal.Wf]]) (result lungo.Option[formal.Wf], err error) {
+	w := lungo.NewCall(program())
+	defer w.Release()
+	if err = lungo.BoolType.Encode(w, holdsFile); err != nil {
+		return
+	}
+	if err = extWfType().Encode(w, target); err != nil {
+		return
+	}
+	if err = extWfType().Encode(w, given); err != nil {
+		return
+	}
+	if err = lungo.OptionType(lungo.PairType(WfCapType(), extWfType())).Encode(w, last); err != nil {
+		return
+	}
+	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dExec_drouteAnswer), w.Bytes())
+	return lungo.DecodeValue(program(), status, out, lungo.OptionType(extWfType()))
+}
+
 // RouteNearness is Lean's CapDAG.Exec.routeNearness : TaggedUrn.Exec.Wf → TaggedUrn.Exec.Wf → Nat × Nat
 func RouteNearness(given formal.Wf, target formal.Wf) (result lungo.Pair[*big.Int, *big.Int], err error) {
 	w := lungo.NewCall(program())
@@ -5921,6 +5952,20 @@ func Splits(u formal.Wf) (result []formal.Wf, err error) {
 	}
 	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dExec_dsplits), w.Bytes())
 	return lungo.DecodeValue(program(), status, out, lungo.ListType(extWfType()))
+}
+
+// TargetHoldsFile is Lean's CapDAG.Exec.targetHoldsFile : List TaggedUrn.Exec.Wf → TaggedUrn.Exec.Wf → Bool
+func TargetHoldsFile(bookends []formal.Wf, target formal.Wf) (result bool, err error) {
+	w := lungo.NewCall(program())
+	defer w.Release()
+	if err = lungo.ListType(extWfType()).Encode(w, bookends); err != nil {
+		return
+	}
+	if err = extWfType().Encode(w, target); err != nil {
+		return
+	}
+	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dExec_dtargetHoldsFile), w.Bytes())
+	return lungo.DecodeValue(program(), status, out, lungo.BoolType)
 }
 
 // WithinComplete is Lean's CapDAG.Exec.withinComplete : TaggedUrn.Exec.Wf → TaggedUrn.Exec.Wf → Bool

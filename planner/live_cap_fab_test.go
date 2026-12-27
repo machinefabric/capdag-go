@@ -181,6 +181,91 @@ func Test7439_a_route_ends_on_a_live_outputs_content_as_a_sequence(t *testing.T)
 	assert.False(t, graph.arrives(csv, true, socket), "a file type is no route to the output")
 }
 
+const transcriptUrn = "media:enc=utf8;fmt=json;record;transcript"
+
+// transcriptGraph is a graph where a WAV file becomes a transcript, a named
+// record no file type is, given as a sequence of one per window when windows; a
+// JSON record and any JSON are saved as .json files.
+func transcriptGraph(t *testing.T, windows bool) *LiveCapFab {
+	const recordFile = "media:enc=utf8;ext=json;fmt=json;record"
+	transcribe := makeTestCapForGraph("media:audio;ext=wav", transcriptUrn, "transcribe", "Transcribe")
+	output := cap.NewCapOutput(transcribe.Urn.OutSpec(), "output", "o")
+	output.IsSequence = windows
+	transcribe.Outputs = []cap.CapOutput{*output}
+	graph := NewLiveCapFab()
+	graph.AddCap(makeTestCapForGraph("media:audio;ext=mp3", "media:audio;ext=wav", "decode", "Decode"))
+	graph.AddCap(transcribe)
+	graph.AddCap(makeTestCapForGraph("media:enc=utf8;fmt=json;!ext", "media:enc=utf8;ext=json;fmt=json;?list;?record", "save-any", "Save as JSON"))
+	graph.AddCap(makeTestCapForGraph("media:enc=utf8;fmt=json;!list;record;!ext", recordFile, "save-record", "Save as JSON Record"))
+	graph.AddCap(makeTestCapForGraph("media:enc=utf8;fmt=json;record", "media:enc=utf8;fmt=json;note;record", "annotate", "Annotate"))
+	var files []*urn.MediaUrn
+	for _, file := range []string{
+		"media:audio;ext=mp3",
+		"media:audio;ext=wav",
+		"media:enc=utf8;ext=json;fmt=json",
+		"media:enc=utf8;ext=json;fmt=json;list",
+		recordFile,
+		"media:enc=utf8;ext=json;fmt=json;list;record",
+	} {
+		media, err := urn.NewMediaUrnFromString(file)
+		require.NoError(t, err)
+		files = append(files, media)
+	}
+	graph.SetBookends(files)
+	return graph
+}
+
+// TEST7495: A target no file type is inside, a transcript, is reached by the route that saves one: from a WAV and an MP3 file, the transcription, then the save of a JSON record first and of any JSON after, one value or each of a sequence; a cap between the transcript and its save gives another value, and is no route to the transcript
+func Test7495_a_named_record_is_reached_by_saving_it(t *testing.T) {
+	transcript, err := urn.NewMediaUrnFromString(transcriptUrn)
+	require.NoError(t, err)
+	for _, windows := range []bool{false, true} {
+		graph := transcriptGraph(t, windows)
+		for file, before := range map[string][]string{"media:audio;ext=wav": nil, "media:audio;ext=mp3": {"Decode"}} {
+			source, err := urn.NewMediaUrnFromString(file)
+			require.NoError(t, err)
+			routes := admitted(graph.FindPathsToExactTarget(source, transcript, false, 6, 50))
+			require.Len(t, routes, 2, "from %s, windows %v", file, windows)
+			for i, save := range []string{"Save as JSON Record", "Save as JSON"} {
+				var caps []string
+				forEach := false
+				for _, step := range routes[i].Steps {
+					if step.IsCap() {
+						caps = append(caps, step.Title())
+					} else {
+						forEach = true
+					}
+				}
+				assert.Equal(t, append(append([]string{}, before...), "Transcribe", save), caps)
+				assert.Equal(t, windows, forEach, "each window is saved as its own file")
+				assert.True(t, graph.IsBookend(routes[i].TargetMediaUrn), "the route gives a file")
+				assert.True(t, routeAnswer(routes[i], transcript).IsEquivalent(transcript))
+			}
+		}
+	}
+}
+
+// TEST7496: A target some file type is inside gains nothing from what a route saves: a record is reached by the record save and not by the generic one, whose file may be a list; and what a source can become lists files, never the transcript
+func Test7496_a_target_a_file_type_is_inside_is_reached_as_before(t *testing.T) {
+	graph := transcriptGraph(t, false)
+	wav, err := urn.NewMediaUrnFromString("media:audio;ext=wav")
+	require.NoError(t, err)
+	for _, text := range []string{"media:record", "media:enc=utf8;fmt=json;record"} {
+		target, err := urn.NewMediaUrnFromString(text)
+		require.NoError(t, err)
+		routes := admitted(graph.FindPathsToExactTarget(wav, target, false, 6, 50))
+		assert.NotEmpty(t, routes)
+		for _, route := range routes {
+			assert.True(t, route.TargetMediaUrn.Satisfies(target), "%s gives %s", route.Description, route.TargetMediaUrn)
+		}
+	}
+	targets := admitted(graph.GetReachableTargets(wav, false, 6))
+	assert.NotEmpty(t, targets)
+	for _, target := range targets {
+		assert.NotEmpty(t, target.Bookends, "only files are listed")
+	}
+}
+
 // TEST777: Tests type checking prevents using PDF-specific cap with PNG input Verifies that media type compatibility is enforced during pathfinding
 func Test777_type_mismatch_pdf_cap_does_not_match_png_input(t *testing.T) {
 	graph := NewLiveCapFab()
@@ -1488,14 +1573,14 @@ func Test7219_search_skips_branches_that_cannot_reach_the_target(t *testing.T) {
 	require.Len(t, paths, 1, "the one route is found")
 	assert.Equal(t, 6, paths[0].CapStepCount)
 
-	distances := graph.distancesToExactTarget(start, finish, false, 8)
+	distances := graph.distancesToExactTarget(start, graph.ask(finish), false, 8)
 	require.NotNil(t, distances)
 	deadThree, err := urn.NewMediaUrnFromString(dead(3))
 	require.NoError(t, err)
 	_, deadReaches := distances[searchState{canonical: deadThree.String()}]
 	assert.False(t, deadReaches, "dead-end data cannot reach the target")
 	assert.Equal(t, 6, distances[searchState{canonical: start.String()}])
-	assert.Nil(t, graph.distancesToExactTarget(finish, start, false, 8))
+	assert.Nil(t, graph.distancesToExactTarget(finish, graph.ask(start), false, 8))
 }
 
 // TEST1151: A target is reached by every route giving something inside it, the nearest first: a singular result is reached by the singular route and then the list route, a list result only by the list route.
