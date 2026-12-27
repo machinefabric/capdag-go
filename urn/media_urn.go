@@ -493,6 +493,17 @@ func (m *MediaUrn) EndsOn(bookends []*MediaUrn) ([]*MediaUrn, bool) {
 	return out, true
 }
 
+// HoldsFile reports whether some file type of bookends, read complete, is
+// inside this type, read open: a target one is inside is reached only by what
+// a route gives. Decided by the proved model (CapDAG.Exec.targetHoldsFile).
+func (m *MediaUrn) HoldsFile(bookends []*MediaUrn) bool {
+	handles := make([]taggedformal.Wf, 0, len(bookends))
+	for _, b := range bookends {
+		handles = append(handles, b.inner.Formal())
+	}
+	return decided(capformal.TargetHoldsFile(handles, m.inner.Formal()))
+}
+
 // mediaFromFormal is a media URN the generated model gave back for media URNs
 // it was handed.
 func mediaFromFormal(w taggedformal.Wf) *MediaUrn {

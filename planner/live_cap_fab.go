@@ -472,6 +472,75 @@ func (g *LiveCapFab) arrives(node *urn.MediaUrn, isSequence bool, target *urn.Me
 	return reaches(node, target) && (g.IsBookend(node) || (isSequence && g.OutputFed(node) != nil))
 }
 
+// asked is what a search asks: a target, and whether some file type is inside
+// it, asked of the proved model once for a search (MediaUrn.HoldsFile). A
+// target no file type is inside, such as a transcript, is also answered by the
+// value a route's last cap saves.
+type asked struct {
+	target    *urn.MediaUrn
+	holdsFile bool
+}
+
+func (g *LiveCapFab) ask(target *urn.MediaUrn) asked {
+	return asked{target: target, holdsFile: target.HoldsFile(g.bookends)}
+}
+
+// answer is what of a route that ends at node, holding a sequence when
+// isSequence, answers what is asked; nil when it does not end there. It is what
+// the route gives where it arrives (arrives); and when no file type is inside
+// the target, a route whose last step is a save cap, read from its
+// declaration, is answered by the value that cap takes: the transcript a .json
+// file is saved from. The proved model decides both (urn.RouteAnswer). last is
+// that step, nil when there is none to ask of. Mirrors Rust's
+// LiveCapFab::answer.
+func (g *LiveCapFab) answer(node *urn.MediaUrn, isSequence bool, last *LiveMachinePlanEdge, a asked) *urn.MediaUrn {
+	for _, output := range g.liveOutputs {
+		if output.reference.IsEquivalent(a.target) {
+			if g.arrives(node, isSequence, a.target) {
+				return node
+			}
+			return nil
+		}
+	}
+	if !g.IsBookend(node) && !(isSequence && g.OutputFed(node) != nil) {
+		return nil
+	}
+	if !a.holdsFile && last != nil && last.Type == EdgeTypeCap && last.OutputUrn == nil {
+		return urn.RouteAnswer(a.holdsFile, a.target, node, last.CapUrnVal, last.FromSpec)
+	}
+	return urn.RouteAnswer(a.holdsFile, a.target, node, nil, nil)
+}
+
+// routeAnswer is what of route, found for target, answers it: what the route
+// gives, or the value its last cap saves. Mirrors Rust's
+// LiveCapFab::route_answer.
+func routeAnswer(route *Strand, target *urn.MediaUrn) *urn.MediaUrn {
+	if reaches(route.TargetMediaUrn, target) {
+		return route.TargetMediaUrn
+	}
+	last := route.Steps[len(route.Steps)-1]
+	if last.IsCap() && last.OutputUrn == nil && reaches(last.FromSpec, target) {
+		return last.FromSpec
+	}
+	// A target that names a live output is its content, which the route gives.
+	return route.TargetMediaUrn
+}
+
+// aSaveAnswers reports whether one save of node answers what is asked. Mirrors
+// Rust's LiveCapFab::a_save_answers.
+func (g *LiveCapFab) aSaveAnswers(node *urn.MediaUrn, a asked) bool {
+	if a.holdsFile || !reaches(node, a.target) {
+		return false
+	}
+	edges, outSeqs := g.getOutgoingEdges(node, false)
+	for i, edge := range edges {
+		if answer := g.answer(edge.ToSpec, outSeqs[i], edge, a); answer != nil && !answer.IsEquivalent(edge.ToSpec) {
+			return true
+		}
+	}
+	return false
+}
+
 // OutputFed is the live output a route ending at node feeds, by its
 // reference: the one live output whose content node, read complete, is
 // wholly inside. Nil when no output's content holds it, or when several do: a
@@ -1151,9 +1220,11 @@ type searchState struct {
 // within maxDepth of the source; nil when no step reaches the target at all.
 // The states are found forward from the source over the edges getOutgoingEdges
 // gives, and the distances backward over those same steps from the states that
-// are the target. A state missing from the map cannot reach the target; one at
-// distance d cannot reach it in fewer than d steps.
-func (g *LiveCapFab) distancesToExactTarget(source, target *urn.MediaUrn, isSequence bool, maxDepth int) map[searchState]int {
+// arrive at the target (arrives), and from those one save of which answers it
+// (aSaveAnswers), one step away. A state missing from the map cannot reach the
+// target but by the save that answers it; one at distance d cannot reach it in
+// fewer than d steps.
+func (g *LiveCapFab) distancesToExactTarget(source *urn.MediaUrn, a asked, isSequence bool, maxDepth int) map[searchState]int {
 	type queued struct {
 		urn            *urn.MediaUrn
 		isSequence     bool
@@ -1163,6 +1234,7 @@ func (g *LiveCapFab) distancesToExactTarget(source, target *urn.MediaUrn, isSequ
 	start := searchState{canonical: source.String(), isSequence: isSequence}
 	stepsInto := map[searchState][]searchState{}
 	targetStates := map[searchState]bool{}
+	savedFrom := map[searchState]bool{}
 	seen := map[searchState]bool{start: true}
 	queue := []queued{{urn: source, isSequence: isSequence}}
 	for len(queue) > 0 {
@@ -1172,6 +1244,9 @@ func (g *LiveCapFab) distancesToExactTarget(source, target *urn.MediaUrn, isSequ
 			continue
 		}
 		from := searchState{canonical: item.urn.String(), isSequence: item.isSequence, pendingForEach: item.pendingForEach}
+		if !item.isSequence && g.aSaveAnswers(item.urn, a) {
+			savedFrom[from] = true
+		}
 		edges, outSeqs := g.getOutgoingEdges(item.urn, item.isSequence)
 		for i, edge := range edges {
 			if item.pendingForEach && !canFollowForEach(edge) {
@@ -1181,7 +1256,7 @@ func (g *LiveCapFab) distancesToExactTarget(source, target *urn.MediaUrn, isSequ
 			stepsInto[next] = append(stepsInto[next], from)
 			// The target: a node inside it that ends on bookends, reached by a
 			// step, not waiting on a ForEach's cap.
-			if !next.pendingForEach && g.arrives(edge.ToSpec, next.isSequence, target) {
+			if !next.pendingForEach && g.arrives(edge.ToSpec, next.isSequence, a.target) {
 				targetStates[next] = true
 			}
 			if !seen[next] {
@@ -1190,7 +1265,7 @@ func (g *LiveCapFab) distancesToExactTarget(source, target *urn.MediaUrn, isSequ
 			}
 		}
 	}
-	if len(targetStates) == 0 {
+	if len(targetStates) == 0 && len(savedFrom) == 0 {
 		return nil
 	}
 	distances := map[searchState]int{}
@@ -1198,6 +1273,12 @@ func (g *LiveCapFab) distancesToExactTarget(source, target *urn.MediaUrn, isSequ
 	for state := range targetStates {
 		distances[state] = 0
 		backward = append(backward, state)
+	}
+	for state := range savedFrom {
+		if _, known := distances[state]; !known {
+			distances[state] = 1
+			backward = append(backward, state)
+		}
 	}
 	for len(backward) > 0 {
 		state := backward[0]
@@ -1228,7 +1309,8 @@ func (g *LiveCapFab) FindPathsToExactTarget(
 	if err != nil {
 		return nil, err
 	}
-	distances := g.distancesToExactTarget(source, target, isSequence, maxDepth)
+	a := g.ask(target)
+	distances := g.distancesToExactTarget(source, a, isSequence, maxDepth)
 	if distances == nil {
 		return nil, nil
 	}
@@ -1259,7 +1341,8 @@ func (g *LiveCapFab) FindPathsStreaming(
 	if err != nil {
 		return nil, err
 	}
-	distances := g.distancesToExactTarget(source, target, isSequence, maxDepth)
+	a := g.ask(target)
+	distances := g.distancesToExactTarget(source, a, isSequence, maxDepth)
 	if distances == nil {
 		return nil, nil
 	}
@@ -1307,25 +1390,25 @@ func (g *LiveCapFab) FindPathsStreaming(
 
 // inRouteOrder orders the routes to target as the proved model does
 // (urn.RoutesInOrder): the nearest to what was asked first, measured as
-// dispatch ranks caps, then fewer cap steps, then the higher total
-// specificity. Routes equal in all three keep comparePaths' structural order,
+// dispatch ranks caps by what of the route answers the target (routeAnswer),
+// then fewer cap steps, then the higher total specificity. Routes equal in all three keep comparePaths' structural order,
 // which they are handed to the model in.
 func inRouteOrder(target *urn.MediaUrn, routes []*Strand) []*Strand {
 	sort.SliceStable(routes, func(i, j int) bool {
 		return comparePaths(routes[i], routes[j]) < 0
 	})
 	caps := make([][]*urn.CapUrn, len(routes))
-	gives := make([]*urn.MediaUrn, len(routes))
+	answers := make([]*urn.MediaUrn, len(routes))
 	for i, route := range routes {
 		for _, step := range route.Steps {
 			if step.IsCap() {
 				caps[i] = append(caps[i], step.CapUrnVal)
 			}
 		}
-		gives[i] = route.TargetMediaUrn
+		answers[i] = routeAnswer(route, target)
 	}
 	ordered := make([]*Strand, 0, len(routes))
-	for _, index := range urn.RoutesInOrder(target, caps, gives) {
+	for _, index := range urn.RoutesInOrder(target, caps, answers) {
 		ordered = append(ordered, routes[index])
 	}
 	return ordered
@@ -1405,15 +1488,16 @@ func stepRank(stepType StrandStepType) int {
 	}
 }
 
-// iddfsFind performs depth-limited DFS from current toward target.
+// iddfsFind performs depth-limited DFS from current toward what is asked.
 // originalSource is the root source used to construct Strand.SourceMediaUrn.
 // distances is distancesToExactTarget's: a step into a state the target is not
 // within the steps left of is not taken, since no route through it ends at the
-// target within the depth limit.
+// target within the depth limit; a save that answers the target is taken as the
+// last step whatever its result's distance.
 func (g *LiveCapFab) iddfsFind(
 	originalSource *urn.MediaUrn,
 	current *urn.MediaUrn,
-	target *urn.MediaUrn,
+	a asked,
 	isSequence bool,
 	distances map[searchState]int,
 	path []*LiveMachinePlanEdge,
@@ -1435,10 +1519,10 @@ func (g *LiveCapFab) iddfsFind(
 		return
 	}
 
-	// A route arrives where its node is inside the target and ends on bookends
-	// (arrives); not at the starting node (a route takes a step), and not on a
-	// ForEach, whose scalar cap must come next.
-	if len(path) > 0 && !pendingForEach && g.arrives(current, isSequence, target) {
+	// A route ends where something of it answers the target (answer); not at the
+	// starting node (a route takes a step), and not on a ForEach, whose scalar
+	// cap must come next.
+	if len(path) > 0 && !pendingForEach && depthLimit == 0 && g.answer(current, isSequence, path[len(path)-1], a) != nil {
 		// Only record the path when it exactly fills the depth budget for this IDDFS
 		// iteration (depthLimit == 0). This mirrors Rust's `current_path.len() == depth_limit`
 		// check and ensures each path is found exactly once — at the shallowest depth that
@@ -1477,7 +1561,8 @@ func (g *LiveCapFab) iddfsFind(
 				*results = append(*results, &Strand{
 					Steps:          steps,
 					SourceMediaUrn: originalSource,
-					// What the route gives, inside the target asked for.
+					// What the route gives: inside the target asked for, or the
+					// file a value inside it is saved as.
 					TargetMediaUrn: current,
 					TotalSteps:     len(steps),
 					CapStepCount:   capCount,
@@ -1502,14 +1587,16 @@ func (g *LiveCapFab) iddfsFind(
 			continue
 		}
 		next := searchState{canonical: edge.ToSpec.String(), isSequence: outSeqs[i], pendingForEach: edge.Type == EdgeTypeForEach}
-		if distance, reaches := distances[next]; !reaches || distance > depthLimit-1 {
+		distance, known := distances[next]
+		leadsThere := known && distance <= depthLimit-1
+		if !leadsThere && !(depthLimit == 1 && g.answer(edge.ToSpec, outSeqs[i], edge, a) != nil) {
 			continue
 		}
 		// Make a fresh slice to avoid aliasing between recursive branches.
 		newPath := make([]*LiveMachinePlanEdge, len(path)+1)
 		copy(newPath, path)
 		newPath[len(path)] = edge
-		g.iddfsFind(originalSource, edge.ToSpec, target, outSeqs[i], distances, newPath, visited, depthLimit-1, maxPaths, results)
+		g.iddfsFind(originalSource, edge.ToSpec, a, outSeqs[i], distances, newPath, visited, depthLimit-1, maxPaths, results)
 		if len(*results) >= maxPaths {
 			return
 		}

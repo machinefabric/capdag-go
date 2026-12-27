@@ -930,16 +930,40 @@ func (c *CapUrn) Specificity() int {
 	return int(score.Int64())
 }
 
+// RouteAnswer is what of a route that ends a plan answers target: what it
+// gives, given, inside the target; or, when no file type is inside the target
+// (holdsFile is MediaUrn.HoldsFile's answer), the value its last cap saves,
+// inside the target. last is that cap and taken the value it takes, both nil
+// when the route's last step is no cap giving its main output; a save cap is
+// read from its declaration. Nil when nothing of the route answers it.
+//
+// Decided by the proved model (CapDAG.Exec.routeAnswer).
+func RouteAnswer(holdsFile bool, target, given *MediaUrn, last *CapUrn, taken *MediaUrn) *MediaUrn {
+	if (last == nil) != (taken == nil) {
+		panic("capdag: a route's last cap and what it takes are given together")
+	}
+	saved := lungo.Option[lungo.Pair[capformal.WfCap, taggedformal.Wf]]{}
+	if last != nil {
+		saved.Valid = true
+		saved.Value = lungo.Pair[capformal.WfCap, taggedformal.Wf]{First: last.formal, Second: taken.Formal()}
+	}
+	answer := decided(capformal.RouteAnswer(holdsFile, target.Formal(), given.Formal(), saved))
+	if !answer.Valid {
+		return nil
+	}
+	return mediaFromFormal(answer.Value)
+}
+
 // RoutesInOrder orders the routes to target, route i being the caps caps[i]
-// and giving gives[i]: it returns their indices, the nearest to target first,
+// and answers[i] what of it answers the target: it returns their indices, the nearest to target first,
 // measured as dispatch ranks caps (exactly as specific, then the nearest more
 // specific, then the nearest less specific), then fewer caps, then the more
 // specific caps. Routes equal in all three keep the order they are given in.
 //
 // Decided by the proved model (CapDAG.Exec.routesInOrder).
-func RoutesInOrder(target *MediaUrn, caps [][]*CapUrn, gives []*MediaUrn) []int {
-	if len(caps) != len(gives) {
-		panic(fmt.Sprintf("capdag: %d routes and %d outputs to order", len(caps), len(gives)))
+func RoutesInOrder(target *MediaUrn, caps [][]*CapUrn, answers []*MediaUrn) []int {
+	if len(caps) != len(answers) {
+		panic(fmt.Sprintf("capdag: %d routes and %d answers to order", len(caps), len(answers)))
 	}
 	routes := make([]lungo.Pair[[]capformal.WfCap, taggedformal.Wf], len(caps))
 	for i, route := range caps {
@@ -947,7 +971,7 @@ func RoutesInOrder(target *MediaUrn, caps [][]*CapUrn, gives []*MediaUrn) []int 
 		for j, c := range route {
 			handles[j] = c.formal
 		}
-		routes[i] = lungo.Pair[[]capformal.WfCap, taggedformal.Wf]{First: handles, Second: gives[i].Formal()}
+		routes[i] = lungo.Pair[[]capformal.WfCap, taggedformal.Wf]{First: handles, Second: answers[i].Formal()}
 	}
 	indices := decided(capformal.RoutesInOrder(target.Formal(), routes))
 	order := make([]int, len(indices))
