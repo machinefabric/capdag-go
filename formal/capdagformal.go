@@ -3012,11 +3012,12 @@ type PlanCost struct {
 	MaxLegDepth *big.Int
 	Near        lungo.Pair[*big.Int, *big.Int]
 	Reach       *big.Int
+	Place       *big.Int
 	Combined    bool
 }
 
 // PlanCostFingerprint is the layout fingerprint of Lean's CapDAG.PlanCost: a package using PlanCost from this one checks it.
-const PlanCostFingerprint = "ca6757c75af4dab3f6efdad87914f9524260a9b042a627ece95c037f1b70d50e"
+const PlanCostFingerprint = "541137f10e14d9b9978530b880bd9a9d01d14b33983e06b821447621b7da3ec2"
 
 type planCostDescriptor struct{}
 
@@ -3042,6 +3043,9 @@ func (t planCostDescriptor) Encode(w *lungo.Writer, v PlanCost) error {
 		return err
 	}
 	if err := lungo.NatType.Encode(w, v.Reach); err != nil {
+		return err
+	}
+	if err := lungo.NatType.Encode(w, v.Place); err != nil {
 		return err
 	}
 	if err := lungo.BoolType.Encode(w, v.Combined); err != nil {
@@ -3084,11 +3088,16 @@ func (t planCostDescriptor) Decode(r *lungo.Reader) (PlanCost, error) {
 		return v, err
 	}
 	v.Reach = f4
-	f5, err := lungo.BoolType.Decode(r)
+	f5, err := lungo.NatType.Decode(r)
 	if err != nil {
 		return v, err
 	}
-	v.Combined = f5
+	v.Place = f5
+	f6, err := lungo.BoolType.Decode(r)
+	if err != nil {
+		return v, err
+	}
+	v.Combined = f6
 	return v, nil
 }
 
@@ -3307,6 +3316,185 @@ func (t gradeDescriptor) Decode(r *lungo.Reader) (Grade, error) {
 	return nil, lungo.Malformed("constructor index %d of CapDAG.Grade", c)
 }
 
+// RouteStep is Lean's CapDAG.Exec.RouteStep: one of RouteStepCap, RouteStepForEach.
+type RouteStep interface{ isRouteStep() }
+
+// RouteStepCap is Lean's CapDAG.Exec.RouteStep.cap.
+type RouteStepCap struct {
+	C         WfCap
+	Gives     formal.Wf
+	TakesMany bool
+	GivesMany bool
+}
+
+func (RouteStepCap) isRouteStep() {}
+
+// RouteStepForEach is Lean's CapDAG.Exec.RouteStep.forEach.
+type RouteStepForEach struct{}
+
+func (RouteStepForEach) isRouteStep() {}
+
+// RouteStepFingerprint is the layout fingerprint of Lean's CapDAG.Exec.RouteStep: a package using RouteStep from this one checks it.
+const RouteStepFingerprint = "81cfd8916b53fdfd23d8c16b7859994f906ee90255b12c96d77e477279bac79a"
+
+type routeStepDescriptor struct{}
+
+// RouteStepType describes CapDAG.Exec.RouteStep for polymorphic functions.
+func RouteStepType() lungo.Type[RouteStep] {
+	return routeStepDescriptor{}
+}
+
+func (t routeStepDescriptor) Expr() []byte { return lungo.InductiveExpr(38) }
+
+func (t routeStepDescriptor) Encode(w *lungo.Writer, v RouteStep) error {
+	switch x := v.(type) {
+	case RouteStepCap:
+		w.U32(0)
+		if err := WfCapType().Encode(w, x.C); err != nil {
+			return err
+		}
+		if err := extWfType().Encode(w, x.Gives); err != nil {
+			return err
+		}
+		if err := lungo.BoolType.Encode(w, x.TakesMany); err != nil {
+			return err
+		}
+		if err := lungo.BoolType.Encode(w, x.GivesMany); err != nil {
+			return err
+		}
+		return nil
+	case *RouteStepCap:
+		if x == nil {
+			return lungo.Malformed("a nil *RouteStepCap")
+		}
+		return t.Encode(w, *x)
+	case RouteStepForEach:
+		w.U32(1)
+		return nil
+	case *RouteStepForEach:
+		if x == nil {
+			return lungo.Malformed("a nil *RouteStepForEach")
+		}
+		return t.Encode(w, *x)
+	}
+	return lungo.Malformed("a nil RouteStep")
+}
+
+func (t routeStepDescriptor) Decode(r *lungo.Reader) (RouteStep, error) {
+	c, err := r.U32()
+	if err != nil {
+		return nil, err
+	}
+	switch c {
+	case 0:
+		var v RouteStepCap
+		f0, err := WfCapType().Decode(r)
+		if err != nil {
+			return nil, err
+		}
+		v.C = f0
+		f1, err := extWfType().Decode(r)
+		if err != nil {
+			return nil, err
+		}
+		v.Gives = f1
+		f2, err := lungo.BoolType.Decode(r)
+		if err != nil {
+			return nil, err
+		}
+		v.TakesMany = f2
+		f3, err := lungo.BoolType.Decode(r)
+		if err != nil {
+			return nil, err
+		}
+		v.GivesMany = f3
+		return v, nil
+	case 1:
+		var v RouteStepForEach
+		return v, nil
+	}
+	return nil, lungo.Malformed("constructor index %d of CapDAG.Exec.RouteStep", c)
+}
+
+// StepUse is Lean's CapDAG.StepUse: one of StepUseRefused, StepUseGoesOn, StepUseLast.
+type StepUse interface{ isStepUse() }
+
+// StepUseRefused is Lean's CapDAG.StepUse.refused.
+type StepUseRefused struct{}
+
+func (StepUseRefused) isStepUse() {}
+
+// StepUseGoesOn is Lean's CapDAG.StepUse.goesOn.
+type StepUseGoesOn struct{}
+
+func (StepUseGoesOn) isStepUse() {}
+
+// StepUseLast is Lean's CapDAG.StepUse.last.
+type StepUseLast struct{}
+
+func (StepUseLast) isStepUse() {}
+
+// StepUseFingerprint is the layout fingerprint of Lean's CapDAG.StepUse: a package using StepUse from this one checks it.
+const StepUseFingerprint = "8a68a2c560218f45a335e539572153db66b2deb4602c6d5ace84bc88d2037d25"
+
+type stepUseDescriptor struct{}
+
+// StepUseType describes CapDAG.StepUse for polymorphic functions.
+func StepUseType() lungo.Type[StepUse] {
+	return stepUseDescriptor{}
+}
+
+func (t stepUseDescriptor) Expr() []byte { return lungo.InductiveExpr(39) }
+
+func (t stepUseDescriptor) Encode(w *lungo.Writer, v StepUse) error {
+	switch x := v.(type) {
+	case StepUseRefused:
+		w.U32(0)
+		return nil
+	case *StepUseRefused:
+		if x == nil {
+			return lungo.Malformed("a nil *StepUseRefused")
+		}
+		return t.Encode(w, *x)
+	case StepUseGoesOn:
+		w.U32(1)
+		return nil
+	case *StepUseGoesOn:
+		if x == nil {
+			return lungo.Malformed("a nil *StepUseGoesOn")
+		}
+		return t.Encode(w, *x)
+	case StepUseLast:
+		w.U32(2)
+		return nil
+	case *StepUseLast:
+		if x == nil {
+			return lungo.Malformed("a nil *StepUseLast")
+		}
+		return t.Encode(w, *x)
+	}
+	return lungo.Malformed("a nil StepUse")
+}
+
+func (t stepUseDescriptor) Decode(r *lungo.Reader) (StepUse, error) {
+	c, err := r.U32()
+	if err != nil {
+		return nil, err
+	}
+	switch c {
+	case 0:
+		var v StepUseRefused
+		return v, nil
+	case 1:
+		var v StepUseGoesOn
+		return v, nil
+	case 2:
+		var v StepUseLast
+		return v, nil
+	}
+	return nil, lungo.Malformed("constructor index %d of CapDAG.StepUse", c)
+}
+
 // Listed is Lean's CapDAG.Registry.Install.Listed.
 type Listed struct {
 	Version string
@@ -3323,7 +3511,7 @@ func ListedType() lungo.Type[Listed] {
 	return listedDescriptor{}
 }
 
-func (t listedDescriptor) Expr() []byte { return lungo.InductiveExpr(38) }
+func (t listedDescriptor) Expr() []byte { return lungo.InductiveExpr(40) }
 
 func (t listedDescriptor) Encode(w *lungo.Writer, v Listed) error {
 	w.U32(0)
@@ -3397,7 +3585,7 @@ func ChoiceType() lungo.Type[Choice] {
 	return choiceDescriptor{}
 }
 
-func (t choiceDescriptor) Expr() []byte { return lungo.InductiveExpr(39) }
+func (t choiceDescriptor) Expr() []byte { return lungo.InductiveExpr(41) }
 
 func (t choiceDescriptor) Encode(w *lungo.Writer, v Choice) error {
 	switch x := v.(type) {
@@ -3516,7 +3704,7 @@ func RunPhaseType() lungo.Type[RunPhase] {
 	return runPhaseDescriptor{}
 }
 
-func (t runPhaseDescriptor) Expr() []byte { return lungo.InductiveExpr(40) }
+func (t runPhaseDescriptor) Expr() []byte { return lungo.InductiveExpr(42) }
 
 func (t runPhaseDescriptor) Encode(w *lungo.Writer, v RunPhase) error {
 	switch x := v.(type) {
@@ -3616,7 +3804,7 @@ func RunOutcomeType() lungo.Type[RunOutcome] {
 	return runOutcomeDescriptor{}
 }
 
-func (t runOutcomeDescriptor) Expr() []byte { return lungo.InductiveExpr(41) }
+func (t runOutcomeDescriptor) Expr() []byte { return lungo.InductiveExpr(43) }
 
 func (t runOutcomeDescriptor) Encode(w *lungo.Writer, v RunOutcome) error {
 	switch x := v.(type) {
@@ -3727,7 +3915,7 @@ func RunAskType() lungo.Type[RunAsk] {
 	return runAskDescriptor{}
 }
 
-func (t runAskDescriptor) Expr() []byte { return lungo.InductiveExpr(42) }
+func (t runAskDescriptor) Expr() []byte { return lungo.InductiveExpr(44) }
 
 func (t runAskDescriptor) Encode(w *lungo.Writer, v RunAsk) error {
 	switch x := v.(type) {
@@ -3816,7 +4004,7 @@ func RunNextType() lungo.Type[RunNext] {
 	return runNextDescriptor{}
 }
 
-func (t runNextDescriptor) Expr() []byte { return lungo.InductiveExpr(43) }
+func (t runNextDescriptor) Expr() []byte { return lungo.InductiveExpr(45) }
 
 func (t runNextDescriptor) Encode(w *lungo.Writer, v RunNext) error {
 	w.U32(0)
@@ -3904,7 +4092,7 @@ func StepStateType() lungo.Type[StepState] {
 	return stepStateDescriptor{}
 }
 
-func (t stepStateDescriptor) Expr() []byte { return lungo.InductiveExpr(44) }
+func (t stepStateDescriptor) Expr() []byte { return lungo.InductiveExpr(46) }
 
 func (t stepStateDescriptor) Encode(w *lungo.Writer, v StepState) error {
 	switch x := v.(type) {
@@ -4053,7 +4241,7 @@ func StepReportType() lungo.Type[StepReport] {
 	return stepReportDescriptor{}
 }
 
-func (t stepReportDescriptor) Expr() []byte { return lungo.InductiveExpr(45) }
+func (t stepReportDescriptor) Expr() []byte { return lungo.InductiveExpr(47) }
 
 func (t stepReportDescriptor) Encode(w *lungo.Writer, v StepReport) error {
 	switch x := v.(type) {
@@ -4176,7 +4364,7 @@ func ConstraintType() lungo.Type[Constraint] {
 	return constraintDescriptor{}
 }
 
-func (t constraintDescriptor) Expr() []byte { return lungo.InductiveExpr(46) }
+func (t constraintDescriptor) Expr() []byte { return lungo.InductiveExpr(48) }
 
 func (t constraintDescriptor) Encode(w *lungo.Writer, v Constraint) error {
 	switch x := v.(type) {
@@ -4249,7 +4437,7 @@ func PoolType() lungo.Type[Pool] {
 	return poolDescriptor{}
 }
 
-func (t poolDescriptor) Expr() []byte { return lungo.InductiveExpr(47) }
+func (t poolDescriptor) Expr() []byte { return lungo.InductiveExpr(49) }
 
 func (t poolDescriptor) Encode(w *lungo.Writer, v Pool) error {
 	w.U32(0)
@@ -4320,7 +4508,7 @@ func RulesType() lungo.Type[Rules] {
 	return rulesDescriptor{}
 }
 
-func (t rulesDescriptor) Expr() []byte { return lungo.InductiveExpr(48) }
+func (t rulesDescriptor) Expr() []byte { return lungo.InductiveExpr(50) }
 
 func (t rulesDescriptor) Encode(w *lungo.Writer, v Rules) error {
 	switch x := v.(type) {
@@ -4410,7 +4598,7 @@ func WfAskType() lungo.Type[WfAsk] {
 	return wfAskDescriptor{}
 }
 
-func (t wfAskDescriptor) Expr() []byte { return lungo.InductiveExpr(49) }
+func (t wfAskDescriptor) Expr() []byte { return lungo.InductiveExpr(51) }
 
 func (t wfAskDescriptor) Encode(w *lungo.Writer, v WfAsk) error {
 	switch x := v.(type) {
@@ -4513,7 +4701,7 @@ func BuildType() lungo.Type[Build] {
 	return buildDescriptor{}
 }
 
-func (t buildDescriptor) Expr() []byte { return lungo.InductiveExpr(50) }
+func (t buildDescriptor) Expr() []byte { return lungo.InductiveExpr(52) }
 
 func (t buildDescriptor) Encode(w *lungo.Writer, v Build) error {
 	w.U32(0)
@@ -4594,7 +4782,7 @@ func RunActType() lungo.Type[RunAct] {
 	return runActDescriptor{}
 }
 
-func (t runActDescriptor) Expr() []byte { return lungo.InductiveExpr(51) }
+func (t runActDescriptor) Expr() []byte { return lungo.InductiveExpr(53) }
 
 func (t runActDescriptor) Encode(w *lungo.Writer, v RunAct) error {
 	switch x := v.(type) {
@@ -4694,7 +4882,7 @@ func ValuesType() lungo.Type[Values] {
 	return valuesDescriptor{}
 }
 
-func (t valuesDescriptor) Expr() []byte { return lungo.InductiveExpr(52) }
+func (t valuesDescriptor) Expr() []byte { return lungo.InductiveExpr(54) }
 
 func (t valuesDescriptor) Encode(w *lungo.Writer, v Values) error {
 	switch x := v.(type) {
@@ -5873,14 +6061,51 @@ func RouteNearness(given formal.Wf, target formal.Wf) (result lungo.Pair[*big.In
 	return lungo.DecodeValue(program(), status, out, lungo.PairType(lungo.NatType, lungo.NatType))
 }
 
-// RoutesInOrder is Lean's CapDAG.Exec.routesInOrder : TaggedUrn.Exec.Wf → List (List CapDAG.Exec.WfCap × TaggedUrn.Exec.Wf) → List Nat
-func RoutesInOrder(target formal.Wf, routes []lungo.Pair[[]WfCap, formal.Wf]) (result []*big.Int, err error) {
+// RouteStepUse is Lean's CapDAG.Exec.routeStepUse : Bool → List CapDAG.Exec.RouteStep → TaggedUrn.Exec.Wf → CapDAG.Exec.RouteStep → CapDAG.StepUse
+func RouteStepUse(many bool, path []RouteStep, here formal.Wf, s RouteStep) (result StepUse, err error) {
 	w := lungo.NewCall(program())
 	defer w.Release()
+	if err = lungo.BoolType.Encode(w, many); err != nil {
+		return
+	}
+	if err = lungo.ListType(RouteStepType()).Encode(w, path); err != nil {
+		return
+	}
+	if err = extWfType().Encode(w, here); err != nil {
+		return
+	}
+	if err = RouteStepType().Encode(w, s); err != nil {
+		return
+	}
+	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dExec_drouteStepUse), w.Bytes())
+	return lungo.DecodeValue(program(), status, out, StepUseType())
+}
+
+// RouteWork is Lean's CapDAG.Exec.routeWork : Bool → List CapDAG.Exec.RouteStep → Nat
+func RouteWork(many bool, steps []RouteStep) (result *big.Int, err error) {
+	w := lungo.NewCall(program())
+	defer w.Release()
+	if err = lungo.BoolType.Encode(w, many); err != nil {
+		return
+	}
+	if err = lungo.ListType(RouteStepType()).Encode(w, steps); err != nil {
+		return
+	}
+	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dExec_drouteWork), w.Bytes())
+	return lungo.DecodeValue(program(), status, out, lungo.NatType)
+}
+
+// RoutesInOrder is Lean's CapDAG.Exec.routesInOrder : Bool → TaggedUrn.Exec.Wf → List (List CapDAG.Exec.RouteStep × TaggedUrn.Exec.Wf) → List Nat
+func RoutesInOrder(many bool, target formal.Wf, routes []lungo.Pair[[]RouteStep, formal.Wf]) (result []*big.Int, err error) {
+	w := lungo.NewCall(program())
+	defer w.Release()
+	if err = lungo.BoolType.Encode(w, many); err != nil {
+		return
+	}
 	if err = extWfType().Encode(w, target); err != nil {
 		return
 	}
-	if err = lungo.ListType(lungo.PairType(lungo.ListType(WfCapType()), extWfType())).Encode(w, routes); err != nil {
+	if err = lungo.ListType(lungo.PairType(lungo.ListType(RouteStepType()), extWfType())).Encode(w, routes); err != nil {
 		return
 	}
 	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dExec_droutesInOrder), w.Bytes())
@@ -5952,6 +6177,26 @@ func Splits(u formal.Wf) (result []formal.Wf, err error) {
 	}
 	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dExec_dsplits), w.Bytes())
 	return lungo.DecodeValue(program(), status, out, lungo.ListType(extWfType()))
+}
+
+// StepReaches is Lean's CapDAG.Exec.stepReaches : Bool → Bool → TaggedUrn.Exec.Wf → CapDAG.Exec.RouteStep → Bool
+func StepReaches(many bool, alone bool, here formal.Wf, s RouteStep) (result bool, err error) {
+	w := lungo.NewCall(program())
+	defer w.Release()
+	if err = lungo.BoolType.Encode(w, many); err != nil {
+		return
+	}
+	if err = lungo.BoolType.Encode(w, alone); err != nil {
+		return
+	}
+	if err = extWfType().Encode(w, here); err != nil {
+		return
+	}
+	if err = RouteStepType().Encode(w, s); err != nil {
+		return
+	}
+	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dExec_dstepReaches), w.Bytes())
+	return lungo.DecodeValue(program(), status, out, lungo.BoolType)
 }
 
 // TargetHoldsFile is Lean's CapDAG.Exec.targetHoldsFile : List TaggedUrn.Exec.Wf → TaggedUrn.Exec.Wf → Bool
