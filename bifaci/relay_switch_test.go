@@ -2432,6 +2432,52 @@ func Test1897_unhealthy_master_inventory_retained_but_not_routable(t *testing.T)
 	}
 }
 
+// TEST7502: a cartridge one host serves and another host refuses, as a copy
+// of it, stays in the inventory both ways: the attached record first, then the
+// refused one with its reason.
+func Test7502_a_refused_copy_of_a_served_cartridge_stays_in_the_inventory(t *testing.T) {
+	served := testManifestWithCaps([]string{testCapIdentity})
+	record := served["installed_cartridges"].([]interface{})[0].(map[string]interface{})
+	copied := map[string]interface{}{}
+	for k, v := range record {
+		copied[k] = v
+	}
+	copied["cap_groups"] = []interface{}{}
+	copied["attachment_error"] = map[string]interface{}{
+		"kind": "duplicate", "message": "there are two of it", "detected_at_unix_seconds": 0,
+	}
+	refused := map[string]interface{}{"installed_cartridges": []interface{}{copied}}
+
+	// The host that refuses it is there first.
+	sockets := []SocketPair{}
+	for i, manifest := range []map[string]interface{}{refused, served} {
+		engineRead, slaveWrite := net.Pipe()
+		slaveRead, engineWrite := net.Pipe()
+		go func() {
+			reader := NewFrameReader(slaveRead)
+			writer := NewFrameWriter(slaveWrite)
+			if !serveRelayHandshakeWith(t, reader, writer, manifest) {
+				return
+			}
+			for {
+				if _, err := reader.ReadFrame(); err != nil {
+					return
+				}
+			}
+		}()
+		sockets = append(sockets, SocketPair{ID: fmt.Sprintf("test-master-%d", i), Read: engineRead, Write: engineWrite})
+	}
+	sw, err := NewRelaySwitch(sockets, HostPolicy{Network: NetworkPolicyFull})
+	require.NoError(t, err)
+
+	inventory := sw.InstalledCartridges()
+	require.Len(t, inventory, 2, "the refusal is not hidden behind the served one")
+	assert.Nil(t, inventory[0].AttachmentError)
+	require.NotNil(t, inventory[1].AttachmentError)
+	assert.Equal(t, "there are two of it", inventory[1].AttachmentError.Message)
+	assert.Equal(t, inventory[0].Sha256, inventory[1].Sha256)
+}
+
 // TEST1898: the routable-capability watch (SubscribeCapabilities). A
 // subscriber must receive the CURRENT routable cap set on subscribe even
 // though it was rebuilt during construction — BEFORE any receiver existed

@@ -2558,16 +2558,24 @@ func installedIdentityKey(ic InstalledCartridgeRecord) string {
 // cartridges disappeared" symptom on every transient master flap. The
 // reachability story lives in RuntimeStats.Running per cartridge, not in
 // whether the parent master happens to be unhealthy at this tick. Dedup
-// is on the full identity tuple.
+// is on the full identity tuple. One host may refuse a copy of a cartridge
+// another host serves: both records stay, or the refusal would be said
+// nowhere. The attached ones come first: they serve, and are what a lookup by
+// id finds.
 func (sw *RelaySwitch) rebuildInstalledCartridges() {
-	seen := make(map[string]bool)
 	result := []InstalledCartridgeRecord{}
-	for _, master := range sw.masters {
-		for _, ic := range master.installedCartridges {
-			key := installedIdentityKey(ic)
-			if !seen[key] {
-				seen[key] = true
-				result = append(result, ic)
+	for _, refused := range []bool{false, true} {
+		seen := make(map[string]bool)
+		for _, master := range sw.masters {
+			for _, ic := range master.installedCartridges {
+				if (ic.AttachmentError != nil) != refused {
+					continue
+				}
+				key := installedIdentityKey(ic)
+				if !seen[key] {
+					seen[key] = true
+					result = append(result, ic)
+				}
 			}
 		}
 	}
