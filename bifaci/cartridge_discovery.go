@@ -19,10 +19,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
+
+	model "github.com/machinefabric/capdag-go/formal"
 )
 
 // ProbeStderrTail is how much of what a probed cartridge writes on stderr is
@@ -210,7 +214,7 @@ func CartridgeAdmission(cj *CartridgeJson, terms AttachTerms) (*BundledCartridge
 		case bundled:
 			remedy = "The build that bundled it is inconsistent: its bundle holds a cartridge for another fabric manifest."
 		case cj.RegistryURL != nil:
-			remedy = "Remove it and install it again from its registry."
+			remedy = "It needs an update from its registry."
 		default:
 			remedy = fmt.Sprintf("Rebuild it with MFR_FABRIC_MANIFEST_VERSION=%d and install it again.", ours)
 		}
@@ -265,8 +269,8 @@ func CartridgeAdmission(cj *CartridgeJson, terms AttachTerms) (*BundledCartridge
 // NewestVersionDir is the newest of a cartridge's installed version
 // directories, by their names, in the order the registry gives versions
 // (compareVersions: dotted numbers compared as numbers, so 1.174.0 is newer
-// than 1.99.0). Every host attaches this one and only this one, so what a
-// roster shows for a cartridge is what a run uses. Empty for no directories.
+// than 1.99.0). A host attaches this one of a dev cartridge's versions,
+// whatever it was built for. Empty for no directories.
 func NewestVersionDir(versionDirs []string) string {
 	newest := ""
 	for _, dir := range versionDirs {
@@ -275,6 +279,43 @@ func NewestVersionDir(versionDirs []string) string {
 		}
 	}
 	return newest
+}
+
+// HeldVersionDir is the one of a registry cartridge's version directories in
+// folder that a host reading fabric manifest pin shows, and runs when it is
+// admitted: the newest built for that manifest, whatever lies beside it; else a
+// version whose record cannot be read, which is refused and never looked past;
+// else the newest, which needs an update for this host. Which one is the proved
+// model's to say (CapDAG.Registry.Held). Empty for no directories.
+func HeldVersionDir(versionDirs []string, folder RegistryFolder, pin uint32) string {
+	dirs := append([]string(nil), versionDirs...)
+	sort.SliceStable(dirs, func(i, j int) bool {
+		return compareVersions(filepath.Base(dirs[i]), filepath.Base(dirs[j])) > 0
+	})
+	versions := make([]model.InstalledVersion, len(dirs))
+	for i, dir := range dirs {
+		cj, err := ReadCartridgeJsonFromDir(dir, folder)
+		// What a bundled one is held to is for CartridgeAdmission to say.
+		if err != nil || (cj.InstalledFrom != nil && *cj.InstalledFrom == CartridgeInstallSourceBundle) {
+			versions[i] = model.InstalledVersionUnreadable{}
+			continue
+		}
+		versions[i] = model.InstalledVersionBuiltFor{Manifest: new(big.Int).SetUint64(uint64(cj.FabricManifestVersion))}
+	}
+	taken, err := model.TakeVersion(versions, new(big.Int).SetUint64(uint64(pin)))
+	if err != nil {
+		panic(fmt.Sprintf("BUG: the model of installed versions failed: %v", err))
+	}
+	switch t := taken.(type) {
+	case model.TakenVersionRuns:
+		return dirs[t.At.Int64()]
+	case model.TakenVersionUnreadable:
+		return dirs[t.At.Int64()]
+	case model.TakenVersionOtherManifest:
+		return dirs[t.At.Int64()]
+	default:
+		return ""
+	}
 }
 
 // unixSecondsNow is the current wall-clock time as Unix seconds, for stamping
@@ -443,6 +484,9 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 		}
 
 		versionDir := NewestVersionDir(versionDirs)
+		if folderErr == nil && folder.Charter != nil {
+			versionDir = HeldVersionDir(versionDirs, folder, identity.FabricManifestVersion)
+		}
 
 		pathDerivedName := filepath.Base(nameDir)
 		pathDerivedVersion := filepath.Base(versionDir)

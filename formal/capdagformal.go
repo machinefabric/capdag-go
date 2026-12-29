@@ -3495,6 +3495,204 @@ func (t stepUseDescriptor) Decode(r *lungo.Reader) (StepUse, error) {
 	return nil, lungo.Malformed("constructor index %d of CapDAG.StepUse", c)
 }
 
+// InstalledVersion is Lean's CapDAG.Registry.Held.InstalledVersion: one of InstalledVersionBuiltFor, InstalledVersionUnreadable.
+type InstalledVersion interface{ isInstalledVersion() }
+
+// InstalledVersionBuiltFor is Lean's CapDAG.Registry.Held.InstalledVersion.builtFor.
+type InstalledVersionBuiltFor struct {
+	Manifest *big.Int
+}
+
+func (InstalledVersionBuiltFor) isInstalledVersion() {}
+
+// InstalledVersionUnreadable is Lean's CapDAG.Registry.Held.InstalledVersion.unreadable.
+type InstalledVersionUnreadable struct{}
+
+func (InstalledVersionUnreadable) isInstalledVersion() {}
+
+// InstalledVersionFingerprint is the layout fingerprint of Lean's CapDAG.Registry.Held.InstalledVersion: a package using InstalledVersion from this one checks it.
+const InstalledVersionFingerprint = "bbe859bea390aac464ba91924fc043a531cdff028c73df1ad6c9431ea442964d"
+
+type installedVersionDescriptor struct{}
+
+// InstalledVersionType describes CapDAG.Registry.Held.InstalledVersion for polymorphic functions.
+func InstalledVersionType() lungo.Type[InstalledVersion] {
+	return installedVersionDescriptor{}
+}
+
+func (t installedVersionDescriptor) Expr() []byte { return lungo.InductiveExpr(40) }
+
+func (t installedVersionDescriptor) Encode(w *lungo.Writer, v InstalledVersion) error {
+	switch x := v.(type) {
+	case InstalledVersionBuiltFor:
+		w.U32(0)
+		if err := lungo.NatType.Encode(w, x.Manifest); err != nil {
+			return err
+		}
+		return nil
+	case *InstalledVersionBuiltFor:
+		if x == nil {
+			return lungo.Malformed("a nil *InstalledVersionBuiltFor")
+		}
+		return t.Encode(w, *x)
+	case InstalledVersionUnreadable:
+		w.U32(1)
+		return nil
+	case *InstalledVersionUnreadable:
+		if x == nil {
+			return lungo.Malformed("a nil *InstalledVersionUnreadable")
+		}
+		return t.Encode(w, *x)
+	}
+	return lungo.Malformed("a nil InstalledVersion")
+}
+
+func (t installedVersionDescriptor) Decode(r *lungo.Reader) (InstalledVersion, error) {
+	c, err := r.U32()
+	if err != nil {
+		return nil, err
+	}
+	switch c {
+	case 0:
+		var v InstalledVersionBuiltFor
+		f0, err := lungo.NatType.Decode(r)
+		if err != nil {
+			return nil, err
+		}
+		v.Manifest = f0
+		return v, nil
+	case 1:
+		var v InstalledVersionUnreadable
+		return v, nil
+	}
+	return nil, lungo.Malformed("constructor index %d of CapDAG.Registry.Held.InstalledVersion", c)
+}
+
+// TakenVersion is Lean's CapDAG.Registry.Held.TakenVersion: one of TakenVersionRuns, TakenVersionUnreadable, TakenVersionOtherManifest, TakenVersionNothing.
+type TakenVersion interface{ isTakenVersion() }
+
+// TakenVersionRuns is Lean's CapDAG.Registry.Held.TakenVersion.runs.
+type TakenVersionRuns struct {
+	At *big.Int
+}
+
+func (TakenVersionRuns) isTakenVersion() {}
+
+// TakenVersionUnreadable is Lean's CapDAG.Registry.Held.TakenVersion.unreadable.
+type TakenVersionUnreadable struct {
+	At *big.Int
+}
+
+func (TakenVersionUnreadable) isTakenVersion() {}
+
+// TakenVersionOtherManifest is Lean's CapDAG.Registry.Held.TakenVersion.otherManifest.
+type TakenVersionOtherManifest struct {
+	At *big.Int
+}
+
+func (TakenVersionOtherManifest) isTakenVersion() {}
+
+// TakenVersionNothing is Lean's CapDAG.Registry.Held.TakenVersion.nothing.
+type TakenVersionNothing struct{}
+
+func (TakenVersionNothing) isTakenVersion() {}
+
+// TakenVersionFingerprint is the layout fingerprint of Lean's CapDAG.Registry.Held.TakenVersion: a package using TakenVersion from this one checks it.
+const TakenVersionFingerprint = "0caad42faacb882f5f21d80c62197e65ab2586e9e1c457dc08cc3e07c2f6d07f"
+
+type takenVersionDescriptor struct{}
+
+// TakenVersionType describes CapDAG.Registry.Held.TakenVersion for polymorphic functions.
+func TakenVersionType() lungo.Type[TakenVersion] {
+	return takenVersionDescriptor{}
+}
+
+func (t takenVersionDescriptor) Expr() []byte { return lungo.InductiveExpr(41) }
+
+func (t takenVersionDescriptor) Encode(w *lungo.Writer, v TakenVersion) error {
+	switch x := v.(type) {
+	case TakenVersionRuns:
+		w.U32(0)
+		if err := lungo.NatType.Encode(w, x.At); err != nil {
+			return err
+		}
+		return nil
+	case *TakenVersionRuns:
+		if x == nil {
+			return lungo.Malformed("a nil *TakenVersionRuns")
+		}
+		return t.Encode(w, *x)
+	case TakenVersionUnreadable:
+		w.U32(1)
+		if err := lungo.NatType.Encode(w, x.At); err != nil {
+			return err
+		}
+		return nil
+	case *TakenVersionUnreadable:
+		if x == nil {
+			return lungo.Malformed("a nil *TakenVersionUnreadable")
+		}
+		return t.Encode(w, *x)
+	case TakenVersionOtherManifest:
+		w.U32(2)
+		if err := lungo.NatType.Encode(w, x.At); err != nil {
+			return err
+		}
+		return nil
+	case *TakenVersionOtherManifest:
+		if x == nil {
+			return lungo.Malformed("a nil *TakenVersionOtherManifest")
+		}
+		return t.Encode(w, *x)
+	case TakenVersionNothing:
+		w.U32(3)
+		return nil
+	case *TakenVersionNothing:
+		if x == nil {
+			return lungo.Malformed("a nil *TakenVersionNothing")
+		}
+		return t.Encode(w, *x)
+	}
+	return lungo.Malformed("a nil TakenVersion")
+}
+
+func (t takenVersionDescriptor) Decode(r *lungo.Reader) (TakenVersion, error) {
+	c, err := r.U32()
+	if err != nil {
+		return nil, err
+	}
+	switch c {
+	case 0:
+		var v TakenVersionRuns
+		f0, err := lungo.NatType.Decode(r)
+		if err != nil {
+			return nil, err
+		}
+		v.At = f0
+		return v, nil
+	case 1:
+		var v TakenVersionUnreadable
+		f0, err := lungo.NatType.Decode(r)
+		if err != nil {
+			return nil, err
+		}
+		v.At = f0
+		return v, nil
+	case 2:
+		var v TakenVersionOtherManifest
+		f0, err := lungo.NatType.Decode(r)
+		if err != nil {
+			return nil, err
+		}
+		v.At = f0
+		return v, nil
+	case 3:
+		var v TakenVersionNothing
+		return v, nil
+	}
+	return nil, lungo.Malformed("constructor index %d of CapDAG.Registry.Held.TakenVersion", c)
+}
+
 // Listed is Lean's CapDAG.Registry.Install.Listed.
 type Listed struct {
 	Version string
@@ -3511,7 +3709,7 @@ func ListedType() lungo.Type[Listed] {
 	return listedDescriptor{}
 }
 
-func (t listedDescriptor) Expr() []byte { return lungo.InductiveExpr(40) }
+func (t listedDescriptor) Expr() []byte { return lungo.InductiveExpr(42) }
 
 func (t listedDescriptor) Encode(w *lungo.Writer, v Listed) error {
 	w.U32(0)
@@ -3585,7 +3783,7 @@ func ChoiceType() lungo.Type[Choice] {
 	return choiceDescriptor{}
 }
 
-func (t choiceDescriptor) Expr() []byte { return lungo.InductiveExpr(41) }
+func (t choiceDescriptor) Expr() []byte { return lungo.InductiveExpr(43) }
 
 func (t choiceDescriptor) Encode(w *lungo.Writer, v Choice) error {
 	switch x := v.(type) {
@@ -3704,7 +3902,7 @@ func SourceType() lungo.Type[Source] {
 	return sourceDescriptor{}
 }
 
-func (t sourceDescriptor) Expr() []byte { return lungo.InductiveExpr(42) }
+func (t sourceDescriptor) Expr() []byte { return lungo.InductiveExpr(44) }
 
 func (t sourceDescriptor) Encode(w *lungo.Writer, v Source) error {
 	switch x := v.(type) {
@@ -3799,7 +3997,7 @@ func RunPhaseType() lungo.Type[RunPhase] {
 	return runPhaseDescriptor{}
 }
 
-func (t runPhaseDescriptor) Expr() []byte { return lungo.InductiveExpr(43) }
+func (t runPhaseDescriptor) Expr() []byte { return lungo.InductiveExpr(45) }
 
 func (t runPhaseDescriptor) Encode(w *lungo.Writer, v RunPhase) error {
 	switch x := v.(type) {
@@ -3899,7 +4097,7 @@ func RunOutcomeType() lungo.Type[RunOutcome] {
 	return runOutcomeDescriptor{}
 }
 
-func (t runOutcomeDescriptor) Expr() []byte { return lungo.InductiveExpr(44) }
+func (t runOutcomeDescriptor) Expr() []byte { return lungo.InductiveExpr(46) }
 
 func (t runOutcomeDescriptor) Encode(w *lungo.Writer, v RunOutcome) error {
 	switch x := v.(type) {
@@ -4010,7 +4208,7 @@ func RunAskType() lungo.Type[RunAsk] {
 	return runAskDescriptor{}
 }
 
-func (t runAskDescriptor) Expr() []byte { return lungo.InductiveExpr(45) }
+func (t runAskDescriptor) Expr() []byte { return lungo.InductiveExpr(47) }
 
 func (t runAskDescriptor) Encode(w *lungo.Writer, v RunAsk) error {
 	switch x := v.(type) {
@@ -4099,7 +4297,7 @@ func RunNextType() lungo.Type[RunNext] {
 	return runNextDescriptor{}
 }
 
-func (t runNextDescriptor) Expr() []byte { return lungo.InductiveExpr(46) }
+func (t runNextDescriptor) Expr() []byte { return lungo.InductiveExpr(48) }
 
 func (t runNextDescriptor) Encode(w *lungo.Writer, v RunNext) error {
 	w.U32(0)
@@ -4187,7 +4385,7 @@ func StepStateType() lungo.Type[StepState] {
 	return stepStateDescriptor{}
 }
 
-func (t stepStateDescriptor) Expr() []byte { return lungo.InductiveExpr(47) }
+func (t stepStateDescriptor) Expr() []byte { return lungo.InductiveExpr(49) }
 
 func (t stepStateDescriptor) Encode(w *lungo.Writer, v StepState) error {
 	switch x := v.(type) {
@@ -4336,7 +4534,7 @@ func StepReportType() lungo.Type[StepReport] {
 	return stepReportDescriptor{}
 }
 
-func (t stepReportDescriptor) Expr() []byte { return lungo.InductiveExpr(48) }
+func (t stepReportDescriptor) Expr() []byte { return lungo.InductiveExpr(50) }
 
 func (t stepReportDescriptor) Encode(w *lungo.Writer, v StepReport) error {
 	switch x := v.(type) {
@@ -4459,7 +4657,7 @@ func ConstraintType() lungo.Type[Constraint] {
 	return constraintDescriptor{}
 }
 
-func (t constraintDescriptor) Expr() []byte { return lungo.InductiveExpr(49) }
+func (t constraintDescriptor) Expr() []byte { return lungo.InductiveExpr(51) }
 
 func (t constraintDescriptor) Encode(w *lungo.Writer, v Constraint) error {
 	switch x := v.(type) {
@@ -4532,7 +4730,7 @@ func PoolType() lungo.Type[Pool] {
 	return poolDescriptor{}
 }
 
-func (t poolDescriptor) Expr() []byte { return lungo.InductiveExpr(50) }
+func (t poolDescriptor) Expr() []byte { return lungo.InductiveExpr(52) }
 
 func (t poolDescriptor) Encode(w *lungo.Writer, v Pool) error {
 	w.U32(0)
@@ -4603,7 +4801,7 @@ func RulesType() lungo.Type[Rules] {
 	return rulesDescriptor{}
 }
 
-func (t rulesDescriptor) Expr() []byte { return lungo.InductiveExpr(51) }
+func (t rulesDescriptor) Expr() []byte { return lungo.InductiveExpr(53) }
 
 func (t rulesDescriptor) Encode(w *lungo.Writer, v Rules) error {
 	switch x := v.(type) {
@@ -4693,7 +4891,7 @@ func WfAskType() lungo.Type[WfAsk] {
 	return wfAskDescriptor{}
 }
 
-func (t wfAskDescriptor) Expr() []byte { return lungo.InductiveExpr(52) }
+func (t wfAskDescriptor) Expr() []byte { return lungo.InductiveExpr(54) }
 
 func (t wfAskDescriptor) Encode(w *lungo.Writer, v WfAsk) error {
 	switch x := v.(type) {
@@ -4796,7 +4994,7 @@ func BuildType() lungo.Type[Build] {
 	return buildDescriptor{}
 }
 
-func (t buildDescriptor) Expr() []byte { return lungo.InductiveExpr(53) }
+func (t buildDescriptor) Expr() []byte { return lungo.InductiveExpr(55) }
 
 func (t buildDescriptor) Encode(w *lungo.Writer, v Build) error {
 	w.U32(0)
@@ -4877,7 +5075,7 @@ func RunActType() lungo.Type[RunAct] {
 	return runActDescriptor{}
 }
 
-func (t runActDescriptor) Expr() []byte { return lungo.InductiveExpr(54) }
+func (t runActDescriptor) Expr() []byte { return lungo.InductiveExpr(56) }
 
 func (t runActDescriptor) Encode(w *lungo.Writer, v RunAct) error {
 	switch x := v.(type) {
@@ -4977,7 +5175,7 @@ func ValuesType() lungo.Type[Values] {
 	return valuesDescriptor{}
 }
 
-func (t valuesDescriptor) Expr() []byte { return lungo.InductiveExpr(55) }
+func (t valuesDescriptor) Expr() []byte { return lungo.InductiveExpr(57) }
 
 func (t valuesDescriptor) Encode(w *lungo.Writer, v Values) error {
 	switch x := v.(type) {
@@ -6320,6 +6518,34 @@ func WithinComplete(stated formal.Wf, output formal.Wf) (result bool, err error)
 	}
 	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dExec_dwithinComplete), w.Bytes())
 	return lungo.DecodeValue(program(), status, out, lungo.BoolType)
+}
+
+// ReplacedVersions is Lean's CapDAG.Registry.Held.replacedVersions : List CapDAG.Registry.Held.InstalledVersion → Nat → List Nat
+func ReplacedVersions(versions []InstalledVersion, pin *big.Int) (result []*big.Int, err error) {
+	w := lungo.NewCall(program())
+	defer w.Release()
+	if err = lungo.ListType(InstalledVersionType()).Encode(w, versions); err != nil {
+		return
+	}
+	if err = lungo.NatType.Encode(w, pin); err != nil {
+		return
+	}
+	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dRegistry_dHeld_dreplacedVersions), w.Bytes())
+	return lungo.DecodeValue(program(), status, out, lungo.ListType(lungo.NatType))
+}
+
+// TakeVersion is Lean's CapDAG.Registry.Held.takeVersion : List CapDAG.Registry.Held.InstalledVersion → Nat → CapDAG.Registry.Held.TakenVersion
+func TakeVersion(versions []InstalledVersion, pin *big.Int) (result TakenVersion, err error) {
+	w := lungo.NewCall(program())
+	defer w.Release()
+	if err = lungo.ListType(InstalledVersionType()).Encode(w, versions); err != nil {
+		return
+	}
+	if err = lungo.NatType.Encode(w, pin); err != nil {
+		return
+	}
+	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dRegistry_dHeld_dtakeVersion), w.Bytes())
+	return lungo.DecodeValue(program(), status, out, TakenVersionType())
 }
 
 // Resolve is Lean's CapDAG.Registry.Install.resolve : String → List CapDAG.Registry.Install.Listed → String → Nat → CapDAG.Registry.Install.Choice

@@ -145,9 +145,38 @@ func Test1907_the_newest_version_is_chosen_by_number_not_text(t *testing.T) {
 	assert.Equal(t, "1.174.414", out[0].Version)
 }
 
+// TEST7501: of a registry cartridge's versions a host takes the newest built for
+// its own fabric manifest, whatever lies beside it, so hosts of two manifests
+// share a folder; where all are for other manifests it shows the newest, as in
+// need of an update.
+func Test7501_a_host_takes_the_newest_version_of_its_own_manifest(t *testing.T) {
+	shown := func(manifests map[string]uint32) DiscoveredCartridge {
+		root := t.TempDir()
+		storeTestCharter(t, root, testCartridgesSlug, cartridgesCharter(testCartridgesAnchor, testCartridgesSlug))
+		for version, manifest := range manifests {
+			json := strings.Replace(registryCartridgeJSON(testCartridgesAnchor, "nightly", manifest),
+				`"version":"1.0.0"`, `"version":"`+version+`"`, 1)
+			installFixture(t, root, testCartridgesSlug, "nightly", "cart", version, &json, "cart")
+		}
+		out, err := DiscoverCartridges(root, nightlyDevIdentity())
+		require.NoError(t, err)
+		require.Len(t, out, 1)
+		return out[0]
+	}
+	// The fixture is no cartridge that answers, so one that is taken gets as
+	// far as its probe.
+	own := shown(map[string]uint32{"1.98.0": 1, "1.99.0": 1, "1.174.414": 2})
+	assert.Equal(t, "1.99.0", own.Version)
+	assert.Equal(t, CartridgeAttachmentErrorKindHandshakeFailed, own.Error.Kind)
+	other := shown(map[string]uint32{"1.99.0": 2, "1.174.414": 3})
+	assert.Equal(t, "1.174.414", other.Version)
+	assert.Equal(t, CartridgeAttachmentErrorKindFabricManifestVersionMismatch, other.Error.Kind)
+	assert.True(t, strings.HasSuffix(other.Error.Message, "It needs an update from its registry."))
+}
+
 // TEST1908: a cartridge stamped for another fabric manifest is refused naming
 // it, its version, its manifest and the host's, with the remedy that fits
-// where it came from: a registry install is installed again, a dev cartridge
+// where it came from: a registry install needs an update, a dev cartridge
 // rebuilt, and a bundled one means the build is wrong.
 func Test1908_a_manifest_refusal_names_both_manifests_and_the_remedy(t *testing.T) {
 	terms := AttachTerms{
@@ -182,7 +211,7 @@ func Test1908_a_manifest_refusal_names_both_manifests_and_the_remedy(t *testing.
 	assert.Equal(t, CartridgeAttachmentErrorKindFabricManifestVersionMismatch, installed.Kind)
 	assert.Equal(t,
 		"imagecartridge 1.174.414 was installed for fabric manifest 12, and this host reads "+
-			"fabric manifest 13. Remove it and install it again from its registry.",
+			"fabric manifest 13. It needs an update from its registry.",
 		installed.Message)
 	// Provenance other than `bundle` carries no meaning: a registry_url is
 	// what makes it a registry install.
