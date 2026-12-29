@@ -5,8 +5,6 @@ import (
 	"math/big"
 	"sort"
 
-	lungo "github.com/machinefabric/lungo-go"
-
 	"github.com/machinefabric/capdag-go/cap"
 	"github.com/machinefabric/capdag-go/fabric"
 	capformal "github.com/machinefabric/capdag-go/formal"

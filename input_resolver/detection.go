@@ -312,7 +312,7 @@ func survivingCandidates(read content, candidates []fileMediaCandidate, verdict 
 	}
 	survivors := make([]*urn.MediaUrn, 0, len(candidates))
 	for i, c := range candidates {
-		if decided(model.Stands(modelled, owners, claims, modelled[i])) {
+		if decided(model.DetectStands(modelled, owners, claims, modelled[i])) {
 			survivors = append(survivors, c.urn)
 		}
 	}
@@ -328,7 +328,7 @@ func standingKinds(candidates []fileMediaCandidate) []*urn.MediaUrn {
 	}
 	kinds := make([]*urn.MediaUrn, 0, len(candidates))
 	for i, c := range candidates {
-		if decided(model.Stands(modelled, nil, nil, modelled[i])) {
+		if decided(model.DetectStands(modelled, nil, nil, modelled[i])) {
 			kinds = append(kinds, c.urn)
 		}
 	}

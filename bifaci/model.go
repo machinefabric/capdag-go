@@ -224,7 +224,7 @@ func (r *ReceivedFlow) Receive(frame *Frame) error {
 	default:
 		emitted = model.EmittedOther{}
 	}
-	stepped := decided(model.Step(r.state, emitted))
+	stepped := decided(model.EmissionStep(r.state, emitted))
 	if !stepped.Ok {
 		return fmt.Errorf("%s", describeViolation(stepped.Error))
 	}
