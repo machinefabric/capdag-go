@@ -39,6 +39,7 @@ const ProbeStderrTail = 4096
 // probeStderr is a probed cartridge's stderr, drained to its end, keeping
 // the last ProbeStderrTail bytes.
 type probeStderr struct {
+	mu    sync.Mutex
 	bytes []byte
 	done  chan struct{}
 }
@@ -50,10 +51,12 @@ func drainProbeStderr(stream io.Reader) *probeStderr {
 		buffer := make([]byte, 4096)
 		for {
 			read, err := stream.Read(buffer)
+			tail.mu.Lock()
 			tail.bytes = append(tail.bytes, buffer[:read]...)
 			if len(tail.bytes) > ProbeStderrTail {
 				tail.bytes = tail.bytes[len(tail.bytes)-ProbeStderrTail:]
 			}
+			tail.mu.Unlock()
 			if err != nil {
 				return
 			}
@@ -62,10 +65,28 @@ func drainProbeStderr(stream io.Reader) *probeStderr {
 	return tail
 }
 
+// stderrDrainGrace is how long the drain is given to read the last lines a
+// stopped cartridge wrote. Mirrors the reference STDERR_DRAIN_GRACE.
+const stderrDrainGrace = 500 * time.Millisecond
+
+// wait waits for the drain to end. The end of a stopped process ends its
+// stderr; a descendant that still holds it keeps it open, and what was read
+// within stderrDrainGrace is what there is then.
+func (t *probeStderr) wait() {
+	clock := time.NewTimer(stderrDrainGrace)
+	defer clock.Stop()
+	select {
+	case <-t.done:
+	case <-clock.C:
+	}
+}
+
 // quote is message, followed by what the cartridge wrote on stderr when it
-// wrote anything. Call it once the drain has ended.
+// wrote anything. Call it once the process has been stopped.
 func (t *probeStderr) quote(message string) string {
-	<-t.done
+	t.wait()
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	text := string(t.bytes)
 	if strings.TrimSpace(text) == "" {
 		return message
@@ -369,17 +390,28 @@ func probeWithin(ctx context.Context, path string, interpreter string, limit tim
 	tail := drainProbeStderr(stderr)
 	// SIGKILL immediately once we are done — we have (or failed to get) the
 	// manifest and don't wait for a clean exit. The drain ends with the
-	// process, before Wait closes the pipe.
+	// process, before Wait closes the pipe. Whatever comes of it, the cartridge is stopped with what it started, and
+	// never once it was waited for: its id may be another's then.
+	var ending sync.Mutex
+	waitedFor := false
+	kill := func() {
+		ending.Lock()
+		defer ending.Unlock()
+		if !waitedFor {
+			stopGroup(cmd)
+		}
+	}
 	stopped := false
 	stop := func() {
 		if stopped {
 			return
 		}
 		stopped = true
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		<-tail.done
+		kill()
+		tail.wait()
+		ending.Lock()
+		waitedFor = true
+		ending.Unlock()
 		_ = cmd.Wait()
 	}
 	defer stop()
@@ -391,9 +423,9 @@ func probeWithin(ctx context.Context, path string, interpreter string, limit tim
 	var late atomic.Bool
 	clock := time.AfterFunc(limit, func() {
 		late.Store(true)
-		_ = cmd.Process.Kill()
+		kill()
 	})
-	unwatch := context.AfterFunc(ctx, func() { _ = cmd.Process.Kill() })
+	unwatch := context.AfterFunc(ctx, kill)
 	manifest, limits, _, err := HandshakeInitiate(reader, writer)
 	unwatch()
 	clock.Stop()
