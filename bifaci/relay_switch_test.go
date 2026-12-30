@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -499,62 +500,6 @@ func Test7420_two_cartridges_on_one_master_serve_one_cap_and_each_call_is_addres
 	}
 }
 
-// TEST7424: whether a host is ready, and which of its cartridges is checked
-// next. The first attached one is, in attach order, past those the host refused
-// (a twin of one identity among them); one that did not pass is not attached,
-// and the next is checked. The host is ready with the first that passes, and
-// with none left to check; it is not when it answered no check.
-func Test7424_a_host_is_checked_by_its_attached_cartridges_in_turn(t *testing.T) {
-	record := func(id, sha string, refused CartridgeAttachmentErrorKind) InstalledCartridgeRecord {
-		record := InstalledCartridgeRecord{Id: id, Channel: "release", Version: "1.0.0", Sha256: sha}
-		if refused != "" {
-			record.AttachmentError = &CartridgeAttachmentError{Kind: refused, Message: id + " is refused"}
-		}
-		return record
-	}
-	twin := record("twin", strings.Repeat("a", 64), CartridgeAttachmentErrorKindDuplicate)
-	first := record("first", strings.Repeat("b", 64), "")
-	second := record("second", strings.Repeat("c", 64), "")
-
-	checks := func(cartridge InstalledCartridgeRecord, cartridges []InstalledCartridgeRecord, checked ...checkOutcome) {
-		t.Helper()
-		readiness, target := hostReadinessOf(cartridges, checked)
-		require.Equal(t, hostCheckNext, readiness)
-		assert.True(t, target.Names(&cartridge), "%s is checked, not %s", cartridge.Id, target)
-	}
-	is := func(expected hostReadiness, cartridges []InstalledCartridgeRecord, checked ...checkOutcome) {
-		t.Helper()
-		readiness, _ := hostReadinessOf(cartridges, checked)
-		assert.Equal(t, expected, readiness)
-	}
-
-	host := []InstalledCartridgeRecord{twin, twin, first, second}
-	checks(first, host)
-	checks(second, []InstalledCartridgeRecord{second, first})
-	is(hostReady, host, checkPassed)
-	is(hostReady, []InstalledCartridgeRecord{twin, twin})
-
-	var failed failedChecks
-	for _, outcome := range []checkOutcome{checkFailed, checkSilent} {
-		failed.add(CartridgeAddressOf(&first), "it answered wrongly")
-		failed.mark(host)
-		checks(second, host, outcome)
-	}
-	assert.Equal(t, "it answered wrongly", host[2].AttachmentError.Message)
-	assert.Equal(t, "twin is refused", host[0].AttachmentError.Message, "the host's own reason stands")
-	failed.add(CartridgeAddressOf(&second), "it answered wrongly too")
-	failed.mark(host)
-	is(hostReady, host, checkSilent, checkFailed)
-	is(hostUnanswered, host, checkSilent, checkSilent)
-
-	again := []InstalledCartridgeRecord{first}
-	failed.mark(again)
-	assert.NotNil(t, again[0].AttachmentError, "it stays failed while its host lists it")
-	back := []InstalledCartridgeRecord{second}
-	failed.mark(back)
-	assert.Nil(t, back[0].AttachmentError, "one that was removed and comes back is checked anew")
-}
-
 func ownCap(id string) string {
 	return fmt.Sprintf(`cap:in="media:void";test-%s;out="media:void"`, id)
 }
@@ -562,9 +507,9 @@ func ownCap(id string) string {
 // hostOf is a connected host holding the cartridges ids, in this attach order,
 // each serving identity and a cap of its own name. It answers an identity probe
 // with an echo for the cartridges of runs and with the ERR of a broken one for
-// the others, and goes on listing every one as attached. It says what it holds
-// as it joins (joinsWith) or right after.
-func hostOf(t *testing.T, slot string, ids []string, runs map[string]bool, joinsWith bool) (SocketPair, chan string) {
+// the others, or with nothing for those of silent, and goes on listing every one
+// as attached. It says what it holds as it joins (joinsWith) or right after.
+func hostOf(t *testing.T, slot string, ids []string, runs map[string]bool, joinsWith bool, silent ...string) (SocketPair, chan string) {
 	t.Helper()
 	engineRead, slaveWrite := createSocketPair(t)
 	slaveRead, engineWrite := createSocketPair(t)
@@ -613,6 +558,9 @@ func hostOf(t *testing.T, slot string, ids []string, runs map[string]bool, joins
 					return
 				}
 				asked <- target.Id
+				if slices.Contains(silent, target.Id) {
+					continue
+				}
 				answer := []*Frame{NewErr(call.Id, "BROKEN", AttributionClassEnvironment, target.Id+" is broken", nil)}
 				if runs[target.Id] {
 					answer = []*Frame{
@@ -688,6 +636,45 @@ func Test25061_a_host_is_ready_with_the_first_of_its_cartridges_that_runs(t *tes
 	for _, running := range []string{"three", "four"} {
 		assert.Nil(t, failureOf(t, sw, running))
 		assert.True(t, servesOwnCap(sw, running))
+	}
+}
+
+// TEST25067: cartridges that never answer their check cost their host one
+// patience, however many there are: past it every one not yet asked is asked at
+// once, and the first that passes makes the host ready. A host whose first
+// cartridge passes asks no other.
+func Test25067_silent_cartridges_cost_a_host_one_patience(t *testing.T) {
+	for _, held := range []struct {
+		ids    []string
+		silent int
+	}{{[]string{"one", "two", "three", "four"}, 3}, {[]string{"four", "one"}, 0}} {
+		pair, asked := hostOf(t, "host", held.ids, map[string]bool{"four": true}, true, "one", "two", "three")
+		sw := switchWithAHost(t)
+		type joining struct {
+			host int
+			err  error
+		}
+		joined := make(chan joining, 1)
+		began := time.Now()
+		go func() {
+			host, err := sw.AddMaster(pair)
+			joined <- joining{host, err}
+		}()
+		var host joining
+		select {
+		case host = <-joined:
+		case <-time.After(2 * HostPatience):
+			t.Fatal("the silent ones are waited for once, not one after another")
+		}
+		require.NoError(t, host.err)
+		assert.Equal(t, held.silent > 0, time.Since(began) >= HostPatience)
+		healthy, _ := masterHealthAndError(sw, host.host)
+		assert.True(t, healthy)
+		require.Len(t, asked, held.silent+1, "no more than are needed")
+		for _, id := range held.ids[:held.silent+1] {
+			assert.Equal(t, id, <-asked, "in attach order")
+		}
+		assert.True(t, servesOwnCap(sw, "four"))
 	}
 }
 

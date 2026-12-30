@@ -1609,6 +1609,238 @@ func (t patienceDescriptor) Decode(r *lungo.Reader) (Patience, error) {
 	return nil, lungo.Malformed("constructor index %d of CapDAG.Bifaci.Pools.Patience", c)
 }
 
+// Standing is Lean's CapDAG.Bifaci.Ready.Standing: one of StandingUnasked, StandingAsked, StandingPassed, StandingFailed, StandingSilent, StandingRefused.
+type Standing interface{ isStanding() }
+
+// StandingUnasked is Lean's CapDAG.Bifaci.Ready.Standing.unasked.
+type StandingUnasked struct{}
+
+func (StandingUnasked) isStanding() {}
+
+// StandingAsked is Lean's CapDAG.Bifaci.Ready.Standing.asked.
+type StandingAsked struct{}
+
+func (StandingAsked) isStanding() {}
+
+// StandingPassed is Lean's CapDAG.Bifaci.Ready.Standing.passed.
+type StandingPassed struct{}
+
+func (StandingPassed) isStanding() {}
+
+// StandingFailed is Lean's CapDAG.Bifaci.Ready.Standing.failed.
+type StandingFailed struct{}
+
+func (StandingFailed) isStanding() {}
+
+// StandingSilent is Lean's CapDAG.Bifaci.Ready.Standing.silent.
+type StandingSilent struct{}
+
+func (StandingSilent) isStanding() {}
+
+// StandingRefused is Lean's CapDAG.Bifaci.Ready.Standing.refused.
+type StandingRefused struct{}
+
+func (StandingRefused) isStanding() {}
+
+// StandingFingerprint is the layout fingerprint of Lean's CapDAG.Bifaci.Ready.Standing: a package using Standing from this one checks it.
+const StandingFingerprint = "13f1bbe6fda129709b80bedf5d9453f2ac526bef7469083f1c7f5f654bceff07"
+
+type standingDescriptor struct{}
+
+// StandingType describes CapDAG.Bifaci.Ready.Standing for polymorphic functions.
+func StandingType() lungo.Type[Standing] {
+	return standingDescriptor{}
+}
+
+func (t standingDescriptor) Expr() []byte { return lungo.InductiveExpr(18) }
+
+func (t standingDescriptor) Encode(w *lungo.Writer, v Standing) error {
+	switch x := v.(type) {
+	case StandingUnasked:
+		w.U32(0)
+		return nil
+	case *StandingUnasked:
+		if x == nil {
+			return lungo.Malformed("a nil *StandingUnasked")
+		}
+		return t.Encode(w, *x)
+	case StandingAsked:
+		w.U32(1)
+		return nil
+	case *StandingAsked:
+		if x == nil {
+			return lungo.Malformed("a nil *StandingAsked")
+		}
+		return t.Encode(w, *x)
+	case StandingPassed:
+		w.U32(2)
+		return nil
+	case *StandingPassed:
+		if x == nil {
+			return lungo.Malformed("a nil *StandingPassed")
+		}
+		return t.Encode(w, *x)
+	case StandingFailed:
+		w.U32(3)
+		return nil
+	case *StandingFailed:
+		if x == nil {
+			return lungo.Malformed("a nil *StandingFailed")
+		}
+		return t.Encode(w, *x)
+	case StandingSilent:
+		w.U32(4)
+		return nil
+	case *StandingSilent:
+		if x == nil {
+			return lungo.Malformed("a nil *StandingSilent")
+		}
+		return t.Encode(w, *x)
+	case StandingRefused:
+		w.U32(5)
+		return nil
+	case *StandingRefused:
+		if x == nil {
+			return lungo.Malformed("a nil *StandingRefused")
+		}
+		return t.Encode(w, *x)
+	}
+	return lungo.Malformed("a nil Standing")
+}
+
+func (t standingDescriptor) Decode(r *lungo.Reader) (Standing, error) {
+	c, err := r.U32()
+	if err != nil {
+		return nil, err
+	}
+	switch c {
+	case 0:
+		var v StandingUnasked
+		return v, nil
+	case 1:
+		var v StandingAsked
+		return v, nil
+	case 2:
+		var v StandingPassed
+		return v, nil
+	case 3:
+		var v StandingFailed
+		return v, nil
+	case 4:
+		var v StandingSilent
+		return v, nil
+	case 5:
+		var v StandingRefused
+		return v, nil
+	}
+	return nil, lungo.Malformed("constructor index %d of CapDAG.Bifaci.Ready.Standing", c)
+}
+
+// Next is Lean's CapDAG.Bifaci.Ready.Next: one of NextCheck, NextWait, NextReady, NextUnanswered.
+type Next interface{ isNext() }
+
+// NextCheck is Lean's CapDAG.Bifaci.Ready.Next.check.
+type NextCheck struct {
+	Places []*big.Int
+}
+
+func (NextCheck) isNext() {}
+
+// NextWait is Lean's CapDAG.Bifaci.Ready.Next.wait.
+type NextWait struct{}
+
+func (NextWait) isNext() {}
+
+// NextReady is Lean's CapDAG.Bifaci.Ready.Next.ready.
+type NextReady struct{}
+
+func (NextReady) isNext() {}
+
+// NextUnanswered is Lean's CapDAG.Bifaci.Ready.Next.unanswered.
+type NextUnanswered struct{}
+
+func (NextUnanswered) isNext() {}
+
+// NextFingerprint is the layout fingerprint of Lean's CapDAG.Bifaci.Ready.Next: a package using Next from this one checks it.
+const NextFingerprint = "155ab6e50a3c3eed7ca653daf8558deccf723365a8a5e18a779f7741294b7193"
+
+type nextDescriptor struct{}
+
+// NextType describes CapDAG.Bifaci.Ready.Next for polymorphic functions.
+func NextType() lungo.Type[Next] {
+	return nextDescriptor{}
+}
+
+func (t nextDescriptor) Expr() []byte { return lungo.InductiveExpr(19) }
+
+func (t nextDescriptor) Encode(w *lungo.Writer, v Next) error {
+	switch x := v.(type) {
+	case NextCheck:
+		w.U32(0)
+		if err := lungo.ListType(lungo.NatType).Encode(w, x.Places); err != nil {
+			return err
+		}
+		return nil
+	case *NextCheck:
+		if x == nil {
+			return lungo.Malformed("a nil *NextCheck")
+		}
+		return t.Encode(w, *x)
+	case NextWait:
+		w.U32(1)
+		return nil
+	case *NextWait:
+		if x == nil {
+			return lungo.Malformed("a nil *NextWait")
+		}
+		return t.Encode(w, *x)
+	case NextReady:
+		w.U32(2)
+		return nil
+	case *NextReady:
+		if x == nil {
+			return lungo.Malformed("a nil *NextReady")
+		}
+		return t.Encode(w, *x)
+	case NextUnanswered:
+		w.U32(3)
+		return nil
+	case *NextUnanswered:
+		if x == nil {
+			return lungo.Malformed("a nil *NextUnanswered")
+		}
+		return t.Encode(w, *x)
+	}
+	return lungo.Malformed("a nil Next")
+}
+
+func (t nextDescriptor) Decode(r *lungo.Reader) (Next, error) {
+	c, err := r.U32()
+	if err != nil {
+		return nil, err
+	}
+	switch c {
+	case 0:
+		var v NextCheck
+		f0, err := lungo.ListType(lungo.NatType).Decode(r)
+		if err != nil {
+			return nil, err
+		}
+		v.Places = f0
+		return v, nil
+	case 1:
+		var v NextWait
+		return v, nil
+	case 2:
+		var v NextReady
+		return v, nil
+	case 3:
+		var v NextUnanswered
+		return v, nil
+	}
+	return nil, lungo.Malformed("constructor index %d of CapDAG.Bifaci.Ready.Next", c)
+}
+
 // Emission is Lean's CapDAG.Bifaci.Request.Emission.
 type Emission struct {
 	Streams []lungo.Pair[string, *big.Int]
@@ -1626,7 +1858,7 @@ func EmissionType() lungo.Type[Emission] {
 	return emissionDescriptor{}
 }
 
-func (t emissionDescriptor) Expr() []byte { return lungo.InductiveExpr(18) }
+func (t emissionDescriptor) Expr() []byte { return lungo.InductiveExpr(20) }
 
 func (t emissionDescriptor) Encode(w *lungo.Writer, v Emission) error {
 	w.U32(0)
@@ -1720,7 +1952,7 @@ func EmittedType() lungo.Type[Emitted] {
 	return emittedDescriptor{}
 }
 
-func (t emittedDescriptor) Expr() []byte { return lungo.InductiveExpr(19) }
+func (t emittedDescriptor) Expr() []byte { return lungo.InductiveExpr(21) }
 
 func (t emittedDescriptor) Encode(w *lungo.Writer, v Emitted) error {
 	switch x := v.(type) {
@@ -1901,7 +2133,7 @@ func ViolationType() lungo.Type[Violation] {
 	return violationDescriptor{}
 }
 
-func (t violationDescriptor) Expr() []byte { return lungo.InductiveExpr(20) }
+func (t violationDescriptor) Expr() []byte { return lungo.InductiveExpr(22) }
 
 func (t violationDescriptor) Encode(w *lungo.Writer, v Violation) error {
 	switch x := v.(type) {
@@ -2080,7 +2312,7 @@ func PhaseType() lungo.Type[Phase] {
 	return phaseDescriptor{}
 }
 
-func (t phaseDescriptor) Expr() []byte { return lungo.InductiveExpr(21) }
+func (t phaseDescriptor) Expr() []byte { return lungo.InductiveExpr(23) }
 
 func (t phaseDescriptor) Encode(w *lungo.Writer, v Phase) error {
 	switch x := v.(type) {
@@ -2148,7 +2380,7 @@ func DispositionType() lungo.Type[Disposition] {
 	return dispositionDescriptor{}
 }
 
-func (t dispositionDescriptor) Expr() []byte { return lungo.InductiveExpr(22) }
+func (t dispositionDescriptor) Expr() []byte { return lungo.InductiveExpr(24) }
 
 func (t dispositionDescriptor) Encode(w *lungo.Writer, v Disposition) error {
 	switch x := v.(type) {
@@ -2232,7 +2464,7 @@ func TerminalType() lungo.Type[Terminal] {
 	return terminalDescriptor{}
 }
 
-func (t terminalDescriptor) Expr() []byte { return lungo.InductiveExpr(23) }
+func (t terminalDescriptor) Expr() []byte { return lungo.InductiveExpr(25) }
 
 func (t terminalDescriptor) Encode(w *lungo.Writer, v Terminal) error {
 	switch x := v.(type) {
@@ -2319,7 +2551,7 @@ func WriteType() lungo.Type[Write] {
 	return writeDescriptor{}
 }
 
-func (t writeDescriptor) Expr() []byte { return lungo.InductiveExpr(24) }
+func (t writeDescriptor) Expr() []byte { return lungo.InductiveExpr(26) }
 
 func (t writeDescriptor) Encode(w *lungo.Writer, v Write) error {
 	switch x := v.(type) {
@@ -2374,7 +2606,7 @@ func extWfType() lungo.Type[formal.Wf] {
 	return extWfDescriptor{}
 }
 
-func (t extWfDescriptor) Expr() []byte { return lungo.InductiveExpr(25) }
+func (t extWfDescriptor) Expr() []byte { return lungo.InductiveExpr(27) }
 func (t extWfDescriptor) Encode(w *lungo.Writer, v formal.Wf) error {
 	return formal.WfType().Encode(w, v)
 }
@@ -2415,7 +2647,7 @@ func AdapterChoiceType() lungo.Type[AdapterChoice] {
 	return adapterChoiceDescriptor{}
 }
 
-func (t adapterChoiceDescriptor) Expr() []byte { return lungo.InductiveExpr(26) }
+func (t adapterChoiceDescriptor) Expr() []byte { return lungo.InductiveExpr(28) }
 
 func (t adapterChoiceDescriptor) Encode(w *lungo.Writer, v AdapterChoice) error {
 	switch x := v.(type) {
@@ -2518,7 +2750,7 @@ func OrderingType() lungo.Type[Ordering] {
 	return orderingDescriptor{}
 }
 
-func (t orderingDescriptor) Expr() []byte { return lungo.InductiveExpr(27) }
+func (t orderingDescriptor) Expr() []byte { return lungo.InductiveExpr(29) }
 
 func (t orderingDescriptor) Encode(w *lungo.Writer, v Ordering) error {
 	switch x := v.(type) {
@@ -2585,7 +2817,7 @@ func CandidateType() lungo.Type[Candidate] {
 	return candidateDescriptor{}
 }
 
-func (t candidateDescriptor) Expr() []byte { return lungo.InductiveExpr(28) }
+func (t candidateDescriptor) Expr() []byte { return lungo.InductiveExpr(30) }
 
 func (t candidateDescriptor) Encode(w *lungo.Writer, v Candidate) error {
 	w.U32(0)
@@ -2638,7 +2870,7 @@ func WfCapType() lungo.Type[WfCap] {
 	return wfCapDescriptor{}
 }
 
-func (t wfCapDescriptor) Expr() []byte { return lungo.InductiveExpr(29) }
+func (t wfCapDescriptor) Expr() []byte { return lungo.InductiveExpr(31) }
 
 func (t wfCapDescriptor) Encode(w *lungo.Writer, v WfCap) error {
 	w.U32(0)
@@ -2712,7 +2944,7 @@ func IllegalType() lungo.Type[Illegal] {
 	return illegalDescriptor{}
 }
 
-func (t illegalDescriptor) Expr() []byte { return lungo.InductiveExpr(30) }
+func (t illegalDescriptor) Expr() []byte { return lungo.InductiveExpr(32) }
 
 func (t illegalDescriptor) Encode(w *lungo.Writer, v Illegal) error {
 	switch x := v.(type) {
@@ -2785,7 +3017,7 @@ func EffectType() lungo.Type[Effect] {
 	return effectDescriptor{}
 }
 
-func (t effectDescriptor) Expr() []byte { return lungo.InductiveExpr(31) }
+func (t effectDescriptor) Expr() []byte { return lungo.InductiveExpr(33) }
 
 func (t effectDescriptor) Encode(w *lungo.Writer, v Effect) error {
 	switch x := v.(type) {
@@ -2875,7 +3107,7 @@ func RankPolicyType() lungo.Type[RankPolicy] {
 	return rankPolicyDescriptor{}
 }
 
-func (t rankPolicyDescriptor) Expr() []byte { return lungo.InductiveExpr(32) }
+func (t rankPolicyDescriptor) Expr() []byte { return lungo.InductiveExpr(34) }
 
 func (t rankPolicyDescriptor) Encode(w *lungo.Writer, v RankPolicy) error {
 	switch x := v.(type) {
@@ -2954,7 +3186,7 @@ func ReadingType() lungo.Type[Reading] {
 	return readingDescriptor{}
 }
 
-func (t readingDescriptor) Expr() []byte { return lungo.InductiveExpr(33) }
+func (t readingDescriptor) Expr() []byte { return lungo.InductiveExpr(35) }
 
 func (t readingDescriptor) Encode(w *lungo.Writer, v Reading) error {
 	switch x := v.(type) {
@@ -3026,7 +3258,7 @@ func PlanCostType() lungo.Type[PlanCost] {
 	return planCostDescriptor{}
 }
 
-func (t planCostDescriptor) Expr() []byte { return lungo.InductiveExpr(34) }
+func (t planCostDescriptor) Expr() []byte { return lungo.InductiveExpr(36) }
 
 func (t planCostDescriptor) Encode(w *lungo.Writer, v PlanCost) error {
 	w.U32(0)
@@ -3117,7 +3349,7 @@ func RouteKeyType() lungo.Type[RouteKey] {
 	return routeKeyDescriptor{}
 }
 
-func (t routeKeyDescriptor) Expr() []byte { return lungo.InductiveExpr(35) }
+func (t routeKeyDescriptor) Expr() []byte { return lungo.InductiveExpr(37) }
 
 func (t routeKeyDescriptor) Encode(w *lungo.Writer, v RouteKey) error {
 	w.U32(0)
@@ -3170,7 +3402,7 @@ func WfQueryType() lungo.Type[WfQuery] {
 	return wfQueryDescriptor{}
 }
 
-func (t wfQueryDescriptor) Expr() []byte { return lungo.InductiveExpr(36) }
+func (t wfQueryDescriptor) Expr() []byte { return lungo.InductiveExpr(38) }
 
 func (t wfQueryDescriptor) Encode(w *lungo.Writer, v WfQuery) error {
 	w.U32(0)
@@ -3254,7 +3486,7 @@ func GradeType() lungo.Type[Grade] {
 	return gradeDescriptor{}
 }
 
-func (t gradeDescriptor) Expr() []byte { return lungo.InductiveExpr(37) }
+func (t gradeDescriptor) Expr() []byte { return lungo.InductiveExpr(39) }
 
 func (t gradeDescriptor) Encode(w *lungo.Writer, v Grade) error {
 	switch x := v.(type) {
@@ -3344,7 +3576,7 @@ func RouteStepType() lungo.Type[RouteStep] {
 	return routeStepDescriptor{}
 }
 
-func (t routeStepDescriptor) Expr() []byte { return lungo.InductiveExpr(38) }
+func (t routeStepDescriptor) Expr() []byte { return lungo.InductiveExpr(40) }
 
 func (t routeStepDescriptor) Encode(w *lungo.Writer, v RouteStep) error {
 	switch x := v.(type) {
@@ -3444,7 +3676,7 @@ func StepUseType() lungo.Type[StepUse] {
 	return stepUseDescriptor{}
 }
 
-func (t stepUseDescriptor) Expr() []byte { return lungo.InductiveExpr(39) }
+func (t stepUseDescriptor) Expr() []byte { return lungo.InductiveExpr(41) }
 
 func (t stepUseDescriptor) Encode(w *lungo.Writer, v StepUse) error {
 	switch x := v.(type) {
@@ -3519,7 +3751,7 @@ func WayType() lungo.Type[Way] {
 	return wayDescriptor{}
 }
 
-func (t wayDescriptor) Expr() []byte { return lungo.InductiveExpr(40) }
+func (t wayDescriptor) Expr() []byte { return lungo.InductiveExpr(42) }
 
 func (t wayDescriptor) Encode(w *lungo.Writer, v Way) error {
 	w.U32(0)
@@ -3636,7 +3868,7 @@ func WaysType() lungo.Type[Ways] {
 	return waysDescriptor{}
 }
 
-func (t waysDescriptor) Expr() []byte { return lungo.InductiveExpr(41) }
+func (t waysDescriptor) Expr() []byte { return lungo.InductiveExpr(43) }
 
 func (t waysDescriptor) Encode(w *lungo.Writer, v Ways) error {
 	w.U32(0)
@@ -3703,7 +3935,7 @@ func StrandType() lungo.Type[Strand] {
 	return strandDescriptor{}
 }
 
-func (t strandDescriptor) Expr() []byte { return lungo.InductiveExpr(42) }
+func (t strandDescriptor) Expr() []byte { return lungo.InductiveExpr(44) }
 
 func (t strandDescriptor) Encode(w *lungo.Writer, v Strand) error {
 	w.U32(0)
@@ -3755,7 +3987,7 @@ func StandsType() lungo.Type[Stands] {
 	return standsDescriptor{}
 }
 
-func (t standsDescriptor) Expr() []byte { return lungo.InductiveExpr(43) }
+func (t standsDescriptor) Expr() []byte { return lungo.InductiveExpr(45) }
 
 func (t standsDescriptor) Encode(w *lungo.Writer, v Stands) error {
 	w.U32(0)
@@ -3823,7 +4055,7 @@ func InstalledVersionType() lungo.Type[InstalledVersion] {
 	return installedVersionDescriptor{}
 }
 
-func (t installedVersionDescriptor) Expr() []byte { return lungo.InductiveExpr(44) }
+func (t installedVersionDescriptor) Expr() []byte { return lungo.InductiveExpr(46) }
 
 func (t installedVersionDescriptor) Encode(w *lungo.Writer, v InstalledVersion) error {
 	switch x := v.(type) {
@@ -3910,7 +4142,7 @@ func TakenVersionType() lungo.Type[TakenVersion] {
 	return takenVersionDescriptor{}
 }
 
-func (t takenVersionDescriptor) Expr() []byte { return lungo.InductiveExpr(45) }
+func (t takenVersionDescriptor) Expr() []byte { return lungo.InductiveExpr(47) }
 
 func (t takenVersionDescriptor) Encode(w *lungo.Writer, v TakenVersion) error {
 	switch x := v.(type) {
@@ -4012,7 +4244,7 @@ func ListedType() lungo.Type[Listed] {
 	return listedDescriptor{}
 }
 
-func (t listedDescriptor) Expr() []byte { return lungo.InductiveExpr(46) }
+func (t listedDescriptor) Expr() []byte { return lungo.InductiveExpr(48) }
 
 func (t listedDescriptor) Encode(w *lungo.Writer, v Listed) error {
 	w.U32(0)
@@ -4086,7 +4318,7 @@ func ChoiceType() lungo.Type[Choice] {
 	return choiceDescriptor{}
 }
 
-func (t choiceDescriptor) Expr() []byte { return lungo.InductiveExpr(47) }
+func (t choiceDescriptor) Expr() []byte { return lungo.InductiveExpr(49) }
 
 func (t choiceDescriptor) Encode(w *lungo.Writer, v Choice) error {
 	switch x := v.(type) {
@@ -4205,7 +4437,7 @@ func SourceType() lungo.Type[Source] {
 	return sourceDescriptor{}
 }
 
-func (t sourceDescriptor) Expr() []byte { return lungo.InductiveExpr(48) }
+func (t sourceDescriptor) Expr() []byte { return lungo.InductiveExpr(50) }
 
 func (t sourceDescriptor) Encode(w *lungo.Writer, v Source) error {
 	switch x := v.(type) {
@@ -4300,7 +4532,7 @@ func RunPhaseType() lungo.Type[RunPhase] {
 	return runPhaseDescriptor{}
 }
 
-func (t runPhaseDescriptor) Expr() []byte { return lungo.InductiveExpr(49) }
+func (t runPhaseDescriptor) Expr() []byte { return lungo.InductiveExpr(51) }
 
 func (t runPhaseDescriptor) Encode(w *lungo.Writer, v RunPhase) error {
 	switch x := v.(type) {
@@ -4400,7 +4632,7 @@ func RunOutcomeType() lungo.Type[RunOutcome] {
 	return runOutcomeDescriptor{}
 }
 
-func (t runOutcomeDescriptor) Expr() []byte { return lungo.InductiveExpr(50) }
+func (t runOutcomeDescriptor) Expr() []byte { return lungo.InductiveExpr(52) }
 
 func (t runOutcomeDescriptor) Encode(w *lungo.Writer, v RunOutcome) error {
 	switch x := v.(type) {
@@ -4511,7 +4743,7 @@ func RunAskType() lungo.Type[RunAsk] {
 	return runAskDescriptor{}
 }
 
-func (t runAskDescriptor) Expr() []byte { return lungo.InductiveExpr(51) }
+func (t runAskDescriptor) Expr() []byte { return lungo.InductiveExpr(53) }
 
 func (t runAskDescriptor) Encode(w *lungo.Writer, v RunAsk) error {
 	switch x := v.(type) {
@@ -4600,7 +4832,7 @@ func RunNextType() lungo.Type[RunNext] {
 	return runNextDescriptor{}
 }
 
-func (t runNextDescriptor) Expr() []byte { return lungo.InductiveExpr(52) }
+func (t runNextDescriptor) Expr() []byte { return lungo.InductiveExpr(54) }
 
 func (t runNextDescriptor) Encode(w *lungo.Writer, v RunNext) error {
 	w.U32(0)
@@ -4688,7 +4920,7 @@ func StepStateType() lungo.Type[StepState] {
 	return stepStateDescriptor{}
 }
 
-func (t stepStateDescriptor) Expr() []byte { return lungo.InductiveExpr(53) }
+func (t stepStateDescriptor) Expr() []byte { return lungo.InductiveExpr(55) }
 
 func (t stepStateDescriptor) Encode(w *lungo.Writer, v StepState) error {
 	switch x := v.(type) {
@@ -4837,7 +5069,7 @@ func StepReportType() lungo.Type[StepReport] {
 	return stepReportDescriptor{}
 }
 
-func (t stepReportDescriptor) Expr() []byte { return lungo.InductiveExpr(54) }
+func (t stepReportDescriptor) Expr() []byte { return lungo.InductiveExpr(56) }
 
 func (t stepReportDescriptor) Encode(w *lungo.Writer, v StepReport) error {
 	switch x := v.(type) {
@@ -4960,7 +5192,7 @@ func ConstraintType() lungo.Type[Constraint] {
 	return constraintDescriptor{}
 }
 
-func (t constraintDescriptor) Expr() []byte { return lungo.InductiveExpr(55) }
+func (t constraintDescriptor) Expr() []byte { return lungo.InductiveExpr(57) }
 
 func (t constraintDescriptor) Encode(w *lungo.Writer, v Constraint) error {
 	switch x := v.(type) {
@@ -5033,7 +5265,7 @@ func PoolType() lungo.Type[Pool] {
 	return poolDescriptor{}
 }
 
-func (t poolDescriptor) Expr() []byte { return lungo.InductiveExpr(56) }
+func (t poolDescriptor) Expr() []byte { return lungo.InductiveExpr(58) }
 
 func (t poolDescriptor) Encode(w *lungo.Writer, v Pool) error {
 	w.U32(0)
@@ -5104,7 +5336,7 @@ func RulesType() lungo.Type[Rules] {
 	return rulesDescriptor{}
 }
 
-func (t rulesDescriptor) Expr() []byte { return lungo.InductiveExpr(57) }
+func (t rulesDescriptor) Expr() []byte { return lungo.InductiveExpr(59) }
 
 func (t rulesDescriptor) Encode(w *lungo.Writer, v Rules) error {
 	switch x := v.(type) {
@@ -5194,7 +5426,7 @@ func WfAskType() lungo.Type[WfAsk] {
 	return wfAskDescriptor{}
 }
 
-func (t wfAskDescriptor) Expr() []byte { return lungo.InductiveExpr(58) }
+func (t wfAskDescriptor) Expr() []byte { return lungo.InductiveExpr(60) }
 
 func (t wfAskDescriptor) Encode(w *lungo.Writer, v WfAsk) error {
 	switch x := v.(type) {
@@ -5300,7 +5532,7 @@ func StepType() lungo.Type[Step] {
 	return stepDescriptor{}
 }
 
-func (t stepDescriptor) Expr() []byte { return lungo.InductiveExpr(59) }
+func (t stepDescriptor) Expr() []byte { return lungo.InductiveExpr(61) }
 
 func (t stepDescriptor) Encode(w *lungo.Writer, v Step) error {
 	w.U32(0)
@@ -5384,7 +5616,7 @@ func BuildType() lungo.Type[Build] {
 	return buildDescriptor{}
 }
 
-func (t buildDescriptor) Expr() []byte { return lungo.InductiveExpr(60) }
+func (t buildDescriptor) Expr() []byte { return lungo.InductiveExpr(62) }
 
 func (t buildDescriptor) Encode(w *lungo.Writer, v Build) error {
 	w.U32(0)
@@ -5465,7 +5697,7 @@ func RunActType() lungo.Type[RunAct] {
 	return runActDescriptor{}
 }
 
-func (t runActDescriptor) Expr() []byte { return lungo.InductiveExpr(61) }
+func (t runActDescriptor) Expr() []byte { return lungo.InductiveExpr(63) }
 
 func (t runActDescriptor) Encode(w *lungo.Writer, v RunAct) error {
 	switch x := v.(type) {
@@ -5565,7 +5797,7 @@ func ValuesType() lungo.Type[Values] {
 	return valuesDescriptor{}
 }
 
-func (t valuesDescriptor) Expr() []byte { return lungo.InductiveExpr(62) }
+func (t valuesDescriptor) Expr() []byte { return lungo.InductiveExpr(64) }
 
 func (t valuesDescriptor) Encode(w *lungo.Writer, v Values) error {
 	switch x := v.(type) {
@@ -5638,7 +5870,7 @@ func TakenType() lungo.Type[Taken] {
 	return takenDescriptor{}
 }
 
-func (t takenDescriptor) Expr() []byte { return lungo.InductiveExpr(63) }
+func (t takenDescriptor) Expr() []byte { return lungo.InductiveExpr(65) }
 
 func (t takenDescriptor) Encode(w *lungo.Writer, v Taken) error {
 	w.U32(0)
@@ -5697,7 +5929,7 @@ func GivenType() lungo.Type[Given] {
 	return givenDescriptor{}
 }
 
-func (t givenDescriptor) Expr() []byte { return lungo.InductiveExpr(64) }
+func (t givenDescriptor) Expr() []byte { return lungo.InductiveExpr(66) }
 
 func (t givenDescriptor) Encode(w *lungo.Writer, v Given) error {
 	w.U32(0)
@@ -6234,6 +6466,20 @@ func PoolsPatience(unavailableFor lungo.Option[*big.Int], grace *big.Int) (resul
 	}
 	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dBifaci_dPools_dpatience), w.Bytes())
 	return lungo.DecodeValue(program(), status, out, PatienceType())
+}
+
+// ReadyNext is Lean's CapDAG.Bifaci.Ready.next : Bool → List CapDAG.Bifaci.Ready.Standing → CapDAG.Bifaci.Ready.Next
+func ReadyNext(spent bool, host []Standing) (result Next, err error) {
+	w := lungo.NewCall(program())
+	defer w.Release()
+	if err = lungo.BoolType.Encode(w, spent); err != nil {
+		return
+	}
+	if err = lungo.ListType(StandingType()).Encode(w, host); err != nil {
+		return
+	}
+	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dBifaci_dReady_dnext), w.Bytes())
+	return lungo.DecodeValue(program(), status, out, NextType())
 }
 
 // EmissionStart is Lean's CapDAG.Bifaci.Request.Emission.start : CapDAG.Bifaci.Request.Emission
@@ -7214,8 +7460,8 @@ func JoinOutcomes(a RunOutcome, b RunOutcome) (result RunOutcome, err error) {
 	return lungo.DecodeValue(program(), status, out, RunOutcomeType())
 }
 
-// Next is Lean's CapDAG.Run.Control.next : CapDAG.Run.Control.RunPhase → CapDAG.Run.Control.RunAsk → CapDAG.Run.Control.RunNext
-func Next(a RunPhase, a2 RunAsk) (result RunNext, err error) {
+// ControlNext is Lean's CapDAG.Run.Control.next : CapDAG.Run.Control.RunPhase → CapDAG.Run.Control.RunAsk → CapDAG.Run.Control.RunNext
+func ControlNext(a RunPhase, a2 RunAsk) (result RunNext, err error) {
 	w := lungo.NewCall(program())
 	defer w.Release()
 	if err = RunPhaseType().Encode(w, a); err != nil {

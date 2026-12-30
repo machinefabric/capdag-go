@@ -316,6 +316,14 @@ func startBundled(t *testing.T, recorded func(dir string) string) (string, strin
 	target0.Stamp(req)
 	req.RoutingId = &xid
 	require.NoError(t, host.handleRelayFrame(req, out))
+	// The start ends beside the host's loop, which this test stands in for.
+	select {
+	case event := <-host.eventCh:
+		require.NotNil(t, event.started)
+		host.finishStart(event.cartridgeIdx, event.started, out)
+	case <-time.After(10 * time.Second):
+		t.Fatal("a cartridge that cannot be started is said to be, at once")
+	}
 
 	var code, said string
 	for len(out.ch) > 0 {

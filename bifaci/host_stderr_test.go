@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -164,6 +166,69 @@ func Test8084_ACartridgesDeathQuotesItsStderr(t *testing.T) {
 	require.NotNil(t, died, "the host answers the request")
 	assert.Equal(t, "CARTRIDGE_DIED", died.ErrorCode())
 	assert.Contains(t, died.ErrorMessage(), "the native library aborted", "the death quotes the cartridge's stderr")
+}
+
+// TEST25066: a cartridge being started holds nothing else up. While one that
+// never greets its host is waited for, a request to another is answered; and
+// when the host ends, the one being started ends with it.
+func Test25066_a_cartridge_being_started_holds_no_other_request_up(t *testing.T) {
+	host := newTestHost()
+	registerScript(t, host, "silentcartridge", "exec sleep 300\n", "cap:silent")
+	registerScript(t, host, "endingcartridge", "exit 3\n", "cap:ending")
+	targets := []CartridgeAddress{addressOf(t, host, 0), addressOf(t, host, 1)}
+	relayRead, engineWrite := net.Pipe()
+	engineRead, relayWrite := net.Pipe()
+	running := make(chan error, 1)
+	go func() { running <- host.Run(relayRead, relayWrite, func() []byte { return nil }) }()
+	answered := make(chan *Frame, 2)
+	go func() {
+		reader := NewFrameReader(engineRead)
+		for {
+			frame, err := reader.ReadFrame()
+			if err != nil {
+				return
+			}
+			if frame.FrameType == FrameTypeErr {
+				answered <- frame
+			}
+		}
+	}()
+	writer := NewFrameWriter(engineWrite)
+	ids := []MessageId{NewMessageIdRandom(), NewMessageIdRandom()}
+	for n, capUrn := range []string{"cap:silent", "cap:ending"} {
+		req := NewReq(ids[n], capUrn, []byte{}, "application/cbor")
+		targets[n].Stamp(req)
+		xid := NewMessageIdFromUint(uint64(n + 1))
+		req.RoutingId = &xid
+		require.NoError(t, writer.WriteFrame(req))
+	}
+	select {
+	case frame := <-answered:
+		assert.True(t, frame.Id.Equals(ids[1]), "the silent one's own request goes on waiting")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second request is answered while the first cartridge is waited for")
+	}
+
+	// Its process, once it was spawned: the start is still waited for.
+	var process *os.Process
+	require.Eventually(t, func() bool {
+		host.mu.Lock()
+		defer host.mu.Unlock()
+		if cmd := host.cartridges[0].cmd; cmd != nil {
+			process = cmd.Process
+		}
+		return process != nil
+	}, 5*time.Second, 5*time.Millisecond)
+	engineWrite.Close()
+	select {
+	case err := <-running:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("a host whose relay has closed does not wait for a start")
+	}
+	// Collected by the start itself, which its end ends.
+	assert.Eventually(t, func() bool { return process.Signal(syscall.Signal(0)) != nil }, 5*time.Second, 10*time.Millisecond,
+		"the one being started ended with its host")
 }
 
 // TEST1714: a cartridge that ends while it starts, before it greets its host,

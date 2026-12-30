@@ -615,7 +615,8 @@ func NewRelaySwitch(sockets []SocketPair, policy HostPolicy) (*RelaySwitch, erro
 	// constructor.
 	type pendingReader struct {
 		masterIdx    int
-		socketReader *FrameReader
+		socketReader *readAhead
+		unanswered   []RequestKey
 	}
 	var pendingReaders []pendingReader
 
@@ -660,7 +661,9 @@ func NewRelaySwitch(sockets []SocketPair, policy HostPolicy) (*RelaySwitch, erro
 		// End-to-end identity verification: a cartridge of the host answers a
 		// call. A host with none attached has nothing to check; it joins so
 		// its installed_cartridges attachment errors reach the engine.
-		if err := opening.checkHost(socketReader, socketWriter, fmt.Sprintf("master %d", masterIdx)); err != nil {
+		reader := newReadAhead(socketReader)
+		unanswered, err := opening.checkHost(reader, socketWriter, fmt.Sprintf("master %d", masterIdx))
+		if err != nil {
 			return nil, &RelaySwitchError{
 				Type:    RelaySwitchErrorTypeProtocol,
 				Message: fmt.Sprintf("master %d: %v", masterIdx, err),
@@ -669,7 +672,8 @@ func NewRelaySwitch(sockets []SocketPair, policy HostPolicy) (*RelaySwitch, erro
 
 		pendingReaders = append(pendingReaders, pendingReader{
 			masterIdx:    masterIdx,
-			socketReader: socketReader,
+			socketReader: reader,
+			unanswered:   unanswered,
 		})
 
 		masters = append(masters, &MasterConnection{
@@ -703,6 +707,9 @@ func NewRelaySwitch(sockets []SocketPair, policy HostPolicy) (*RelaySwitch, erro
 	// reader AddMaster uses, so a dying socket detaches the slot the same
 	// way whichever path attached it.
 	for _, pr := range pendingReaders {
+		if err := sw.endChecksLocked(pr.masterIdx, pr.unanswered); err != nil {
+			return nil, err
+		}
 		go sw.readMaster(pr.masterIdx, pr.socketReader)
 	}
 
@@ -873,7 +880,9 @@ func (sw *RelaySwitch) AddMaster(sockPair SocketPair) (int, error) {
 	// routing table. We do NOT error out — that would make the whole reattach
 	// fail and hide the inventory.
 	var identityFailure *string
-	if err := opening.checkHost(socketReader, socketWriter, who); err != nil {
+	reader := newReadAhead(socketReader)
+	unanswered, err := opening.checkHost(reader, socketWriter, who)
+	if err != nil {
 		msg := fmt.Sprintf("%s: %v", who, err)
 		identityFailure = &msg
 	}
@@ -881,11 +890,14 @@ func (sw *RelaySwitch) AddMaster(sockPair SocketPair) (int, error) {
 	healthyAtRegister := identityFailure == nil
 
 	// Spawn reader goroutine bound to masterIdx.
-	go sw.readMaster(masterIdx, socketReader)
+	go sw.readMaster(masterIdx, reader)
 
 	// Commit the connection state into the slot.
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
+	if err := sw.endChecksLocked(masterIdx, unanswered); err != nil {
+		return 0, err
+	}
 	if existingIdx < 0 {
 		// Append. The captured `masterIdx` MUST equal the new
 		// length; if not, a concurrent appender bypassed
@@ -1155,68 +1167,122 @@ const identityProbeAnswerTimeout = 10 * time.Second
 // reference IDENTITY_PROBE_TIMEOUT.
 const IdentityProbeTimeout = CartridgeStartTimeout + identityProbeAnswerTimeout
 
-// runIdentityProbeViaRelay checks a registered master's cartridges until it is
-// known whether it is ready (hostReadinessOf), marking each that does not pass
-// in its inventory. An error says why it is not ready. Mirrors Rust's
-// run_identity_probe_via_relay.
-func (sw *RelaySwitch) runIdentityProbeViaRelay(masterIdx int) error {
-	return checkCartridgesInTurn(
-		func() []InstalledCartridgeRecord {
-			sw.mu.Lock()
-			defer sw.mu.Unlock()
-			if masterIdx < 0 || masterIdx >= len(sw.masters) {
-				return nil
-			}
-			return append([]InstalledCartridgeRecord(nil), sw.masters[masterIdx].installedCartridges...)
-		},
-		func(target CartridgeAddress) error { return sw.probeIdentityOf(masterIdx, target) },
-		func(target CartridgeAddress, why string) {
-			sw.mu.Lock()
-			defer sw.mu.Unlock()
-			master := sw.masters[masterIdx]
-			master.failedChecks.add(target, why)
-			master.failedChecks.mark(master.installedCartridges)
-			held := RelayNotifyCapabilitiesPayload{InstalledCartridges: master.installedCartridges}
-			master.caps = held.CapURNs()
-			sw.rebuildInstalledCartridges()
-			sw.rebuildCapabilities()
-		},
-	)
+// endChecksLocked records the checks of a host that nothing had answered when it
+// was ready, as requests that ended: what still answers one, once the host's
+// start of a cartridge ends, is a straggler and not a frame of no request.
+// Caller must hold sw.mu, or be the constructor. Mirrors the reference
+// end_checks.
+func (sw *RelaySwitch) endChecksLocked(masterIdx int, checks []RequestKey) error {
+	for _, key := range checks {
+		probeCap := standard.CapIdentity
+		state := NewRequestState(
+			RequestRoutingEntry{DestinationMasterIdx: masterIdx}, nil, nil, false, uint64(DefaultLimits().InitialCredit),
+		).WithCapUrn(&probeCap)
+		if err := sw.requests.Register(key, state); err != nil {
+			return &RelaySwitchError{Type: RelaySwitchErrorTypeProtocol, Message: err.Error()}
+		}
+		sw.requests.Terminate(key, TerminalKindErr)
+	}
+	return nil
 }
 
-// probeIdentityOf runs an end-to-end CAP_IDENTITY probe against one cartridge
-// of a master through the relay's normal master writer + reader path. The
-// probe is registered on the unified request table (L7) exactly like any
-// other request — origin nil (external), destination masterIdx, external
-// channel `ch` — so its reply frames route back through handleMasterFrame's
-// normal response-continuation path (RouteBack::External) instead of a
-// bespoke interception map. Whatever the outcome (success, failure, or
-// timeout) the entry is unconditionally terminated on exit — the success and
-// failure paths already self-terminate via handleMasterFrame's End/Err
-// handling; the final Terminate call here only matters for the timeout case,
-// where it is the sole cleanup path. A cartridge that does not pass is a
-// cartridgeCheckError; any other error is the host's. Mirrors Rust's
-// probe_identity_of + register_external.
-func (sw *RelaySwitch) probeIdentityOf(masterIdx int, target CartridgeAddress) error {
-	probeTimeout := IdentityProbeTimeout
-
-	rid := NewMessageIdRandom()
-	xid := NewMessageIdFromUint(atomic.AddUint64(&sw.xidCounter, 1))
-	key := RequestKey{Xid: xid, Rid: rid}
-
-	// Buffered so handleMasterFrame's delivery (under sw.mu) never blocks
-	// for the bounded probe response (REQ echo is STREAM_START + CHUNK +
-	// STREAM_END + END, or a single ERR).
-	ch := make(chan Frame, 64)
-
-	// Register the request and send all five probe frames under sw.mu so
-	// the writes don't interleave with other master writers (the relay
-	// serialises every switch→master write through sw.mu).
-	sw.mu.Lock()
-	if masterIdx < 0 || masterIdx >= len(sw.masters) {
+// runIdentityProbeViaRelay checks a registered master's cartridges through the
+// relay's own routing until it is known whether it is ready (hostCheck),
+// marking each that does not pass in its inventory. An error says why it is not
+// ready. Each probe is registered on the unified request table (L7) exactly
+// like any other request — origin nil (external), destination masterIdx, an
+// external channel — so its answer comes through handleMasterFrame's normal
+// response path. However it ends, no request of it is left. Mirrors Rust's
+// run_identity_probe_via_relay.
+func (sw *RelaySwitch) runIdentityProbeViaRelay(masterIdx int) error {
+	check := newHostCheck()
+	// The answers of every check come here, and none is waited for once this
+	// has ended.
+	answers := make(chan Frame)
+	ended := make(chan struct{})
+	defer close(ended)
+	var made []RequestKey
+	defer func() {
+		sw.mu.Lock()
+		defer sw.mu.Unlock()
+		for _, key := range made {
+			sw.requests.Terminate(key, TerminalKindErr)
+		}
+	}()
+	for {
+		sw.mu.Lock()
+		if masterIdx < 0 || masterIdx >= len(sw.masters) {
+			sw.mu.Unlock()
+			return fmt.Errorf("runtime identity probe: master index %d out of range", masterIdx)
+		}
+		next, err := check.next(sw.masters[masterIdx].installedCartridges)
 		sw.mu.Unlock()
-		return fmt.Errorf("runtime identity probe: master index %d out of range", masterIdx)
+		if err != nil {
+			return err
+		}
+		switch next.step {
+		case hostStepReady:
+			return nil
+		case hostStepUnanswered:
+			return errors.New(next.why)
+		case hostStepCheck:
+			for _, target := range next.targets {
+				key := RequestKey{Xid: NewMessageIdFromUint(atomic.AddUint64(&sw.xidCounter, 1)), Rid: NewMessageIdRandom()}
+				check.asked(target, key)
+				made = append(made, key)
+				if err := sw.sendProbe(masterIdx, key, target, answers, ended); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		limit := time.NewTimer(time.Until(next.until))
+		var failures []checkFailure
+		select {
+		case frame := <-answers:
+			failures = check.answered(&frame)
+		case <-limit.C:
+			failures = check.overdue()
+		}
+		limit.Stop()
+		if len(failures) == 0 {
+			continue
+		}
+		sw.mu.Lock()
+		master := sw.masters[masterIdx]
+		master.failedChecks.take(failures, master.installedCartridges)
+		held := RelayNotifyCapabilitiesPayload{InstalledCartridges: master.installedCartridges}
+		master.caps = held.CapURNs()
+		sw.rebuildInstalledCartridges()
+		sw.rebuildCapabilities()
+		sw.mu.Unlock()
 	}
+}
+
+// sendProbe registers the identity probe key and sends it to target, a
+// cartridge of a registered master; its answer goes to answers until ended.
+func (sw *RelaySwitch) sendProbe(masterIdx int, key RequestKey, target CartridgeAddress, answers chan<- Frame, ended <-chan struct{}) error {
+	// Buffered so handleMasterFrame's delivery (under sw.mu) never blocks for
+	// the bounded answer (STREAM_START + CHUNK + STREAM_END + END, or an ERR).
+	ch := make(chan Frame, 64)
+	go func() {
+		for {
+			select {
+			case frame := <-ch:
+				select {
+				case answers <- frame:
+				case <-ended:
+					return
+				}
+			case <-ended:
+				return
+			}
+		}
+	}()
+	// The frames are written under sw.mu, which serialises every write to a
+	// master, so they do not interleave with another request's.
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
 	probeCap := standard.CapIdentity
 	state := NewRequestState(
 		RequestRoutingEntry{SourceMasterIdx: nil, DestinationMasterIdx: masterIdx},
@@ -1225,63 +1291,13 @@ func (sw *RelaySwitch) probeIdentityOf(masterIdx int, target CartridgeAddress) e
 		false,
 		sw.masterInitialCreditLocked(masterIdx),
 	).WithCapUrn(&probeCap)
-	if regErr := sw.requests.Register(key, state); regErr != nil {
-		sw.mu.Unlock()
-		return fmt.Errorf("runtime identity probe registration failed: %w", regErr)
+	if err := sw.requests.Register(key, state); err != nil {
+		return fmt.Errorf("runtime identity probe registration failed: %w", err)
 	}
-	writer := sw.masters[masterIdx].socketWriter
-
-	seq := NewSeqAssigner()
-	var sendErr error
-	frames := identityProbeFrames(rid, xid)
-	target.Stamp(frames[0])
-	for _, fr := range frames {
-		seq.Assign(fr)
-		if werr := writer.WriteFrame(fr); werr != nil {
-			sendErr = werr
-			break
-		}
+	if err := writeProbe(sw.masters[masterIdx].socketWriter, key, target); err != nil {
+		return fmt.Errorf("identity probe send failed: %w", err)
 	}
-	sw.mu.Unlock()
-
-	probeErr := func() error {
-		if sendErr != nil {
-			return fmt.Errorf("identity probe send failed: %w", sendErr)
-		}
-
-		timeout := time.After(probeTimeout)
-		var echo identityEcho
-		for {
-			select {
-			case <-timeout:
-				return &cartridgeCheckError{checkSilent, fmt.Sprintf("runtime identity probe timed out after %v", probeTimeout)}
-			case fr, ok := <-ch:
-				if !ok {
-					return fmt.Errorf("runtime identity probe channel closed before END")
-				}
-				done, err := echo.accept(&fr)
-				if err != nil {
-					return &cartridgeCheckError{checkFailed, err.Error()}
-				}
-				if done {
-					return nil
-				}
-			}
-		}
-	}()
-
-	// Always terminate the request on exit — whether the probe succeeded,
-	// failed, or timed out. Leaking the entry would waste memory and
-	// confuse introspection over time (L7).
-	kind := TerminalKindEnd
-	if probeErr != nil {
-		kind = TerminalKindErr
-	}
-	sw.mu.Lock()
-	sw.requests.Terminate(key, kind)
-	sw.mu.Unlock()
-
-	return probeErr
+	return nil
 }
 
 // SlotAcceptsAttach reports whether AddMaster(id) is legitimate RIGHT
@@ -1561,7 +1577,7 @@ func (sw *RelaySwitch) SendToMaster(frame *Frame, preferredCap *string) error {
 // death is handed to the pump, because that hand-off blocks until the pump
 // drains frameRx, and a reattach for this id is legitimate from the instant
 // the connection is gone, not from whenever the pump gets around to it.
-func (sw *RelaySwitch) readMaster(idx int, socketReader *FrameReader) {
+func (sw *RelaySwitch) readMaster(idx int, socketReader frameSource) {
 	detach := func() {
 		sw.mu.Lock()
 		if idx < len(sw.masters) {

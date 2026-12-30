@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -145,6 +144,29 @@ type cartridgeEvent struct {
 	isDeath      bool
 	// streamEnd is how the cartridge's output ended, on a death.
 	streamEnd streamEnd
+	// started is how the start of the cartridge ended; nil for every other
+	// event.
+	started *startEnded
+}
+
+// startEnded is how the start of a cartridge ended: ready, with its process and
+// what it greeted with, or failure with the kind recorded against it.
+type startEnded struct {
+	failure    string
+	kind       CartridgeAttachmentErrorKind
+	manifest   []byte
+	limits     Limits
+	poolStates PoolStates
+	capGroups  []CapGroup
+	reader     *FrameReader
+	writer     *FrameWriter
+}
+
+// startingCartridge is a cartridge being started, beside the host's loop: the
+// frames addressed to it since, in the order they came. It is given them once
+// it is ready.
+type startingCartridge struct {
+	kept []*Frame
 }
 
 // rxidKey composes the (XID, RID) tuple used to route incoming
@@ -244,6 +266,9 @@ type ManagedCartridge struct {
 	// flat list.
 	capGroups []CapGroup
 	running   bool
+	// starting is set while the cartridge is being started: it is not running
+	// yet.
+	starting *startingCartridge
 	// generation identifies the process currently occupying this cartridge
 	// slot. Reader events are rejected unless they match, so a delayed EOF
 	// from a retired process cannot tear down its replacement.
@@ -354,15 +379,25 @@ func (c *ManagedCartridge) namedRefusal(target CartridgeAddress) (code, message 
 	if !c.helloFailed {
 		return "", "", false
 	}
-	if c.installedIdentity != nil && c.installedIdentity.AttachmentError != nil {
-		switch c.installedIdentity.AttachmentError.Kind {
-		case CartridgeAttachmentErrorKindHandshakeFailed, CartridgeAttachmentErrorKindManifestInvalid,
-			CartridgeAttachmentErrorKindIncompatible, CartridgeAttachmentErrorKindEntryPointMissing:
-		default:
-			return "CARTRIDGE_REFUSED", c.installedIdentity.AttachmentError.Message, true
-		}
+	if code := c.refusalCode(); code == "CARTRIDGE_REFUSED" {
+		return code, c.installedIdentity.AttachmentError.Message, true
 	}
 	return "CARTRIDGE_UNAVAILABLE", fmt.Sprintf("Cartridge '%s' failed handshake and cannot be spawned", target), true
+}
+
+// refusalCode is the code a request is refused with when this cartridge's start
+// failed (namedRefusal).
+func (c *ManagedCartridge) refusalCode() string {
+	if c.installedIdentity == nil || c.installedIdentity.AttachmentError == nil {
+		return "CARTRIDGE_UNAVAILABLE"
+	}
+	switch c.installedIdentity.AttachmentError.Kind {
+	case CartridgeAttachmentErrorKindHandshakeFailed, CartridgeAttachmentErrorKindManifestInvalid,
+		CartridgeAttachmentErrorKindIncompatible, CartridgeAttachmentErrorKindEntryPointMissing:
+		return "CARTRIDGE_UNAVAILABLE"
+	default:
+		return "CARTRIDGE_REFUSED"
+	}
 }
 
 // location is where the cartridge at idx is, as a refusal names it: its
@@ -914,7 +949,7 @@ func (h *CartridgeHost) RegisterCartridge(path, name, version string, channel Ca
 //
 // A bundled cartridge (spec.BundleSHA256 set) is not hashed here: its identity
 // is the hash its build's signed bundle manifest records, and its directory is
-// held to that hash each time the cartridge is started (spawnCartridgeLocked).
+// held to that hash each time the cartridge is started (startCartridge).
 func (h *CartridgeHost) RegisterCartridgeDir(spec RegisteredDirSpec) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1272,6 +1307,10 @@ func (h *CartridgeHost) Run(relayRead io.Reader, relayWrite io.Writer, resourceF
 			}
 
 		case event := <-h.eventCh:
+			if event.started != nil {
+				h.finishStart(event.cartridgeIdx, event.started, out)
+				continue
+			}
 			h.mu.Lock()
 			isCurrent := event.cartridgeIdx >= 0 && event.cartridgeIdx < len(h.cartridges) &&
 				h.cartridges[event.cartridgeIdx].generation == event.generation
@@ -1438,6 +1477,16 @@ func (h *CartridgeHost) syncRegisteredRoster(desired []RegisteredDirSpec, relayW
 		// now depends on whether it is mid-request.
 		cartridge.removed = true     // retire: drop from cap table + inventory
 		cartridge.helloFailed = true // keep out of dispatch/spawn paths
+		// One being started is stopped, and the requests that wait for it are
+		// told why.
+		if cartridge.starting != nil {
+			cartridge.starting = nil
+			if cartridge.cmd != nil && cartridge.cmd.Process != nil {
+				cartridge.cmd.Process.Kill()
+			}
+			cartridge.cmd = nil
+			h.refuseKeptLocked(idx, "CARTRIDGE_UNAVAILABLE", "the cartridge was removed while it was being started", relayWriter)
+		}
 		if !cartridge.running {
 			continue
 		}
@@ -1593,30 +1642,11 @@ func (h *CartridgeHost) handleRelayFrame(frame *Frame, relayWriter *relayOutboun
 			return refuse(code, message)
 		}
 
-		if !cartridge.running {
-			if err := h.spawnCartridgeLocked(cartridgeIdx); err != nil {
-				// A cartridge that could not be started is told why: one the
-				// host refused CARTRIDGE_REFUSED, any other
-				// CARTRIDGE_UNAVAILABLE, with the failure recorded against it
-				// when there is one. Both are deployment problems —
-				// Environment. The host and its other cartridges go on.
-				// Mirrors the reference host.
-				code := "CARTRIDGE_UNAVAILABLE"
-				if refusedCode, _, refused := cartridge.namedRefusal(target); refused {
-					code = refusedCode
-				}
-				message := err.Error()
-				if record := cartridge.installedIdentity; record != nil && record.AttachmentError != nil {
-					message = record.AttachmentError.Message
-				}
-				// The failure rides the next RelayNotify, so the switch sees
-				// it against the cartridge.
-				h.rebuildCapabilitiesLocked(relayWriter)
-				errFrame := NewErr(frame.Id, code, AttributionClassEnvironment, message, nil)
-				errFrame.RoutingId = frame.RoutingId
-				relayWriter.WriteFrame(errFrame)
-				return nil
-			}
+		// Start it if it is not running. It is started beside this loop, and
+		// given this request and what follows once it is ready; a start that
+		// fails answers them (finishStart).
+		if !cartridge.running && cartridge.starting == nil {
+			h.beginStartLocked(cartridgeIdx)
 		}
 
 		// Record (XID, RID) → cartridge for routing the request
@@ -2172,7 +2202,7 @@ func (h *CartridgeHost) handleCartridgeDeath(cartridgeIdx int, generation uint64
 }
 
 // sendToCartridge sends a frame to a cartridge via its writer
-// channel. Returns a non-nil error if the cartridge is unreachable
+// channel, or keeps it for a cartridge that is being started. Returns a non-nil error if the cartridge is unreachable
 // (already dead, never spawned, or writerCh closed by the death
 // handler). The caller is responsible for synthesizing a terminal
 // ERR back to the relay when this fails on a request-body frame —
@@ -2180,6 +2210,10 @@ func (h *CartridgeHost) handleCartridgeDeath(cartridgeIdx int, generation uint64
 // semantics in capdag/src/bifaci/host_runtime.rs:1438.
 func (h *CartridgeHost) sendToCartridge(cartridgeIdx int, frame *Frame) error {
 	cartridge := h.cartridges[cartridgeIdx]
+	if cartridge.starting != nil {
+		cartridge.starting.kept = append(cartridge.starting.kept, frame)
+		return nil
+	}
 	if cartridge.writerCh == nil || !cartridge.running {
 		return fmt.Errorf("cartridge %d is not running", cartridgeIdx)
 	}
@@ -2220,17 +2254,27 @@ func (h *CartridgeHost) readerLoop(cartridgeIdx int, generation uint64, reader *
 	}
 }
 
-// spawnCartridgeLocked spawns a registered cartridge process (caller must hold mu).
-func (h *CartridgeHost) spawnCartridgeLocked(cartridgeIdx int) error {
+// beginStartLocked begins to start a registered cartridge (caller must hold
+// mu). The start goes on beside the host's loop, on a goroutine of its own, and
+// its end comes back as an event. Mirrors the reference begin_start.
+func (h *CartridgeHost) beginStartLocked(cartridgeIdx int) {
 	cartridge := h.cartridges[cartridgeIdx]
+	cartridge.starting = &startingCartridge{}
+	go func() {
+		h.eventCh <- cartridgeEvent{cartridgeIdx: cartridgeIdx, started: h.startCartridge(cartridge)}
+	}()
+}
+
+// startCartridge starts a registered cartridge: it holds a bundled one to its
+// recorded hash, spawns its process and greets it. The host goes on meanwhile:
+// mu is not held. Mirrors the reference start_cartridge.
+func (h *CartridgeHost) startCartridge(cartridge *ManagedCartridge) *startEnded {
+	failed := func(kind CartridgeAttachmentErrorKind, why string) *startEnded {
+		return &startEnded{failure: why, kind: kind}
+	}
 	if cartridge.path == "" {
-		cartridge.helloFailed = true
-		return fmt.Errorf("cartridge has no path")
+		return failed("", "cartridge has no path")
 	}
-	if cartridge.generation == math.MaxUint64 {
-		return fmt.Errorf("cartridge process generation exhausted")
-	}
-	generation := cartridge.generation + 1
 
 	// A bundled cartridge is held to the hash its build recorded each time it
 	// is started: discovery took its caps from the signed manifest and read
@@ -2244,42 +2288,47 @@ func (h *CartridgeHost) spawnCartridgeLocked(cartridgeIdx int) error {
 		if refusal := VerifyBundledContent(record.Id, record.Version, cartridge.cartridgeDir, *cartridge.bundleSHA256); refusal != nil {
 			msg := refusal.Error()
 			fmt.Fprintf(os.Stderr, "[CartridgeHost] bundled cartridge refused: %s\n", msg)
-			cartridge.recordAttachmentError(CartridgeAttachmentErrorKindMisplaced, msg)
-			return refusal
+			return failed(CartridgeAttachmentErrorKindMisplaced, msg)
 		}
 	}
 
 	cmd := Command(cartridge.path, cartridge.interpreter)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		cartridge.helloFailed = true
-		return fmt.Errorf("failed to create stdin pipe: %w", err)
+		return failed("", fmt.Sprintf("failed to create stdin pipe: %v", err))
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		cartridge.helloFailed = true
-		return fmt.Errorf("failed to create stdout pipe: %w", err)
+		return failed("", fmt.Sprintf("failed to create stdout pipe: %v", err))
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		cartridge.helloFailed = true
-		return fmt.Errorf("failed to create stderr pipe: %w", err)
+		return failed("", fmt.Sprintf("failed to create stderr pipe: %v", err))
 	}
 
 	// In a process group of its own, and ended with this process however it
 	// ends (StartCartridge).
 	if err := StartCartridge(cmd); err != nil {
 		msg := fmt.Sprintf("failed to start cartridge: %v", err)
-		cartridge.recordAttachmentError(CartridgeAttachmentErrorKindEntryPointMissing, msg)
-		return errors.New(msg)
+		return failed(CartridgeAttachmentErrorKindEntryPointMissing, msg)
+	}
+	// From here the host stops the process when it ends or gives the start up.
+	// One it gave up meanwhile is stopped here.
+	drained := make(chan struct{})
+	h.mu.Lock()
+	if cartridge.starting == nil {
+		h.mu.Unlock()
+		cmd.Process.Kill()
+		awaitExit(cmd.Process, exitWaitLimit)
+		return failed("", "its start was given up")
 	}
 	cartridge.cmd = cmd
 	cartridge.pipes = []io.Closer{stdout, stderr}
+	cartridge.stderrDone = drained
+	h.mu.Unlock()
 	cartridge.stderrMu.Lock()
 	cartridge.stderrTail = ""
 	cartridge.stderrMu.Unlock()
-	drained := make(chan struct{})
-	cartridge.stderrDone = drained
 	go func() {
 		defer close(drained)
 		drainCartridgeStderr(cartridge, stderr)
@@ -2312,8 +2361,7 @@ func (h *CartridgeHost) spawnCartridgeLocked(cartridgeIdx int) error {
 		awaitExit(cmd.Process, exitWaitLimit)
 		msg := fmt.Sprintf("Cartridge '%s' was started but did not greet its host within %d s, so it was stopped%s",
 			cartridge.path, int(CartridgeStartTimeout/time.Second), said)
-		cartridge.recordAttachmentError(CartridgeAttachmentErrorKindHandshakeFailed, msg)
-		return errors.New(msg)
+		return failed(CartridgeAttachmentErrorKindHandshakeFailed, msg)
 	}
 	manifest, limits, poolStates, err := hello.manifest, hello.limits, hello.poolStates, hello.err
 	if err != nil {
@@ -2325,8 +2373,7 @@ func (h *CartridgeHost) spawnCartridgeLocked(cartridgeIdx int) error {
 			ended = fmt.Sprintf("did not start, and whether it exited could not be read (%s)", end.err)
 		}
 		msg := fmt.Sprintf("Cartridge '%s' %s: HELLO failed: %v%s", cartridge.path, ended, err, stderrSaid(cartridge.stoppedStderr(cmd)))
-		cartridge.recordAttachmentError(CartridgeAttachmentErrorKindHandshakeFailed, msg)
-		return errors.New(msg)
+		return failed(CartridgeAttachmentErrorKindHandshakeFailed, msg)
 	}
 
 	reader.SetLimits(limits)
@@ -2334,30 +2381,85 @@ func (h *CartridgeHost) spawnCartridgeLocked(cartridgeIdx int) error {
 
 	capGroups, parseErr := parseCapGroupsFromManifest(manifest)
 	if parseErr != nil {
-		cartridge.helloFailed = true
-		return fmt.Errorf("failed to parse manifest: %w%s", parseErr, stderrSaid(cartridge.stoppedStderr(cmd)))
+		return failed("", fmt.Sprintf("failed to parse manifest: %v%s", parseErr, stderrSaid(cartridge.stoppedStderr(cmd))))
 	}
 
-	cartridge.manifest = manifest
-	cartridge.limits = limits
-	cartridge.poolStates = poolStates
-	cartridge.capGroups = capGroups
-	cartridge.caps = flattenCapURNs(capGroups)
+	return &startEnded{
+		manifest: manifest, limits: limits, poolStates: poolStates, capGroups: capGroups, reader: reader, writer: writer,
+	}
+}
+
+// finishStart takes the end of a cartridge's start. One that is ready is given
+// the frames kept for it, after the policy; one that is not has the failure
+// recorded against it, and each request kept for it is told that failure.
+// Mirrors the reference finish_start.
+func (h *CartridgeHost) finishStart(cartridgeIdx int, ended *startEnded, relayWriter *relayOutbound) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	cartridge := h.cartridges[cartridgeIdx]
+	starting := cartridge.starting
+	cartridge.starting = nil
+	// One whose start was given up (its install was retired) has been stopped,
+	// and its requests answered.
+	if starting == nil {
+		return
+	}
+	if ended.failure != "" {
+		cartridge.helloFailed = true
+		if ended.kind != "" {
+			cartridge.recordAttachmentError(ended.kind, ended.failure)
+		}
+		cartridge.cmd = nil
+		// The RelayNotify goes first: it carries the failure against the
+		// cartridge, to a switch that reads the refusal next.
+		h.rebuildCapabilitiesLocked(relayWriter)
+		h.refuseKeptLocked(cartridgeIdx, cartridge.refusalCode(), ended.failure, relayWriter)
+		return
+	}
+	if cartridge.generation == math.MaxUint64 {
+		panic("BUG: a cartridge's process generation overflowed")
+	}
+	cartridge.manifest = ended.manifest
+	cartridge.limits = ended.limits
+	cartridge.poolStates = ended.poolStates
+	cartridge.capGroups = ended.capGroups
+	cartridge.caps = flattenCapURNs(ended.capGroups)
 	cartridge.running = true
-	cartridge.generation = generation
-
-	writerCh := make(chan *Frame, 64)
+	cartridge.generation++
+	// Room for the policy and what was kept, beside what follows.
+	writerCh := make(chan *Frame, 64+1+len(starting.kept))
 	cartridge.writerCh = writerCh
-	// Given before the request it was spawned for is forwarded: the writer
-	// channel is ordered, so the policy precedes it.
+	// Given before the requests it was started for: the writer channel is
+	// ordered, so the policy precedes them.
 	h.givePolicyLocked(cartridgeIdx)
+	for _, frame := range starting.kept {
+		writerCh <- frame
+	}
+	h.rebuildCapabilitiesLocked(relayWriter)
 
-	h.rebuildCapabilities()
+	go h.writerLoop(ended.writer, writerCh)
+	go h.readerLoop(cartridgeIdx, cartridge.generation, ended.reader)
+}
 
-	go h.writerLoop(writer, writerCh)
-	go h.readerLoop(cartridgeIdx, generation, reader)
-
-	return nil
+// refuseKeptLocked answers every request that waits for a cartridge to be
+// started with why it will not be, and forgets them (caller must hold mu). A
+// cartridge that never ran has no other request, and has made none.
+func (h *CartridgeHost) refuseKeptLocked(cartridgeIdx int, code, why string, relayWriter *relayOutbound) {
+	for key, route := range h.incomingRxids {
+		if route.cartridgeIdx != cartridgeIdx {
+			continue
+		}
+		delete(h.incomingRxids, key)
+		delete(h.incomingRxidsTouched, key)
+		delete(h.incomingBodyDone, key)
+		delete(h.incomingResponseDone, key)
+		// What the switch still sends of it is a straggler.
+		h.noteReleasedRid(key.rid)
+		errFrame := NewErr(route.rid, code, AttributionClassEnvironment, why, nil)
+		xid := route.xid
+		errFrame.RoutingId = &xid
+		relayWriter.WriteFrame(errFrame)
+	}
 }
 
 // buildInstalledCartridgeIdentities builds the installed-cartridge inventory
@@ -2530,6 +2632,8 @@ func (h *CartridgeHost) killAllCartridges() {
 	defer h.mu.Unlock()
 
 	for _, cartridge := range h.cartridges {
+		// One being started is stopped with it.
+		cartridge.starting = nil
 		if cartridge.writerCh != nil {
 			close(cartridge.writerCh)
 			cartridge.writerCh = nil
