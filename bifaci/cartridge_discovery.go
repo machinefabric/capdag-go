@@ -16,6 +16,7 @@ package bifaci
 // {root}/{slug}/{channel}/{name}/{version}/cartridge.json.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -339,11 +340,12 @@ func unixSecondsNow() int64 {
 // One that is alive and has not greeted within the time a host gives a start
 // (CartridgeStartTimeout) is an error too: it is stopped.
 func ProbeCartridgeCapGroups(path string, interpreter string) ([]CapGroup, error) {
-	return probeWithin(path, interpreter, CartridgeStartTimeout)
+	return probeWithin(context.Background(), path, interpreter, CartridgeStartTimeout)
 }
 
 // probeWithin is ProbeCartridgeCapGroups, giving the cartridge limit to greet.
-func probeWithin(path string, interpreter string, limit time.Duration) ([]CapGroup, error) {
+// It is stopped when ctx ends.
+func probeWithin(ctx context.Context, path string, interpreter string, limit time.Duration) ([]CapGroup, error) {
 	cmd := Command(path, interpreter)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -391,7 +393,9 @@ func probeWithin(path string, interpreter string, limit time.Duration) ([]CapGro
 		late.Store(true)
 		_ = cmd.Process.Kill()
 	})
+	unwatch := context.AfterFunc(ctx, func() { _ = cmd.Process.Kill() })
 	manifest, limits, _, err := HandshakeInitiate(reader, writer)
+	unwatch()
 	clock.Stop()
 	if err != nil {
 		stop()
@@ -430,10 +434,15 @@ func DiscoverCartridges(cartridgesRoot string, identity *DiscoveryIdentity) ([]D
 const greetedTogether = 8
 
 // scannedCartridge is a cartridge the scan came to: classified by what is on
-// disk, or, with greet set, one that has to be started to say what it can do.
+// disk, or, with toGreet set, one that has to be started to say what it can do.
 type scannedCartridge struct {
 	classified DiscoveredCartridge
-	greet      func(limit time.Duration) DiscoveredCartridge
+	toGreet    *cartridgeToGreet
+}
+
+type cartridgeToGreet struct {
+	versionDir string
+	cartridge  *CartridgeJson
 }
 
 // discoverWithin is DiscoverCartridges, giving each cartridge it starts limit
@@ -449,17 +458,17 @@ func discoverWithin(cartridgesRoot string, identity *DiscoveryIdentity, limit ti
 	places := make(chan struct{}, greetedTogether)
 	var greetings sync.WaitGroup
 	for i, found := range scanned {
-		if found.greet == nil {
+		if found.toGreet == nil {
 			discovered[i] = found.classified
 			continue
 		}
 		greetings.Add(1)
-		go func(i int, greet func(time.Duration) DiscoveredCartridge) {
+		go func(i int, toGreet *cartridgeToGreet) {
 			defer greetings.Done()
 			places <- struct{}{}
 			defer func() { <-places }()
-			discovered[i] = greet(limit)
-		}(i, found.greet)
+			discovered[i] = toGreet.greet(context.Background(), limit)
+		}(i, found.toGreet)
 	}
 	greetings.Wait()
 	return discovered, nil
@@ -641,19 +650,18 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 			continue
 		}
 
-		*scanned = append(*scanned, scannedCartridge{greet: func(limit time.Duration) DiscoveredCartridge {
-			return greetCartridge(versionDir, cj, limit)
-		}})
+		*scanned = append(*scanned, scannedCartridge{toGreet: &cartridgeToGreet{versionDir: versionDir, cartridge: cj}})
 	}
 
 	return nil
 }
 
-// greetCartridge starts the cartridge in versionDir for what it can do, and
-// classifies it by whether it says so.
-func greetCartridge(versionDir string, cj *CartridgeJson, limit time.Duration) DiscoveredCartridge {
+// greet starts the cartridge for what it can do, and classifies it by whether it
+// says so within limit. It is stopped when ctx ends.
+func (c *cartridgeToGreet) greet(ctx context.Context, limit time.Duration) DiscoveredCartridge {
+	versionDir, cj := c.versionDir, c.cartridge
 	entryPoint := cj.ResolveEntryPoint(versionDir)
-	capGroups, err := probeWithin(entryPoint, cj.Interpreter, limit)
+	capGroups, err := probeWithin(ctx, entryPoint, cj.Interpreter, limit)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to probe cartridge entry point — surfacing as incompatible: %s: %v\n", versionDir, err)
 		return DiscoveredCartridge{
