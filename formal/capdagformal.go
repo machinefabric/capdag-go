@@ -891,10 +891,11 @@ type Greeting struct {
 	Waiting  []string
 	Alone    []string
 	Greeting []string
+	Silent   []string
 }
 
 // GreetingFingerprint is the layout fingerprint of Lean's CapDAG.Bifaci.Greet.Greeting: a package using Greeting from this one checks it.
-const GreetingFingerprint = "1a8c317f6c86139545d155258fd5d733ea04add4ae1ed163b24421015e5512e1"
+const GreetingFingerprint = "4dd0d808a487eabbc5a810072ab5d024162ee78c7f8c6b27893c9f009128874a"
 
 type greetingDescriptor struct{}
 
@@ -914,6 +915,9 @@ func (t greetingDescriptor) Encode(w *lungo.Writer, v Greeting) error {
 		return err
 	}
 	if err := lungo.ListType(lungo.StringType).Encode(w, v.Greeting); err != nil {
+		return err
+	}
+	if err := lungo.ListType(lungo.StringType).Encode(w, v.Silent); err != nil {
 		return err
 	}
 	return nil
@@ -943,6 +947,11 @@ func (t greetingDescriptor) Decode(r *lungo.Reader) (Greeting, error) {
 		return v, err
 	}
 	v.Greeting = f2
+	f3, err := lungo.ListType(lungo.StringType).Decode(r)
+	if err != nil {
+		return v, err
+	}
+	v.Silent = f3
 	return v, nil
 }
 
@@ -6702,6 +6711,20 @@ func Heard(g Greeting, name string) (result Greeting, err error) {
 	return lungo.DecodeValue(program(), status, out, GreetingType())
 }
 
+// GreetingLate is Lean's CapDAG.Bifaci.Greet.Greeting.late : CapDAG.Bifaci.Greet.Greeting → String → CapDAG.Bifaci.Greet.Greeting
+func GreetingLate(g Greeting, name string) (result Greeting, err error) {
+	w := lungo.NewCall(program())
+	defer w.Release()
+	if err = GreetingType().Encode(w, g); err != nil {
+		return
+	}
+	if err = lungo.StringType.Encode(w, name); err != nil {
+		return
+	}
+	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dBifaci_dGreet_dGreeting_dlate), w.Bytes())
+	return lungo.DecodeValue(program(), status, out, GreetingType())
+}
+
 // Recover is Lean's CapDAG.Bifaci.Greet.Greeting.recover : CapDAG.Bifaci.Greet.Greeting → CapDAG.Bifaci.Greet.Recovery
 func Recover(g Greeting) (result Recovery, err error) {
 	w := lungo.NewCall(program())
@@ -6772,8 +6795,8 @@ func InstalledGoesBy(h_ Installed, a Asked) (result GoesBy, err error) {
 	return lungo.DecodeValue(program(), status, out, GoesByType())
 }
 
-// Late is Lean's CapDAG.Bifaci.Greet.Installed.late : Nat → Nat → CapDAG.Bifaci.Greet.Installed → CapDAG.Bifaci.Greet.Installed
-func Late(together *big.Int, nth *big.Int, h_ Installed) (result Installed, err error) {
+// InstalledLate is Lean's CapDAG.Bifaci.Greet.Installed.late : Nat → Nat → CapDAG.Bifaci.Greet.Installed → CapDAG.Bifaci.Greet.Installed
+func InstalledLate(together *big.Int, nth *big.Int, h_ Installed) (result Installed, err error) {
 	w := lungo.NewCall(program())
 	defer w.Release()
 	if err = lungo.NatType.Encode(w, together); err != nil {

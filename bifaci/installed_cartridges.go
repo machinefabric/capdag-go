@@ -298,7 +298,7 @@ func (c *InstalledCartridges) greet(ctx context.Context, nth int64, cartridge *c
 	late := time.AfterFunc(GreetingPatience, func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		installed, err := model.Late(greetedAtOnce(), big.NewInt(nth), c.installed)
+		installed, err := model.InstalledLate(greetedAtOnce(), big.NewInt(nth), c.installed)
 		if err != nil {
 			c.failed = undecided(err)
 		} else if err := c.carryOut(installed); err != nil {
