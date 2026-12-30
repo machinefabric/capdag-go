@@ -112,6 +112,16 @@ func awaitNews(t *testing.T, installed *InstalledCartridges, within time.Duratio
 // first look, which itself takes no longer than its patience, and each was
 // started once.
 func Test25076_however_many_are_silent_the_next_is_greeted(t *testing.T) {
+	// Placed at once, it takes the place of the first that is silent; a little
+	// later others have taken every place again.
+	for _, placedAfter := range []time.Duration{0, 300 * time.Millisecond} {
+		t.Run(fmt.Sprintf("placed after %v", placedAfter), func(t *testing.T) {
+			theNextIsGreeted(t, placedAfter)
+		})
+	}
+}
+
+func theNextIsGreeted(t *testing.T, placedAfter time.Duration) {
 	onDisk := newInstalledOnDisk(t)
 	names := []string{"good"}
 	for n := 0; n < greetedTogether*2; n++ {
@@ -129,6 +139,7 @@ func Test25076_however_many_are_silent_the_next_is_greeted(t *testing.T) {
 		assert.Nil(t, found.Known)
 	}
 
+	time.Sleep(placedAfter)
 	onDisk.place("good", "1.0.0", onDisk.greets())
 	ends := time.Now().Add(5 * GreetingPatience)
 	for {
