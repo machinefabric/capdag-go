@@ -2,6 +2,7 @@ package bifaci
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net"
@@ -111,10 +112,11 @@ func simulateCartridge(t *testing.T, cartridgeRead, cartridgeWrite net.Conn, man
 
 	// The host gives its policy right after the identity check, before it
 	// routes anything (12.2 §Policy).
-	// A test that ends the host without routing anything may close it before the
-	// policy is written; then the handler sees the end too.
+	// The host's writer writes it on its own, so a test that ends the host
+	// without routing anything may close it before the policy is written, or part
+	// way through it; then the handler sees the end too.
 	policy, err := reader.ReadFrame()
-	if err != io.EOF {
+	if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		require.NoError(t, err)
 		require.Equal(t, FrameTypePolicy, policy.FrameType, "the frame after the identity check must be the host's policy")
 	}

@@ -1959,7 +1959,9 @@ func Test487_relay_switch_identity_verification_succeeds(t *testing.T) {
 	}
 }
 
-// TEST488: RelaySwitch construction fails when master's identity verification fails
+// TEST488: a host whose only cartridge fails its identity check joins with
+// nothing attached: the cartridge is listed with why, and its cap is not
+// routed.
 func Test488_relay_switch_identity_verification_fails(t *testing.T) {
 	engineRead, slaveWrite := net.Pipe()
 	slaveRead, engineWrite := net.Pipe()
@@ -1991,15 +1993,20 @@ func Test488_relay_switch_identity_verification_fails(t *testing.T) {
 		_ = writer.WriteFrame(errFrame)
 	}()
 
-	_, err := NewRelaySwitch([]SocketPair{
+	sw, err := NewRelaySwitch([]SocketPair{
 		{ID: "test-master-0", Read: engineRead, Write: engineWrite},
 	}, HostPolicy{Network: NetworkPolicyFull})
-	if err == nil {
-		t.Fatal("construction must fail when identity verification fails")
-	}
-	if !strings.Contains(err.Error(), "identity verification failed") {
-		t.Errorf("error must mention identity verification: %v", err)
-	}
+	require.NoError(t, err, "a host joins without its broken cartridge")
+	healthy, _ := masterHealthAndError(sw, 0)
+	assert.True(t, healthy)
+	rows := sw.InstalledCartridges()
+	require.Len(t, rows, 1)
+	require.NotNil(t, rows[0].AttachmentError, "it is not attached")
+	assert.Contains(t, rows[0].AttachmentError.Message, "identity verification broken")
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	_, err = sw.findMasterForCap(parsedCap(testCapIdentity), nil)
+	assert.Error(t, err, "its cap is not routed")
 }
 
 // buildSwitchWithNCaplessMasters builds a switch whose masters connect
@@ -2409,9 +2416,9 @@ func masterHealthAndError(sw *RelaySwitch, idx int) (bool, bool) {
 // TEST0131: When a master initially advertises empty caps (so the
 // constructor skips the identity probe) and later sends a RelayNotify
 // update with non-empty caps, the relay must run an end-to-end identity
-// probe before the new caps become routable. A master that fails the
-// runtime probe must end up unhealthy with lastError populated, and its
-// caps must NOT appear in the cap_table.
+// probe before the new caps become routable. A cartridge that fails the
+// runtime probe must end up not attached, saying why, and its caps must
+// NOT appear in the cap_table.
 func Test0131_runtime_identity_probe_required_on_empty_to_nonempty_transition(t *testing.T) {
 	engineRead, slaveWrite := createSocketPair(t)
 	slaveRead, engineWrite := createSocketPair(t)
@@ -2721,10 +2728,9 @@ func Test1898_subscribe_capabilities_delivers_routable_set(t *testing.T) {
 
 // TEST1901: AddMaster runs an end-to-end identity probe on reattach
 // whenever the host advertises caps (mirrors Rust add_master). When the
-// reattaching host FAILS the probe, the master rejoins as UNHEALTHY — its
-// installed cartridges stay visible in the inventory aggregate while its
-// caps are held out of the routing table — rather than the reattach
-// erroring out.
+// reattaching host's only cartridge FAILS the probe, the host rejoins with
+// nothing attached: the cartridge stays in the inventory with why, and its
+// caps are held out of the routing table.
 func Test1901_add_master_reattach_verifies_identity(t *testing.T) {
 	// Initial healthy master.
 	engineRead, slaveWrite := net.Pipe()
@@ -2777,15 +2783,15 @@ func Test1901_add_master_reattach_verifies_identity(t *testing.T) {
 
 	idx, err := sw.AddMaster(SocketPair{ID: "xpc-service", Read: engineRead2, Write: engineWrite2})
 	if err != nil {
-		t.Fatalf("AddMaster reattach must NOT error on identity failure — the master rejoins unhealthy: %v", err)
+		t.Fatalf("AddMaster reattach must NOT error when a cartridge fails its check: %v", err)
 	}
 	if idx != 0 {
 		t.Fatalf("reattach must return the same slot index 0, got %d", idx)
 	}
 
-	// The reattached master is UNHEALTHY with a recorded lastError.
-	if healthy, hasErr := masterHealthAndError(sw, 0); healthy || !hasErr {
-		t.Fatalf("reattached master must be unhealthy with lastError after a failed identity probe (healthy=%v, hasErr=%v)", healthy, hasErr)
+	// The cartridge is at fault, not the host.
+	if healthy, hasErr := masterHealthAndError(sw, 0); !healthy || hasErr {
+		t.Fatalf("a host that answers the check of its broken cartridge is healthy (healthy=%v, hasErr=%v)", healthy, hasErr)
 	}
 
 	// ROUTING: its caps are NOT routable.
@@ -2793,13 +2799,14 @@ func Test1901_add_master_reattach_verifies_identity(t *testing.T) {
 	_, ferr := sw.findMasterForCap(parsedCap(testCap), nil)
 	sw.mu.Unlock()
 	if ferr == nil {
-		t.Fatalf("an unhealthy reattached master's caps must NOT be routable")
+		t.Fatalf("a cartridge that failed its check must NOT be routable")
 	}
 
-	// INVENTORY: its cartridges remain visible.
-	if len(sw.InstalledCartridges()) == 0 {
-		t.Fatalf("an unhealthy reattached master's installed cartridges must remain visible in the inventory aggregate")
-	}
+	// INVENTORY: the cartridge remains visible, with why it is not attached.
+	rows := sw.InstalledCartridges()
+	require.Len(t, rows, 1)
+	require.NotNil(t, rows[0].AttachmentError)
+	assert.Contains(t, rows[0].AttachmentError.Message, "identity verification broken")
 }
 
 // =============================================================================
