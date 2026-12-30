@@ -129,16 +129,34 @@ func Test25076_however_many_are_silent_the_next_is_greeted(t *testing.T) {
 		assert.Nil(t, found.Known)
 	}
 
-	// Placed last, it waits behind those not started yet.
 	onDisk.place("good", "1.0.0", onDisk.greets())
 	ends := time.Now().Add(5 * GreetingPatience)
-	for runsAs(look(), "good") == "" {
+	for {
+		looked := look()
+		if runsAs(looked, "good") != "" {
+			break
+		}
+		for _, found := range looked {
+			if found.Known != nil && found.Known.Id == "good" {
+				require.Nil(t, found.Known.Error, "it failed")
+			}
+		}
 		awaitNews(t, installed, time.Until(ends), "it waited for the silent ones")
 	}
 	// Those already waited for cost a later look nothing.
 	began = time.Now()
 	look()
 	assert.Less(t, time.Since(began), GreetingPatience/2)
+	// The disk's order says who comes first, so silent ones may be started after
+	// it.
+	assert.Eventually(t, func() bool {
+		for _, name := range names {
+			if onDisk.starts(name) == 0 {
+				return false
+			}
+		}
+		return true
+	}, 5*GreetingPatience, 50*time.Millisecond, "every one is started")
 	for _, name := range names {
 		assert.Equal(t, 1, onDisk.starts(name), name)
 	}
