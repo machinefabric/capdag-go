@@ -499,11 +499,12 @@ func Test7420_two_cartridges_on_one_master_serve_one_cap_and_each_call_is_addres
 	}
 }
 
-// TEST7424: a master's identity probe is addressed to its first attached
-// cartridge in attach order. A cartridge its host refused — a twin of another
-// artifact of one identity among them — is not attached and is passed over; a
-// master with no attached cartridge is not probed.
-func Test7424_the_identity_probe_is_addressed_to_the_first_attached_cartridge(t *testing.T) {
+// TEST7424: whether a host is ready, and which of its cartridges is checked
+// next. The first attached one is, in attach order, past those the host refused
+// (a twin of one identity among them); one that did not pass is not attached,
+// and the next is checked. The host is ready with the first that passes, and
+// with none left to check; it is not when it answered no check.
+func Test7424_a_host_is_checked_by_its_attached_cartridges_in_turn(t *testing.T) {
 	record := func(id, sha string, refused CartridgeAttachmentErrorKind) InstalledCartridgeRecord {
 		record := InstalledCartridgeRecord{Id: id, Channel: "release", Version: "1.0.0", Sha256: sha}
 		if refused != "" {
@@ -515,16 +516,196 @@ func Test7424_the_identity_probe_is_addressed_to_the_first_attached_cartridge(t 
 	first := record("first", strings.Repeat("b", 64), "")
 	second := record("second", strings.Repeat("c", 64), "")
 
-	target, ok := identityProbeTarget([]InstalledCartridgeRecord{twin, twin, first, second})
-	require.True(t, ok, "an attached cartridge is probed")
-	assert.True(t, target.Equal(CartridgeAddressOf(&first)), "the first attached, past the refused twins: got %s", target)
+	checks := func(cartridge InstalledCartridgeRecord, cartridges []InstalledCartridgeRecord, checked ...checkOutcome) {
+		t.Helper()
+		readiness, target := hostReadinessOf(cartridges, checked)
+		require.Equal(t, hostCheckNext, readiness)
+		assert.True(t, target.Names(&cartridge), "%s is checked, not %s", cartridge.Id, target)
+	}
+	is := func(expected hostReadiness, cartridges []InstalledCartridgeRecord, checked ...checkOutcome) {
+		t.Helper()
+		readiness, _ := hostReadinessOf(cartridges, checked)
+		assert.Equal(t, expected, readiness)
+	}
 
-	target, ok = identityProbeTarget([]InstalledCartridgeRecord{second, first})
-	require.True(t, ok)
-	assert.True(t, target.Equal(CartridgeAddressOf(&second)), "attach order decides: got %s", target)
+	host := []InstalledCartridgeRecord{twin, twin, first, second}
+	checks(first, host)
+	checks(second, []InstalledCartridgeRecord{second, first})
+	is(hostReady, host, checkPassed)
+	is(hostReady, []InstalledCartridgeRecord{twin, twin})
 
-	_, ok = identityProbeTarget([]InstalledCartridgeRecord{twin, twin})
-	assert.False(t, ok, "nothing attached is probed")
+	var failed failedChecks
+	for _, outcome := range []checkOutcome{checkFailed, checkSilent} {
+		failed.add(CartridgeAddressOf(&first), "it answered wrongly")
+		failed.mark(host)
+		checks(second, host, outcome)
+	}
+	assert.Equal(t, "it answered wrongly", host[2].AttachmentError.Message)
+	assert.Equal(t, "twin is refused", host[0].AttachmentError.Message, "the host's own reason stands")
+	failed.add(CartridgeAddressOf(&second), "it answered wrongly too")
+	failed.mark(host)
+	is(hostReady, host, checkSilent, checkFailed)
+	is(hostUnanswered, host, checkSilent, checkSilent)
+
+	again := []InstalledCartridgeRecord{first}
+	failed.mark(again)
+	assert.NotNil(t, again[0].AttachmentError, "it stays failed while its host lists it")
+	back := []InstalledCartridgeRecord{second}
+	failed.mark(back)
+	assert.Nil(t, back[0].AttachmentError, "one that was removed and comes back is checked anew")
+}
+
+func ownCap(id string) string {
+	return fmt.Sprintf(`cap:in="media:void";test-%s;out="media:void"`, id)
+}
+
+// hostOf is a connected host holding the cartridges ids, in this attach order,
+// each serving identity and a cap of its own name. It answers an identity probe
+// with an echo for the cartridges of runs and with the ERR of a broken one for
+// the others, and goes on listing every one as attached. It says what it holds
+// as it joins (joinsWith) or right after.
+func hostOf(t *testing.T, slot string, ids []string, runs map[string]bool, joinsWith bool) (SocketPair, chan string) {
+	t.Helper()
+	engineRead, slaveWrite := createSocketPair(t)
+	slaveRead, engineWrite := createSocketPair(t)
+	asked := make(chan string, len(ids))
+	var rows []interface{}
+	for number, id := range ids {
+		var held map[string]interface{}
+		require.NoError(t, json.Unmarshal(deferredIdentityNotify([]string{testCapIdentity, ownCap(id)}), &held))
+		row := held["installed_cartridges"].([]interface{})[0].(map[string]interface{})
+		row["id"], row["sha256"] = id, fmt.Sprintf("%064x", number)
+		rows = append(rows, row)
+	}
+	holds := func(rows []interface{}) []byte {
+		payload, err := json.Marshal(map[string]interface{}{"installed_cartridges": rows})
+		require.NoError(t, err)
+		return payload
+	}
+	first, then := holds(rows), []byte(nil)
+	if !joinsWith {
+		first, then = holds([]interface{}{}), holds(rows)
+	}
+	go func() {
+		reader, writer := NewFrameReader(slaveRead), NewFrameWriter(slaveWrite)
+		if SendNotify(writer, first, DefaultLimits()) != nil || !expectPolicy(t, reader) {
+			return
+		}
+		if then != nil && SendNotify(writer, then, DefaultLimits()) != nil {
+			return
+		}
+		var call *Frame
+		var nonce []byte
+		for {
+			frame, err := reader.ReadFrame()
+			if err != nil || frame == nil {
+				return
+			}
+			switch frame.FrameType {
+			case FrameTypeReq:
+				call, nonce = frame, nil
+			case FrameTypeChunk:
+				nonce = append(nonce, frame.Payload...)
+			case FrameTypeEnd:
+				target, _, err := takeTargetCartridge(call)
+				if err != nil {
+					t.Errorf("a probe names its cartridge: %v", err)
+					return
+				}
+				asked <- target.Id
+				answer := []*Frame{NewErr(call.Id, "BROKEN", AttributionClassEnvironment, target.Id+" is broken", nil)}
+				if runs[target.Id] {
+					answer = []*Frame{
+						NewStreamStart(call.Id, "echo", "media:", nil),
+						NewChunk(call.Id, "echo", 0, nonce, 0, ComputeChecksum(nonce)),
+						NewStreamEnd(call.Id, "echo", 1),
+						NewEnd(call.Id, nil),
+					}
+				}
+				for _, reply := range answer {
+					reply.RoutingId = call.RoutingId
+					if writer.WriteFrame(reply) != nil {
+						return
+					}
+				}
+			}
+		}
+	}()
+	return SocketPair{ID: slot, Read: engineRead, Write: engineWrite}, asked
+}
+
+// switchWithAHost is a switch made with a host, as one must be; that one runs,
+// and is not what is tested.
+func switchWithAHost(t *testing.T) *RelaySwitch {
+	t.Helper()
+	base, _ := hostOf(t, "base", []string{"base"}, map[string]bool{"base": true}, true)
+	sw, err := NewRelaySwitch([]SocketPair{base}, HostPolicy{Network: NetworkPolicyFull})
+	require.NoError(t, err)
+	return sw
+}
+
+// servesOwnCap reports whether the switch reaches the cartridge id by its cap.
+func servesOwnCap(sw *RelaySwitch, id string) bool {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	_, err := sw.findMasterForCap(parsedCap(ownCap(id)), nil)
+	return err == nil
+}
+
+func failureOf(t *testing.T, sw *RelaySwitch, id string) *CartridgeAttachmentError {
+	t.Helper()
+	for _, row := range sw.InstalledCartridges() {
+		if row.Id == id {
+			return row.AttachmentError
+		}
+	}
+	t.Fatalf("the host lists %s", id)
+	return nil
+}
+
+// TEST25061: a cartridge that does not pass the check made of a host as it
+// joins does not keep the host's others from running: the next attached one is
+// checked, and the first that passes makes the host ready. Each that did not is
+// listed with its reason and never routed to.
+func Test25061_a_host_is_ready_with_the_first_of_its_cartridges_that_runs(t *testing.T) {
+	pair, asked := hostOf(t, "host", []string{"one", "two", "three", "four"}, map[string]bool{"three": true, "four": true}, true)
+	sw := switchWithAHost(t)
+	host, err := sw.AddMaster(pair)
+	require.NoError(t, err)
+
+	healthy, _ := masterHealthAndError(sw, host)
+	require.True(t, healthy)
+	require.Len(t, asked, 3, "until one passes")
+	for _, id := range []string{"one", "two", "three"} {
+		assert.Equal(t, id, <-asked, "in attach order")
+	}
+	for _, broken := range []string{"one", "two"} {
+		why := failureOf(t, sw, broken)
+		require.NotNil(t, why)
+		assert.Contains(t, why.Message, broken+" is broken")
+		assert.False(t, servesOwnCap(sw, broken))
+	}
+	for _, running := range []string{"three", "four"} {
+		assert.Nil(t, failureOf(t, sw, running))
+		assert.True(t, servesOwnCap(sw, running))
+	}
+}
+
+// TEST25062: the same of a host whose cartridges come after it has joined,
+// checked at run time.
+func Test25062_a_running_host_is_ready_with_the_first_of_its_new_cartridges_that_runs(t *testing.T) {
+	pair, _ := hostOf(t, "host", []string{"one", "two"}, map[string]bool{"two": true}, false)
+	sw := switchWithAHost(t)
+	host, err := sw.AddMaster(pair)
+	require.NoError(t, err)
+	require.Equal(t, 1, host, "beside the host the switch was made with")
+	sw.StartBackgroundPump()
+
+	require.Eventually(t, func() bool { return servesOwnCap(sw, "two") }, 15*time.Second, 20*time.Millisecond)
+	why := failureOf(t, sw, "one")
+	require.NotNil(t, why)
+	assert.Contains(t, why.Message, "one is broken")
+	assert.False(t, servesOwnCap(sw, "one"))
 }
 
 // TEST426: Single master REQ/response routing
@@ -2178,7 +2359,12 @@ func serveDeferredIdentityAfter(t *testing.T, reader *FrameReader, writer *Frame
 				errFrame := NewErr(f.Id, "BROKEN", AttributionClassInternal, "test cartridge", nil)
 				errFrame.RoutingId = f.RoutingId
 				_ = writer.WriteFrame(errFrame)
-				return
+				// A host that has answered stays connected.
+				for {
+					if rest, err := reader.ReadFrame(); err != nil || rest == nil {
+						return
+					}
+				}
 			}
 		case FrameTypeChunk:
 			nonce = append(nonce, f.Payload...)
@@ -2247,29 +2433,29 @@ func Test0131_runtime_identity_probe_required_on_empty_to_nonempty_transition(t 
 	}
 	sw.StartBackgroundPump()
 
-	// Poll until the runtime probe path marks the master unhealthy with a
-	// recorded lastError.
+	// Poll until the cartridge that failed the runtime probe is not attached.
 	deadline := time.Now().Add(15 * time.Second)
-	unhealthy := false
-	for time.Now().Before(deadline) {
-		if healthy, hasErr := masterHealthAndError(sw, 0); !healthy && hasErr {
-			unhealthy = true
-			break
+	var failed *CartridgeAttachmentError
+	for failed == nil && time.Now().Before(deadline) {
+		sw.mu.Lock()
+		if rows := sw.masters[0].installedCartridges; len(rows) > 0 {
+			failed = rows[0].AttachmentError
 		}
-		time.Sleep(50 * time.Millisecond)
+		sw.mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
 	}
-	if !unhealthy {
-		t.Fatalf("master must be marked unhealthy after the runtime identity probe fails")
+	if failed == nil || !strings.Contains(failed.Message, "[BROKEN] test cartridge") {
+		t.Fatalf("the cartridge that failed the runtime identity probe is not attached, and says why: %+v", failed)
 	}
 
-	// The master's caps must NOT be routable: routing is health-filtered,
-	// so dispatch to the unverified master's cap must fail. Proven via the
+	// Its caps must NOT be routable: dispatch to the unverified cartridge's
+	// cap must fail. Proven via the
 	// dispatch path, not by string-comparing URNs.
 	sw.mu.Lock()
 	idx, ferr := sw.findMasterForCap(parsedCap(`cap:in="media:void";test;out="media:void"`), nil)
 	sw.mu.Unlock()
 	if ferr == nil {
-		t.Fatalf("unverified master's cap must NOT be routable, but findMasterForCap returned master %d", idx)
+		t.Fatalf("an unverified cartridge's cap must NOT be routable, but findMasterForCap returned master %d", idx)
 	}
 }
 
@@ -2367,7 +2553,7 @@ func Test1715_an_identity_probe_waits_for_its_cartridge_to_start(t *testing.T) {
 }
 
 // TEST1897: the installed-cartridge INVENTORY is NOT health-filtered. A
-// master held unhealthy by a failed runtime identity probe still has its
+// master held unhealthy by its runtime identity probe still has its
 // cartridges visible in the aggregate inventory (so a transient master
 // flap does not make cartridges "disappear" from the engine's view), even
 // though its caps are excluded from ROUTING.
@@ -2378,10 +2564,10 @@ func Test1897_unhealthy_master_inventory_retained_but_not_routable(t *testing.T)
 	go func() {
 		reader := NewFrameReader(slaveRead)
 		writer := NewFrameWriter(slaveWrite)
-		serveDeferredIdentity(t, reader, writer, []string{
+		serveDeferredIdentityAfter(t, reader, writer, []string{
 			testCapIdentity,
 			`cap:in="media:void";test;out="media:void"`,
-		}, false) // probe fails → master stays unhealthy
+		}, true, time.Hour) // not answered here: the master stays unhealthy
 	}()
 
 	sw, err := NewRelaySwitch([]SocketPair{
@@ -2402,7 +2588,7 @@ func Test1897_unhealthy_master_inventory_retained_but_not_routable(t *testing.T)
 		time.Sleep(50 * time.Millisecond)
 	}
 	if !unhealthy {
-		t.Fatalf("master must be unhealthy after the probe fails")
+		t.Fatalf("a master is unhealthy until its probe is answered")
 	}
 
 	// ROUTING: the unhealthy master's caps are excluded.

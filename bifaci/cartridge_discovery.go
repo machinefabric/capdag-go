@@ -24,6 +24,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	model "github.com/machinefabric/capdag-go/formal"
@@ -333,7 +335,15 @@ func unixSecondsNow() int64 {
 //
 // interpreter is the one its install recorded for a script entry (empty for
 // none), so the probe starts the cartridge as its host will.
+//
+// One that is alive and has not greeted within the time a host gives a start
+// (CartridgeStartTimeout) is an error too: it is stopped.
 func ProbeCartridgeCapGroups(path string, interpreter string) ([]CapGroup, error) {
+	return probeWithin(path, interpreter, CartridgeStartTimeout)
+}
+
+// probeWithin is ProbeCartridgeCapGroups, giving the cartridge limit to greet.
+func probeWithin(path string, interpreter string, limit time.Duration) ([]CapGroup, error) {
 	cmd := Command(path, interpreter)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -375,10 +385,21 @@ func ProbeCartridgeCapGroups(path string, interpreter string) ([]CapGroup, error
 	reader := NewFrameReader(stdout)
 	writer := NewFrameWriter(stdin)
 
+	// Stopping the process ends its output, which ends the read that waits on it.
+	var late atomic.Bool
+	clock := time.AfterFunc(limit, func() {
+		late.Store(true)
+		_ = cmd.Process.Kill()
+	})
 	manifest, limits, _, err := HandshakeInitiate(reader, writer)
+	clock.Stop()
 	if err != nil {
 		stop()
-		return nil, fmt.Errorf("%s", tail.quote(fmt.Sprintf("cartridge '%s' HELLO failed: %v", path, err)))
+		why := fmt.Sprintf("cartridge '%s' HELLO failed: %v", path, err)
+		if late.Load() {
+			why = fmt.Sprintf("cartridge '%s' was started but did not greet its host within %v s, so it was stopped", path, limit.Seconds())
+		}
+		return nil, fmt.Errorf("%s", tail.quote(why))
 	}
 	reader.SetLimits(limits)
 	writer.SetLimits(limits)
@@ -402,11 +423,55 @@ func ProbeCartridgeCapGroups(path string, interpreter string) ([]CapGroup, error
 // IO failure reading an existing scan root IS an error (it would otherwise
 // masquerade as "no cartridges installed").
 func DiscoverCartridges(cartridgesRoot string, identity *DiscoveryIdentity) ([]DiscoveredCartridge, error) {
-	discovered := make([]DiscoveredCartridge, 0)
+	return discoverWithin(cartridgesRoot, identity, CartridgeStartTimeout)
+}
+
+// greetedTogether is how many cartridges are greeted at the same time.
+const greetedTogether = 8
+
+// scannedCartridge is a cartridge the scan came to: classified by what is on
+// disk, or, with greet set, one that has to be started to say what it can do.
+type scannedCartridge struct {
+	classified DiscoveredCartridge
+	greet      func(limit time.Duration) DiscoveredCartridge
+}
+
+// discoverWithin is DiscoverCartridges, giving each cartridge it starts limit
+// to greet. They are greeted side by side, so that cartridges that never answer
+// are waited for together and not one after another; the roster keeps the
+// scan's order.
+func discoverWithin(cartridgesRoot string, identity *DiscoveryIdentity, limit time.Duration) ([]DiscoveredCartridge, error) {
+	scanned, err := scanCartridges(cartridgesRoot, identity)
+	if err != nil {
+		return nil, err
+	}
+	discovered := make([]DiscoveredCartridge, len(scanned))
+	places := make(chan struct{}, greetedTogether)
+	var greetings sync.WaitGroup
+	for i, found := range scanned {
+		if found.greet == nil {
+			discovered[i] = found.classified
+			continue
+		}
+		greetings.Add(1)
+		go func(i int, greet func(time.Duration) DiscoveredCartridge) {
+			defer greetings.Done()
+			places <- struct{}{}
+			defer func() { <-places }()
+			discovered[i] = greet(limit)
+		}(i, found.greet)
+	}
+	greetings.Wait()
+	return discovered, nil
+}
+
+// scanCartridges reads the tree of installed cartridges, starting none.
+func scanCartridges(cartridgesRoot string, identity *DiscoveryIdentity) ([]scannedCartridge, error) {
+	var scanned []scannedCartridge
 
 	info, err := os.Stat(cartridgesRoot)
 	if err != nil || !info.IsDir() {
-		return discovered, nil
+		return nil, nil
 	}
 
 	slugEntries, err := os.ReadDir(cartridgesRoot)
@@ -434,20 +499,20 @@ func DiscoverCartridges(cartridgesRoot string, identity *DiscoveryIdentity) ([]D
 			// This slug has no subtree for the host's (version, channel) — skip.
 			continue
 		}
-		if err := scanChannelRoot(scanRoot, slugDir, folder, folderErr, identity, &discovered); err != nil {
+		if err := scanChannelRoot(scanRoot, slugDir, folder, folderErr, identity, &scanned); err != nil {
 			return nil, err
 		}
 	}
 
-	return discovered, nil
+	return scanned, nil
 }
 
 // scanChannelRoot scans one {slug}/{channel}/ root: classify each cartridge name
 // directory's newest version against the host identity and the registry folder
 // it sits under. folder is that folder, opened through the charter stored in
 // it, or folderErr why it could not be — passed through so the charter rule is
-// enforced per cartridge. Appends results to discovered.
-func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr error, identity *DiscoveryIdentity, discovered *[]DiscoveredCartridge) error {
+// enforced per cartridge. Appends results to scanned.
+func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr error, identity *DiscoveryIdentity, scanned *[]scannedCartridge) error {
 	nameEntries, err := os.ReadDir(scanRoot)
 	if err != nil {
 		return fmt.Errorf("read_dir(%s): %w", scanRoot, err)
@@ -496,7 +561,7 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 		// misplaced, for the charter's reason.
 		if folderErr != nil {
 			fmt.Fprintf(os.Stderr, "registry folder %s has no charter that reads (%s) — surfacing as incompatible: %v\n", slugDir, versionDir, folderErr)
-			*discovered = append(*discovered, DiscoveredCartridge{
+			*scanned = append(*scanned, scannedCartridge{classified: DiscoveredCartridge{
 				Kind:       DiscoveredCartridgeIncompatible,
 				VersionDir: versionDir,
 				Id:         pathDerivedName,
@@ -507,7 +572,7 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 					Message:               fmt.Sprintf("the registry folder %s has no charter that reads: %v", slugDir, folderErr),
 					DetectedAtUnixSeconds: detectedAt,
 				},
-			})
+			}})
 			continue
 		}
 		// ReadCartridgeJsonFromDir enforces the charter rule against the
@@ -525,7 +590,7 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 				kind = CartridgeAttachmentErrorKindMisplaced
 			}
 			fmt.Fprintf(os.Stderr, "cartridge.json invalid or mis-placed in the registry folder %q (%s) — surfacing as incompatible: %v\n", folder.Slug(), versionDir, err)
-			*discovered = append(*discovered, DiscoveredCartridge{
+			*scanned = append(*scanned, scannedCartridge{classified: DiscoveredCartridge{
 				Kind:        DiscoveredCartridgeIncompatible,
 				VersionDir:  versionDir,
 				Id:          pathDerivedName,
@@ -537,14 +602,14 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 					Message:               fmt.Sprintf("cartridge.json failed to load in the registry folder '%s': %v", folder.Slug(), err),
 					DetectedAtUnixSeconds: detectedAt,
 				},
-			})
+			}})
 			continue
 		}
 
 		recorded, refused := CartridgeAdmission(cj, identity.AttachTerms())
 		if refused != nil {
 			fmt.Fprintf(os.Stderr, "cartridge refused — surfacing as incompatible: %s %s: %s\n", cj.Name, cj.Version, refused.Message)
-			*discovered = append(*discovered, DiscoveredCartridge{
+			*scanned = append(*scanned, scannedCartridge{classified: DiscoveredCartridge{
 				Kind:        DiscoveredCartridgeIncompatible,
 				VersionDir:  versionDir,
 				Id:          cj.Name,
@@ -552,7 +617,7 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 				RegistryURL: cj.RegistryURL,
 				Version:     cj.Version,
 				Error:       refused.At(detectedAt),
-			})
+			}})
 			continue
 		}
 		// A bundled cartridge is neither started nor hashed here: its build's
@@ -561,7 +626,7 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 		// when they are about to run.
 		if recorded != nil {
 			bundleSHA256 := recorded.SHA256
-			*discovered = append(*discovered, DiscoveredCartridge{
+			*scanned = append(*scanned, scannedCartridge{classified: DiscoveredCartridge{
 				Kind:         DiscoveredCartridgeDirectory,
 				EntryPoint:   cj.ResolveEntryPoint(versionDir),
 				Interpreter:  cj.Interpreter,
@@ -572,42 +637,48 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 				Version:      cj.Version,
 				CapGroups:    recorded.CapGroups,
 				BundleSHA256: &bundleSHA256,
-			})
+			}})
 			continue
 		}
 
-		entryPoint := cj.ResolveEntryPoint(versionDir)
-		capGroups, err := ProbeCartridgeCapGroups(entryPoint, cj.Interpreter)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Failed to probe cartridge entry point — surfacing as incompatible: %s: %v\n", versionDir, err)
-			*discovered = append(*discovered, DiscoveredCartridge{
-				Kind:        DiscoveredCartridgeIncompatible,
-				VersionDir:  versionDir,
-				Id:          cj.Name,
-				Channel:     CartridgeChannel(cj.Channel),
-				RegistryURL: cj.RegistryURL,
-				Version:     cj.Version,
-				Error: &CartridgeAttachmentError{
-					Kind:                  CartridgeAttachmentErrorKindHandshakeFailed,
-					Message:               fmt.Sprintf("HELLO handshake / cap discovery probe failed: %v", err),
-					DetectedAtUnixSeconds: detectedAt,
-				},
-			})
-			continue
-		}
+		*scanned = append(*scanned, scannedCartridge{greet: func(limit time.Duration) DiscoveredCartridge {
+			return greetCartridge(versionDir, cj, limit)
+		}})
+	}
 
-		*discovered = append(*discovered, DiscoveredCartridge{
-			Kind:        DiscoveredCartridgeDirectory,
-			EntryPoint:  entryPoint,
-			Interpreter: cj.Interpreter,
+	return nil
+}
+
+// greetCartridge starts the cartridge in versionDir for what it can do, and
+// classifies it by whether it says so.
+func greetCartridge(versionDir string, cj *CartridgeJson, limit time.Duration) DiscoveredCartridge {
+	entryPoint := cj.ResolveEntryPoint(versionDir)
+	capGroups, err := probeWithin(entryPoint, cj.Interpreter, limit)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to probe cartridge entry point — surfacing as incompatible: %s: %v\n", versionDir, err)
+		return DiscoveredCartridge{
+			Kind:        DiscoveredCartridgeIncompatible,
 			VersionDir:  versionDir,
 			Id:          cj.Name,
 			Channel:     CartridgeChannel(cj.Channel),
 			RegistryURL: cj.RegistryURL,
 			Version:     cj.Version,
-			CapGroups:   capGroups,
-		})
+			Error: &CartridgeAttachmentError{
+				Kind:                  CartridgeAttachmentErrorKindHandshakeFailed,
+				Message:               fmt.Sprintf("HELLO handshake / cap discovery probe failed: %v", err),
+				DetectedAtUnixSeconds: unixSecondsNow(),
+			},
+		}
 	}
-
-	return nil
+	return DiscoveredCartridge{
+		Kind:        DiscoveredCartridgeDirectory,
+		EntryPoint:  entryPoint,
+		Interpreter: cj.Interpreter,
+		VersionDir:  versionDir,
+		Id:          cj.Name,
+		Channel:     CartridgeChannel(cj.Channel),
+		RegistryURL: cj.RegistryURL,
+		Version:     cj.Version,
+		CapGroups:   capGroups,
+	}
 }

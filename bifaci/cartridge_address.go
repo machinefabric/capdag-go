@@ -177,17 +177,61 @@ func takeTargetCartridge(req *Frame) (address CartridgeAddress, present bool, er
 	return address, true, err
 }
 
-// identityProbeTarget is the cartridge a master's identity probe is
-// addressed to: the first of its attached cartridges, in attach order. Every
-// cartridge serves identity, and a cartridge the host refused (twins of one
-// identity among them) is not attached. ok is false when the master has no
-// attached cartridge: it is probed as a master advertising no caps is, which
-// is not at all.
-func identityProbeTarget(cartridges []InstalledCartridgeRecord) (target CartridgeAddress, ok bool) {
+// checkOutcome is what the identity check of one cartridge of a host came to.
+type checkOutcome int
+
+const (
+	// checkPassed: it echoed the nonce.
+	checkPassed checkOutcome = iota
+	// checkFailed: it, or its host for it, answered otherwise.
+	checkFailed
+	// checkSilent: nothing answered in time.
+	checkSilent
+)
+
+// hostReadiness is what a switch does next about whether a host is ready.
+type hostReadiness int
+
+const (
+	// hostCheckNext: check the cartridge named beside it.
+	hostCheckNext hostReadiness = iota
+	hostReady
+	// hostUnanswered: the host answered no check at all.
+	hostUnanswered
+)
+
+// hostReadinessOf is whether a host is ready, from the cartridges it holds and
+// what the checks made of it so far came to; next is the cartridge to check
+// when that is what is to be done.
+//
+// One cartridge that echoes proves the host's whole path, so the host is ready
+// with the first that passes. A cartridge that does not pass is no longer
+// attached, and the next attached one is checked, in attach order. A host with
+// none left to check is ready with nothing attached, as a host that never had
+// one is: its cartridges are at fault, and each says why. Only a host that
+// answered none of its checks is not ready.
+func hostReadinessOf(cartridges []InstalledCartridgeRecord, checked []checkOutcome) (readiness hostReadiness, next CartridgeAddress) {
+	silent := len(checked) > 0
+	for _, check := range checked {
+		if check == checkPassed {
+			return hostReady, CartridgeAddress{}
+		}
+		silent = silent && check == checkSilent
+	}
 	for i := range cartridges {
 		if cartridges[i].AttachmentError == nil {
-			return CartridgeAddressOf(&cartridges[i]), true
+			return hostCheckNext, CartridgeAddressOf(&cartridges[i])
 		}
 	}
-	return CartridgeAddress{}, false
+	if silent {
+		return hostUnanswered, CartridgeAddress{}
+	}
+	return hostReady, CartridgeAddress{}
+}
+
+// hasAttached reports whether a host that says it holds cartridges has one to
+// check.
+func hasAttached(cartridges []InstalledCartridgeRecord) bool {
+	readiness, _ := hostReadinessOf(cartridges, nil)
+	return readiness == hostCheckNext
 }

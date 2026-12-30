@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/machinefabric/capdag-go/cap"
 	"github.com/machinefabric/capdag-go/standard"
@@ -462,4 +464,38 @@ func Test1932_a_bundled_cartridge_built_for_another_fabric_is_refused_unstarted(
 	require.NoError(t, err)
 	expectIncompatible(t, out, CartridgeAttachmentErrorKindFabricManifestVersionMismatch)
 	assert.Contains(t, out[0].Error.Message, "was built for fabric manifest 2, as its build's signed bundle manifest records", out[0].Error.Message)
+}
+
+// TEST25063: discovery ends with a cartridge that is alive and never greets: it
+// is stopped at the limit and says so. Several are waited for together, not one
+// after another, and the others are found all the same.
+func Test25063_cartridges_that_never_greet_do_not_hold_discovery_up(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-ins are shell scripts")
+	}
+	root := t.TempDir()
+	place := func(name, does string) {
+		cartridgeJSON := strings.Replace(devCartridgeJSON("nightly", 1), `"name":"cart"`, fmt.Sprintf(`"name":%q`, name), 1)
+		installFixture(t, root, "dev", "nightly", name, "1.0.0", &cartridgeJSON, "cart")
+		entry := filepath.Join(root, "dev", fmt.Sprintf("v%d", CartridgeRegistryVersion), "nightly", name, "1.0.0", "cart")
+		require.NoError(t, os.WriteFile(entry, []byte("#!/bin/sh\n"+does+"\n"), 0o755))
+	}
+	silent := map[string]bool{"silent-a": true, "silent-b": true, "silent-c": true, "silent-d": true}
+	for name := range silent {
+		place(name, "exec sleep 300")
+	}
+	place("ends", "exit 3")
+
+	limit := 2 * time.Second
+	began := time.Now()
+	found, err := discoverWithin(root, nightlyDevIdentity(), limit)
+	require.NoError(t, err)
+	assert.Less(t, time.Since(began), 3*limit, "waited for together")
+	require.Len(t, found, 5)
+	for _, cartridge := range found {
+		require.NotNil(t, cartridge.Error, "none of them runs: %s", cartridge.Id)
+		assert.Equal(t, CartridgeAttachmentErrorKindHandshakeFailed, cartridge.Error.Kind)
+		stopped := strings.Contains(cartridge.Error.Message, "did not greet its host within 2 s, so it was stopped")
+		assert.Equal(t, silent[cartridge.Id], stopped, "%s: %s", cartridge.Id, cartridge.Error.Message)
+	}
 }

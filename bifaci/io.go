@@ -351,15 +351,6 @@ func VerifyIdentity(reader *FrameReader, writer *FrameWriter) error {
 	return verifyIdentityWith(reader, writer, identityProbeFrames(NewMessageIdRandom(), NewMessageIdFromUint(0)))
 }
 
-// verifyAddressedIdentity is the switch's identity check of a master: the
-// probe of VerifyIdentity, addressed to the cartridge target, as the switch
-// addresses every call it sends a host.
-func verifyAddressedIdentity(reader *FrameReader, writer *FrameWriter, target CartridgeAddress) error {
-	frames := identityProbeFrames(NewMessageIdRandom(), NewMessageIdFromUint(0))
-	target.Stamp(frames[0])
-	return verifyIdentityWith(reader, writer, frames)
-}
-
 // verifyIdentityWith sends the probe frames and checks the echo.
 func verifyIdentityWith(reader *FrameReader, writer *FrameWriter, frames []*Frame) error {
 	seq := NewSeqAssigner()

@@ -367,6 +367,9 @@ type MasterConnection struct {
 	limits              Limits
 	caps                []string
 	installedCartridges []InstalledCartridgeRecord
+	// failedChecks are the cartridges that did not pass this switch's
+	// identity check. Mutated only under RelaySwitch.mu.
+	failedChecks failedChecks
 	// hostProtocolStats is the latest per-host protocol stats (drops,
 	// routing-table sizes) reported by this master's RelayNotify. nil until
 	// the first advertisement that carries them. Previously this payload
@@ -640,28 +643,10 @@ func NewRelaySwitch(sockets []SocketPair, policy HostPolicy) (*RelaySwitch, erro
 			}
 		}
 
-		manifest, err := frame.RelayNotifyManifest()
+		opening, err := readHostOpening(frame, fmt.Sprintf("master %d", masterIdx))
 		if err != nil {
-			return nil, &RelaySwitchError{
-				Type:    RelaySwitchErrorTypeProtocol,
-				Message: fmt.Sprintf("master %d: %v", masterIdx, err),
-			}
+			return nil, err
 		}
-
-		limits, err := frame.RelayNotifyLimits()
-		if err != nil {
-			return nil, &RelaySwitchError{
-				Type:    RelaySwitchErrorTypeProtocol,
-				Message: fmt.Sprintf("master %d: %v", masterIdx, err),
-			}
-		}
-
-		payload, err := parseRelayNotifyPayload(manifest)
-		if err != nil {
-			return nil, notifyRefused(fmt.Sprintf("master %d", masterIdx), err)
-		}
-
-		caps := payload.CapURNs()
 
 		// The policy goes first, before the identity probe or anything
 		// routed: the host gives it to each cartridge it connects.
@@ -672,19 +657,13 @@ func NewRelaySwitch(sockets []SocketPair, policy HostPolicy) (*RelaySwitch, erro
 			}
 		}
 
-		// End-to-end identity verification, addressed to the first
-		// attached cartridge. A host with none attached has no handler
-		// chain to test and is not probed. The master still joins so its
-		// installed_cartridges attachment errors reach the engine.
-		if target, attached := identityProbeTarget(payload.InstalledCartridges); attached {
-			if err := verifyAddressedIdentity(socketReader, socketWriter, target); err != nil {
-				return nil, &RelaySwitchError{
-					Type: RelaySwitchErrorTypeProtocol,
-					Message: fmt.Sprintf(
-						"master %d: identity verification failed: %v",
-						masterIdx, err,
-					),
-				}
+		// End-to-end identity verification: a cartridge of the host answers a
+		// call. A host with none attached has nothing to check; it joins so
+		// its installed_cartridges attachment errors reach the engine.
+		if err := opening.checkHost(socketReader, socketWriter, fmt.Sprintf("master %d", masterIdx)); err != nil {
+			return nil, &RelaySwitchError{
+				Type:    RelaySwitchErrorTypeProtocol,
+				Message: fmt.Sprintf("master %d: %v", masterIdx, err),
 			}
 		}
 
@@ -696,11 +675,12 @@ func NewRelaySwitch(sockets []SocketPair, policy HostPolicy) (*RelaySwitch, erro
 		masters = append(masters, &MasterConnection{
 			id:                  sockPair.ID,
 			socketWriter:        socketWriter,
-			manifest:            manifest,
-			limits:              limits,
-			caps:                caps,
-			installedCartridges: payload.InstalledCartridges,
-			hostProtocolStats:   payload.HostProtocolStats,
+			manifest:            opening.manifest,
+			limits:              opening.limits,
+			caps:                opening.payload.CapURNs(),
+			installedCartridges: opening.payload.InstalledCartridges,
+			failedChecks:        opening.failed,
+			hostProtocolStats:   opening.payload.HostProtocolStats,
 			healthy:             true,
 		})
 	}
@@ -864,26 +844,11 @@ func (sw *RelaySwitch) AddMaster(sockPair SocketPair) (int, error) {
 			Message: fmt.Sprintf("AddMaster: expected RelayNotify, got %d", frame.FrameType),
 		}
 	}
-	manifest, err := frame.RelayNotifyManifest()
+	who := fmt.Sprintf("new master %d", masterIdx)
+	opening, err := readHostOpening(frame, who)
 	if err != nil {
-		return 0, &RelaySwitchError{
-			Type:    RelaySwitchErrorTypeProtocol,
-			Message: fmt.Sprintf("AddMaster: %v", err),
-		}
+		return 0, err
 	}
-	limits, err := frame.RelayNotifyLimits()
-	if err != nil {
-		return 0, &RelaySwitchError{
-			Type:    RelaySwitchErrorTypeProtocol,
-			Message: fmt.Sprintf("AddMaster: %v", err),
-		}
-	}
-	payload, err := parseRelayNotifyPayload(manifest)
-	if err != nil {
-		return 0, notifyRefused(fmt.Sprintf("new master %d", masterIdx), err)
-	}
-
-	caps := payload.CapURNs()
 
 	// The current policy goes first, before the identity probe or anything
 	// routed. SetPolicy holds addMasterMu, which this call holds.
@@ -902,17 +867,17 @@ func (sw *RelaySwitch) AddMaster(sockPair SocketPair) (int, error) {
 	// (before the reader goroutine is spawned) so its reply frames are
 	// not stolen by the per-master reader.
 	//
-	// On failure the master still joins, but as UNHEALTHY: its
-	// installed_cartridges stay visible to the inventory aggregate while
-	// its caps are held out of the routing table. We do NOT error out —
-	// that would make the whole reattach fail and hide the inventory.
+	// A cartridge that does not pass leaves the host to the next. A host that
+	// is not ready still joins, but as UNHEALTHY: its installed_cartridges stay
+	// visible to the inventory aggregate while its caps are held out of the
+	// routing table. We do NOT error out — that would make the whole reattach
+	// fail and hide the inventory.
 	var identityFailure *string
-	if target, attached := identityProbeTarget(payload.InstalledCartridges); attached {
-		if verr := verifyAddressedIdentity(socketReader, socketWriter, target); verr != nil {
-			msg := fmt.Sprintf("AddMaster master %d: identity verification failed: %v", masterIdx, verr)
-			identityFailure = &msg
-		}
+	if err := opening.checkHost(socketReader, socketWriter, who); err != nil {
+		msg := fmt.Sprintf("%s: %v", who, err)
+		identityFailure = &msg
 	}
+	installed := opening.payload.InstalledCartridges
 	healthyAtRegister := identityFailure == nil
 
 	// Spawn reader goroutine bound to masterIdx.
@@ -938,11 +903,12 @@ func (sw *RelaySwitch) AddMaster(sockPair SocketPair) (int, error) {
 		sw.masters = append(sw.masters, &MasterConnection{
 			id:                  sockPair.ID,
 			socketWriter:        socketWriter,
-			manifest:            manifest,
-			limits:              limits,
-			caps:                caps,
-			installedCartridges: payload.InstalledCartridges,
-			hostProtocolStats:   payload.HostProtocolStats,
+			manifest:            opening.manifest,
+			limits:              opening.limits,
+			caps:                opening.payload.CapURNs(),
+			installedCartridges: installed,
+			failedChecks:        opening.failed,
+			hostProtocolStats:   opening.payload.HostProtocolStats,
 			healthy:             healthyAtRegister,
 			lastError:           identityFailure,
 		})
@@ -961,17 +927,18 @@ func (sw *RelaySwitch) AddMaster(sockPair SocketPair) (int, error) {
 		// has already exited on EOF (Go goroutines aren't
 		// cancellable; we rely on the natural EOF exit).
 		slot.socketWriter = socketWriter
-		slot.manifest = manifest
-		slot.limits = limits
-		slot.caps = caps
-		slot.installedCartridges = payload.InstalledCartridges
-		slot.hostProtocolStats = payload.HostProtocolStats
+		slot.manifest = opening.manifest
+		slot.limits = opening.limits
+		slot.caps = opening.payload.CapURNs()
+		slot.installedCartridges = installed
+		slot.failedChecks = opening.failed
+		slot.hostProtocolStats = opening.payload.HostProtocolStats
 		slot.healthy = healthyAtRegister
 		slot.lastError = identityFailure
 		slot.detached = false
 	}
 
-	if err := sw.configureMasterAdmissionLocked(masterIdx, payload.InstalledCartridges); err != nil {
+	if err := sw.configureMasterAdmissionLocked(masterIdx, installed); err != nil {
 		return 0, err
 	}
 
@@ -1151,9 +1118,9 @@ func (sw *RelaySwitch) StartBackgroundPump() {
 }
 
 // runProbeDriver serially drains pendingProbes and probes each named
-// master. On success it flips the master healthy and rebuilds the cap
-// table so its caps become routable; on failure it keeps the master
-// unhealthy and stamps lastError. Mirrors Rust's spawn_identity_probe_driver.
+// master. It flips one that is ready healthy and rebuilds the cap table so
+// its cartridges' caps become routable; it keeps one that is not unhealthy
+// and stamps lastError. Mirrors Rust's spawn_identity_probe_driver.
 func (sw *RelaySwitch) runProbeDriver() {
 	for masterIdx := range sw.pendingProbes {
 		err := sw.runIdentityProbeViaRelay(masterIdx)
@@ -1168,9 +1135,7 @@ func (sw *RelaySwitch) runProbeDriver() {
 				msg := err.Error()
 				sw.masters[masterIdx].lastError = &msg
 			}
-			// Only the health-filtered surfaces depend on this flip;
-			// inventory (unfiltered) is unchanged. Matches the Rust
-			// driver, which rebuilds cap_table + capabilities only.
+			// Only the health-filtered surfaces depend on this flip.
 			sw.rebuildCapTable()
 			sw.rebuildCapabilities()
 		}
@@ -1190,8 +1155,37 @@ const identityProbeAnswerTimeout = 10 * time.Second
 // reference IDENTITY_PROBE_TIMEOUT.
 const IdentityProbeTimeout = CartridgeStartTimeout + identityProbeAnswerTimeout
 
-// runIdentityProbeViaRelay runs an end-to-end CAP_IDENTITY probe against a
-// single master through the relay's normal master writer + reader path. The
+// runIdentityProbeViaRelay checks a registered master's cartridges until it is
+// known whether it is ready (hostReadinessOf), marking each that does not pass
+// in its inventory. An error says why it is not ready. Mirrors Rust's
+// run_identity_probe_via_relay.
+func (sw *RelaySwitch) runIdentityProbeViaRelay(masterIdx int) error {
+	return checkCartridgesInTurn(
+		func() []InstalledCartridgeRecord {
+			sw.mu.Lock()
+			defer sw.mu.Unlock()
+			if masterIdx < 0 || masterIdx >= len(sw.masters) {
+				return nil
+			}
+			return append([]InstalledCartridgeRecord(nil), sw.masters[masterIdx].installedCartridges...)
+		},
+		func(target CartridgeAddress) error { return sw.probeIdentityOf(masterIdx, target) },
+		func(target CartridgeAddress, why string) {
+			sw.mu.Lock()
+			defer sw.mu.Unlock()
+			master := sw.masters[masterIdx]
+			master.failedChecks.add(target, why)
+			master.failedChecks.mark(master.installedCartridges)
+			held := RelayNotifyCapabilitiesPayload{InstalledCartridges: master.installedCartridges}
+			master.caps = held.CapURNs()
+			sw.rebuildInstalledCartridges()
+			sw.rebuildCapabilities()
+		},
+	)
+}
+
+// probeIdentityOf runs an end-to-end CAP_IDENTITY probe against one cartridge
+// of a master through the relay's normal master writer + reader path. The
 // probe is registered on the unified request table (L7) exactly like any
 // other request — origin nil (external), destination masterIdx, external
 // channel `ch` — so its reply frames route back through handleMasterFrame's
@@ -1200,10 +1194,10 @@ const IdentityProbeTimeout = CartridgeStartTimeout + identityProbeAnswerTimeout
 // timeout) the entry is unconditionally terminated on exit — the success and
 // failure paths already self-terminate via handleMasterFrame's End/Err
 // handling; the final Terminate call here only matters for the timeout case,
-// where it is the sole cleanup path. On success returns nil; on failure
-// returns a typed error suitable for MasterConnection.lastError. Mirrors
-// Rust's run_identity_probe_via_relay + register_external.
-func (sw *RelaySwitch) runIdentityProbeViaRelay(masterIdx int) error {
+// where it is the sole cleanup path. A cartridge that does not pass is a
+// cartridgeCheckError; any other error is the host's. Mirrors Rust's
+// probe_identity_of + register_external.
+func (sw *RelaySwitch) probeIdentityOf(masterIdx int, target CartridgeAddress) error {
 	probeTimeout := IdentityProbeTimeout
 
 	rid := NewMessageIdRandom()
@@ -1222,13 +1216,6 @@ func (sw *RelaySwitch) runIdentityProbeViaRelay(masterIdx int) error {
 	if masterIdx < 0 || masterIdx >= len(sw.masters) {
 		sw.mu.Unlock()
 		return fmt.Errorf("runtime identity probe: master index %d out of range", masterIdx)
-	}
-	target, attached := identityProbeTarget(sw.masters[masterIdx].installedCartridges)
-	if !attached {
-		// Its cartridges were all detached again before the probe ran:
-		// nothing to probe and nothing to route.
-		sw.mu.Unlock()
-		return nil
 	}
 	probeCap := standard.CapIdentity
 	state := NewRequestState(
@@ -1267,14 +1254,14 @@ func (sw *RelaySwitch) runIdentityProbeViaRelay(masterIdx int) error {
 		for {
 			select {
 			case <-timeout:
-				return fmt.Errorf("runtime identity probe timed out after %v", probeTimeout)
+				return &cartridgeCheckError{checkSilent, fmt.Sprintf("runtime identity probe timed out after %v", probeTimeout)}
 			case fr, ok := <-ch:
 				if !ok {
 					return fmt.Errorf("runtime identity probe channel closed before END")
 				}
 				done, err := echo.accept(&fr)
 				if err != nil {
-					return err
+					return &cartridgeCheckError{checkFailed, err.Error()}
 				}
 				if done {
 					return nil
@@ -2362,8 +2349,6 @@ func (sw *RelaySwitch) handleMasterFrame(sourceIdx int, frame *Frame) (*Frame, e
 			sw.rebuildLimits()
 			return nil, refused
 		}
-		newCaps := payload.CapURNs()
-
 		if sourceIdx < 0 || sourceIdx >= len(sw.masters) {
 			// No master at this index — the slot's reader will exit on
 			// its own. Forward the frame to the engine (visibility) and
@@ -2378,9 +2363,9 @@ func (sw *RelaySwitch) handleMasterFrame(sourceIdx int, frame *Frame) (*Frame, e
 		// routable. The master is held UNHEALTHY (so the cap_table rebuild
 		// below excludes it) until the probe driver confirms identity.
 		// Mirrors Rust's RelayNotify branch.
-		_, priorAttached := identityProbeTarget(sw.masters[sourceIdx].installedCartridges)
-		_, nowAttached := identityProbeTarget(payload.InstalledCartridges)
-		probeRequired := !priorAttached && nowAttached
+		sw.masters[sourceIdx].failedChecks.mark(payload.InstalledCartridges)
+		newCaps := payload.CapURNs()
+		probeRequired := !hasAttached(sw.masters[sourceIdx].installedCartridges) && hasAttached(payload.InstalledCartridges)
 
 		// Apply the update. installed_cartridges and limits are
 		// observation-only inventory the engine wants immediately; caps
