@@ -4709,6 +4709,105 @@ func (t sourceDescriptor) Decode(r *lungo.Reader) (Source, error) {
 	return nil, lungo.Malformed("constructor index %d of CapDAG.Registry.Serve.Source", c)
 }
 
+// Standing is Lean's CapDAG.Registry.Standing.Standing: one of StandingAttached, StandingHeldBack, StandingRefused.
+type Standing interface{ isStanding() }
+
+// StandingAttached is Lean's CapDAG.Registry.Standing.Standing.attached.
+type StandingAttached struct{}
+
+func (StandingAttached) isStanding() {}
+
+// StandingHeldBack is Lean's CapDAG.Registry.Standing.Standing.heldBack.
+type StandingHeldBack struct {
+	Awaits HeldFor
+}
+
+func (StandingHeldBack) isStanding() {}
+
+// StandingRefused is Lean's CapDAG.Registry.Standing.Standing.refused.
+type StandingRefused struct {
+	Why RefusedFor
+}
+
+func (StandingRefused) isStanding() {}
+
+// StandingFingerprint is the layout fingerprint of Lean's CapDAG.Registry.Standing.Standing: a package using Standing from this one checks it.
+const StandingFingerprint = "54fd061f0b36ba1a2ca83c8650ca3ab3ee3ff3645704180e393dcbaf0376b072"
+
+type standingDescriptor struct{}
+
+// StandingType describes CapDAG.Registry.Standing.Standing for polymorphic functions.
+func StandingType() lungo.Type[Standing] {
+	return standingDescriptor{}
+}
+
+func (t standingDescriptor) Expr() []byte { return lungo.InductiveExpr(54) }
+
+func (t standingDescriptor) Encode(w *lungo.Writer, v Standing) error {
+	switch x := v.(type) {
+	case StandingAttached:
+		w.U32(0)
+		return nil
+	case *StandingAttached:
+		if x == nil {
+			return lungo.Malformed("a nil *StandingAttached")
+		}
+		return t.Encode(w, *x)
+	case StandingHeldBack:
+		w.U32(1)
+		if err := HeldForType().Encode(w, x.Awaits); err != nil {
+			return err
+		}
+		return nil
+	case *StandingHeldBack:
+		if x == nil {
+			return lungo.Malformed("a nil *StandingHeldBack")
+		}
+		return t.Encode(w, *x)
+	case StandingRefused:
+		w.U32(2)
+		if err := RefusedForType().Encode(w, x.Why); err != nil {
+			return err
+		}
+		return nil
+	case *StandingRefused:
+		if x == nil {
+			return lungo.Malformed("a nil *StandingRefused")
+		}
+		return t.Encode(w, *x)
+	}
+	return lungo.Malformed("a nil Standing")
+}
+
+func (t standingDescriptor) Decode(r *lungo.Reader) (Standing, error) {
+	c, err := r.U32()
+	if err != nil {
+		return nil, err
+	}
+	switch c {
+	case 0:
+		var v StandingAttached
+		return v, nil
+	case 1:
+		var v StandingHeldBack
+		f0, err := HeldForType().Decode(r)
+		if err != nil {
+			return nil, err
+		}
+		v.Awaits = f0
+		return v, nil
+	case 2:
+		var v StandingRefused
+		f0, err := RefusedForType().Decode(r)
+		if err != nil {
+			return nil, err
+		}
+		v.Why = f0
+		return v, nil
+	}
+	return nil, lungo.Malformed("constructor index %d of CapDAG.Registry.Standing.Standing", c)
+}
+
 // RegistryAnswer is Lean's CapDAG.Registry.Standing.RegistryAnswer: one of RegistryAnswerListed, RegistryAnswerNotListed, RegistryAnswerNoAnswer.
 type RegistryAnswer interface{ isRegistryAnswer() }
 
@@ -4737,7 +4836,7 @@ func RegistryAnswerType() lungo.Type[RegistryAnswer] {
 	return registryAnswerDescriptor{}
 }
 
-func (t registryAnswerDescriptor) Expr() []byte { return lungo.InductiveExpr(54) }
+func (t registryAnswerDescriptor) Expr() []byte { return lungo.InductiveExpr(55) }
 
 func (t registryAnswerDescriptor) Encode(w *lungo.Writer, v RegistryAnswer) error {
 	switch x := v.(type) {
@@ -4808,7 +4907,7 @@ func CartridgeFactsType() lungo.Type[CartridgeFacts] {
 	return cartridgeFactsDescriptor{}
 }
 
-func (t cartridgeFactsDescriptor) Expr() []byte { return lungo.InductiveExpr(55) }
+func (t cartridgeFactsDescriptor) Expr() []byte { return lungo.InductiveExpr(56) }
 
 func (t cartridgeFactsDescriptor) Encode(w *lungo.Writer, v CartridgeFacts) error {
 	w.U32(0)
@@ -4873,79 +4972,6 @@ func (t cartridgeFactsDescriptor) Decode(r *lungo.Reader) (CartridgeFacts, error
 	}
 	v.Greeting = f5
 	return v, nil
-}
-
-// StandingDecision is Lean's CapDAG.Registry.Standing.StandingDecision: one of StandingDecisionStands, StandingDecisionGreet.
-type StandingDecision interface{ isStandingDecision() }
-
-// StandingDecisionStands is Lean's CapDAG.Registry.Standing.StandingDecision.stands.
-type StandingDecisionStands struct {
-	Standing Standing
-}
-
-func (StandingDecisionStands) isStandingDecision() {}
-
-// StandingDecisionGreet is Lean's CapDAG.Registry.Standing.StandingDecision.greet.
-type StandingDecisionGreet struct{}
-
-func (StandingDecisionGreet) isStandingDecision() {}
-
-// StandingDecisionFingerprint is the layout fingerprint of Lean's CapDAG.Registry.Standing.StandingDecision: a package using StandingDecision from this one checks it.
-const StandingDecisionFingerprint = "2a1d6ae34c668664b16f1ccbff6475376aa81663c1e4e23352e9be982b49a129"
-
-type standingDecisionDescriptor struct{}
-
-// StandingDecisionType describes CapDAG.Registry.Standing.StandingDecision for polymorphic functions.
-func StandingDecisionType() lungo.Type[StandingDecision] {
-	return standingDecisionDescriptor{}
-}
-
-func (t standingDecisionDescriptor) Expr() []byte { return lungo.InductiveExpr(56) }
-
-func (t standingDecisionDescriptor) Encode(w *lungo.Writer, v StandingDecision) error {
-	switch x := v.(type) {
-	case StandingDecisionStands:
-		w.U32(0)
-		if err := StandingType().Encode(w, x.Standing); err != nil {
-			return err
-		}
-		return nil
-	case *StandingDecisionStands:
-		if x == nil {
-			return lungo.Malformed("a nil *StandingDecisionStands")
-		}
-		return t.Encode(w, *x)
-	case StandingDecisionGreet:
-		w.U32(1)
-		return nil
-	case *StandingDecisionGreet:
-		if x == nil {
-			return lungo.Malformed("a nil *StandingDecisionGreet")
-		}
-		return t.Encode(w, *x)
-	}
-	return lungo.Malformed("a nil StandingDecision")
-}
-
-func (t standingDecisionDescriptor) Decode(r *lungo.Reader) (StandingDecision, error) {
-	c, err := r.U32()
-	if err != nil {
-		return nil, err
-	}
-	switch c {
-	case 0:
-		var v StandingDecisionStands
-		f0, err := StandingType().Decode(r)
-		if err != nil {
-			return nil, err
-		}
-		v.Standing = f0
-		return v, nil
-	case 1:
-		var v StandingDecisionGreet
-		return v, nil
-	}
-	return nil, lungo.Malformed("constructor index %d of CapDAG.Registry.Standing.StandingDecision", c)
 }
 
 // RegistryListing is Lean's CapDAG.Registry.Standing.RegistryListing: one of RegistryListingListed, RegistryListingNotListed.
@@ -6587,6 +6613,196 @@ func (t buildDescriptor) Decode(r *lungo.Reader) (Build, error) {
 	return v, nil
 }
 
+// HeldFor is Lean's CapDAG.Registry.Standing.HeldFor: one of HeldForRegistry, HeldForGreeting.
+type HeldFor interface{ isHeldFor() }
+
+// HeldForRegistry is Lean's CapDAG.Registry.Standing.HeldFor.registry.
+type HeldForRegistry struct{}
+
+func (HeldForRegistry) isHeldFor() {}
+
+// HeldForGreeting is Lean's CapDAG.Registry.Standing.HeldFor.greeting.
+type HeldForGreeting struct{}
+
+func (HeldForGreeting) isHeldFor() {}
+
+// HeldForFingerprint is the layout fingerprint of Lean's CapDAG.Registry.Standing.HeldFor: a package using HeldFor from this one checks it.
+const HeldForFingerprint = "61213bc381176c0bee7f85d24f03426f948807e41ed4bce19ff0836166d58dfc"
+
+type heldForDescriptor struct{}
+
+// HeldForType describes CapDAG.Registry.Standing.HeldFor for polymorphic functions.
+func HeldForType() lungo.Type[HeldFor] {
+	return heldForDescriptor{}
+}
+
+func (t heldForDescriptor) Expr() []byte { return lungo.InductiveExpr(74) }
+
+func (t heldForDescriptor) Encode(w *lungo.Writer, v HeldFor) error {
+	switch x := v.(type) {
+	case HeldForRegistry:
+		w.U32(0)
+		return nil
+	case *HeldForRegistry:
+		if x == nil {
+			return lungo.Malformed("a nil *HeldForRegistry")
+		}
+		return t.Encode(w, *x)
+	case HeldForGreeting:
+		w.U32(1)
+		return nil
+	case *HeldForGreeting:
+		if x == nil {
+			return lungo.Malformed("a nil *HeldForGreeting")
+		}
+		return t.Encode(w, *x)
+	}
+	return lungo.Malformed("a nil HeldFor")
+}
+
+func (t heldForDescriptor) Decode(r *lungo.Reader) (HeldFor, error) {
+	c, err := r.U32()
+	if err != nil {
+		return nil, err
+	}
+	switch c {
+	case 0:
+		var v HeldForRegistry
+		return v, nil
+	case 1:
+		var v HeldForGreeting
+		return v, nil
+	}
+	return nil, lungo.Malformed("constructor index %d of CapDAG.Registry.Standing.HeldFor", c)
+}
+
+// RefusedFor is Lean's CapDAG.Registry.Standing.RefusedFor: one of RefusedForCopy, RefusedForFaulty, RefusedForQuarantined, RefusedForDisabled, RefusedForNotListed, RefusedForNoGreeting.
+type RefusedFor interface{ isRefusedFor() }
+
+// RefusedForCopy is Lean's CapDAG.Registry.Standing.RefusedFor.copy.
+type RefusedForCopy struct{}
+
+func (RefusedForCopy) isRefusedFor() {}
+
+// RefusedForFaulty is Lean's CapDAG.Registry.Standing.RefusedFor.faulty.
+type RefusedForFaulty struct{}
+
+func (RefusedForFaulty) isRefusedFor() {}
+
+// RefusedForQuarantined is Lean's CapDAG.Registry.Standing.RefusedFor.quarantined.
+type RefusedForQuarantined struct{}
+
+func (RefusedForQuarantined) isRefusedFor() {}
+
+// RefusedForDisabled is Lean's CapDAG.Registry.Standing.RefusedFor.disabled.
+type RefusedForDisabled struct{}
+
+func (RefusedForDisabled) isRefusedFor() {}
+
+// RefusedForNotListed is Lean's CapDAG.Registry.Standing.RefusedFor.notListed.
+type RefusedForNotListed struct{}
+
+func (RefusedForNotListed) isRefusedFor() {}
+
+// RefusedForNoGreeting is Lean's CapDAG.Registry.Standing.RefusedFor.noGreeting.
+type RefusedForNoGreeting struct{}
+
+func (RefusedForNoGreeting) isRefusedFor() {}
+
+// RefusedForFingerprint is the layout fingerprint of Lean's CapDAG.Registry.Standing.RefusedFor: a package using RefusedFor from this one checks it.
+const RefusedForFingerprint = "91a09ee40115cb1635e96b7871a0fe92c843b3878a68b769c1f2bbbc14713aff"
+
+type refusedForDescriptor struct{}
+
+// RefusedForType describes CapDAG.Registry.Standing.RefusedFor for polymorphic functions.
+func RefusedForType() lungo.Type[RefusedFor] {
+	return refusedForDescriptor{}
+}
+
+func (t refusedForDescriptor) Expr() []byte { return lungo.InductiveExpr(75) }
+
+func (t refusedForDescriptor) Encode(w *lungo.Writer, v RefusedFor) error {
+	switch x := v.(type) {
+	case RefusedForCopy:
+		w.U32(0)
+		return nil
+	case *RefusedForCopy:
+		if x == nil {
+			return lungo.Malformed("a nil *RefusedForCopy")
+		}
+		return t.Encode(w, *x)
+	case RefusedForFaulty:
+		w.U32(1)
+		return nil
+	case *RefusedForFaulty:
+		if x == nil {
+			return lungo.Malformed("a nil *RefusedForFaulty")
+		}
+		return t.Encode(w, *x)
+	case RefusedForQuarantined:
+		w.U32(2)
+		return nil
+	case *RefusedForQuarantined:
+		if x == nil {
+			return lungo.Malformed("a nil *RefusedForQuarantined")
+		}
+		return t.Encode(w, *x)
+	case RefusedForDisabled:
+		w.U32(3)
+		return nil
+	case *RefusedForDisabled:
+		if x == nil {
+			return lungo.Malformed("a nil *RefusedForDisabled")
+		}
+		return t.Encode(w, *x)
+	case RefusedForNotListed:
+		w.U32(4)
+		return nil
+	case *RefusedForNotListed:
+		if x == nil {
+			return lungo.Malformed("a nil *RefusedForNotListed")
+		}
+		return t.Encode(w, *x)
+	case RefusedForNoGreeting:
+		w.U32(5)
+		return nil
+	case *RefusedForNoGreeting:
+		if x == nil {
+			return lungo.Malformed("a nil *RefusedForNoGreeting")
+		}
+		return t.Encode(w, *x)
+	}
+	return lungo.Malformed("a nil RefusedFor")
+}
+
+func (t refusedForDescriptor) Decode(r *lungo.Reader) (RefusedFor, error) {
+	c, err := r.U32()
+	if err != nil {
+		return nil, err
+	}
+	switch c {
+	case 0:
+		var v RefusedForCopy
+		return v, nil
+	case 1:
+		var v RefusedForFaulty
+		return v, nil
+	case 2:
+		var v RefusedForQuarantined
+		return v, nil
+	case 3:
+		var v RefusedForDisabled
+		return v, nil
+	case 4:
+		var v RefusedForNotListed
+		return v, nil
+	case 5:
+		var v RefusedForNoGreeting
+		return v, nil
+	}
+	return nil, lungo.Malformed("constructor index %d of CapDAG.Registry.Standing.RefusedFor", c)
+}
+
 // CartridgeVoucher is Lean's CapDAG.Registry.Standing.CartridgeVoucher: one of CartridgeVoucherNobody, CartridgeVoucherRegistry.
 type CartridgeVoucher interface{ isCartridgeVoucher() }
 
@@ -6612,7 +6828,7 @@ func CartridgeVoucherType() lungo.Type[CartridgeVoucher] {
 	return cartridgeVoucherDescriptor{}
 }
 
-func (t cartridgeVoucherDescriptor) Expr() []byte { return lungo.InductiveExpr(74) }
+func (t cartridgeVoucherDescriptor) Expr() []byte { return lungo.InductiveExpr(76) }
 
 func (t cartridgeVoucherDescriptor) Encode(w *lungo.Writer, v CartridgeVoucher) error {
 	switch x := v.(type) {
@@ -6688,7 +6904,7 @@ func CartridgeGreetingType() lungo.Type[CartridgeGreeting] {
 	return cartridgeGreetingDescriptor{}
 }
 
-func (t cartridgeGreetingDescriptor) Expr() []byte { return lungo.InductiveExpr(75) }
+func (t cartridgeGreetingDescriptor) Expr() []byte { return lungo.InductiveExpr(77) }
 
 func (t cartridgeGreetingDescriptor) Encode(w *lungo.Writer, v CartridgeGreeting) error {
 	switch x := v.(type) {
@@ -6739,95 +6955,6 @@ func (t cartridgeGreetingDescriptor) Decode(r *lungo.Reader) (CartridgeGreeting,
 	return nil, lungo.Malformed("constructor index %d of CapDAG.Registry.Standing.CartridgeGreeting", c)
 }
 
-// Standing is Lean's CapDAG.Registry.Standing.Standing: one of StandingAttached, StandingHeldBack, StandingRefused.
-type Standing interface{ isStanding() }
-
-// StandingAttached is Lean's CapDAG.Registry.Standing.Standing.attached.
-type StandingAttached struct{}
-
-func (StandingAttached) isStanding() {}
-
-// StandingHeldBack is Lean's CapDAG.Registry.Standing.Standing.heldBack.
-type StandingHeldBack struct{}
-
-func (StandingHeldBack) isStanding() {}
-
-// StandingRefused is Lean's CapDAG.Registry.Standing.Standing.refused.
-type StandingRefused struct {
-	Why RefusedFor
-}
-
-func (StandingRefused) isStanding() {}
-
-// StandingFingerprint is the layout fingerprint of Lean's CapDAG.Registry.Standing.Standing: a package using Standing from this one checks it.
-const StandingFingerprint = "0f38ff9d65960a28a7aff4c5660b919045de6fb3ffd6d2bae291450b2300cbce"
-
-type standingDescriptor struct{}
-
-// StandingType describes CapDAG.Registry.Standing.Standing for polymorphic functions.
-func StandingType() lungo.Type[Standing] {
-	return standingDescriptor{}
-}
-
-func (t standingDescriptor) Expr() []byte { return lungo.InductiveExpr(76) }
-
-func (t standingDescriptor) Encode(w *lungo.Writer, v Standing) error {
-	switch x := v.(type) {
-	case StandingAttached:
-		w.U32(0)
-		return nil
-	case *StandingAttached:
-		if x == nil {
-			return lungo.Malformed("a nil *StandingAttached")
-		}
-		return t.Encode(w, *x)
-	case StandingHeldBack:
-		w.U32(1)
-		return nil
-	case *StandingHeldBack:
-		if x == nil {
-			return lungo.Malformed("a nil *StandingHeldBack")
-		}
-		return t.Encode(w, *x)
-	case StandingRefused:
-		w.U32(2)
-		if err := RefusedForType().Encode(w, x.Why); err != nil {
-			return err
-		}
-		return nil
-	case *StandingRefused:
-		if x == nil {
-			return lungo.Malformed("a nil *StandingRefused")
-		}
-		return t.Encode(w, *x)
-	}
-	return lungo.Malformed("a nil Standing")
-}
-
-func (t standingDescriptor) Decode(r *lungo.Reader) (Standing, error) {
-	c, err := r.U32()
-	if err != nil {
-		return nil, err
-	}
-	switch c {
-	case 0:
-		var v StandingAttached
-		return v, nil
-	case 1:
-		var v StandingHeldBack
-		return v, nil
-	case 2:
-		var v StandingRefused
-		f0, err := RefusedForType().Decode(r)
-		if err != nil {
-			return nil, err
-		}
-		v.Why = f0
-		return v, nil
-	}
-	return nil, lungo.Malformed("constructor index %d of CapDAG.Registry.Standing.Standing", c)
-}
-
 // RunAct is Lean's CapDAG.Run.Control.RunAct: one of RunActNone, RunActStop, RunActCancel, RunActKill, RunActFinish.
 type RunAct interface{ isRunAct() }
 
@@ -6866,7 +6993,7 @@ func RunActType() lungo.Type[RunAct] {
 	return runActDescriptor{}
 }
 
-func (t runActDescriptor) Expr() []byte { return lungo.InductiveExpr(77) }
+func (t runActDescriptor) Expr() []byte { return lungo.InductiveExpr(78) }
 
 func (t runActDescriptor) Encode(w *lungo.Writer, v RunAct) error {
 	switch x := v.(type) {
@@ -6966,7 +7093,7 @@ func ValuesType() lungo.Type[Values] {
 	return valuesDescriptor{}
 }
 
-func (t valuesDescriptor) Expr() []byte { return lungo.InductiveExpr(78) }
+func (t valuesDescriptor) Expr() []byte { return lungo.InductiveExpr(79) }
 
 func (t valuesDescriptor) Encode(w *lungo.Writer, v Values) error {
 	switch x := v.(type) {
@@ -7039,7 +7166,7 @@ func TakenType() lungo.Type[Taken] {
 	return takenDescriptor{}
 }
 
-func (t takenDescriptor) Expr() []byte { return lungo.InductiveExpr(79) }
+func (t takenDescriptor) Expr() []byte { return lungo.InductiveExpr(80) }
 
 func (t takenDescriptor) Encode(w *lungo.Writer, v Taken) error {
 	w.U32(0)
@@ -7098,7 +7225,7 @@ func GivenType() lungo.Type[Given] {
 	return givenDescriptor{}
 }
 
-func (t givenDescriptor) Expr() []byte { return lungo.InductiveExpr(80) }
+func (t givenDescriptor) Expr() []byte { return lungo.InductiveExpr(81) }
 
 func (t givenDescriptor) Encode(w *lungo.Writer, v Given) error {
 	w.U32(0)
@@ -7131,133 +7258,6 @@ func (t givenDescriptor) Decode(r *lungo.Reader) (Given, error) {
 	}
 	v.Several = f1
 	return v, nil
-}
-
-// RefusedFor is Lean's CapDAG.Registry.Standing.RefusedFor: one of RefusedForCopy, RefusedForFaulty, RefusedForQuarantined, RefusedForDisabled, RefusedForNotListed, RefusedForNoGreeting.
-type RefusedFor interface{ isRefusedFor() }
-
-// RefusedForCopy is Lean's CapDAG.Registry.Standing.RefusedFor.copy.
-type RefusedForCopy struct{}
-
-func (RefusedForCopy) isRefusedFor() {}
-
-// RefusedForFaulty is Lean's CapDAG.Registry.Standing.RefusedFor.faulty.
-type RefusedForFaulty struct{}
-
-func (RefusedForFaulty) isRefusedFor() {}
-
-// RefusedForQuarantined is Lean's CapDAG.Registry.Standing.RefusedFor.quarantined.
-type RefusedForQuarantined struct{}
-
-func (RefusedForQuarantined) isRefusedFor() {}
-
-// RefusedForDisabled is Lean's CapDAG.Registry.Standing.RefusedFor.disabled.
-type RefusedForDisabled struct{}
-
-func (RefusedForDisabled) isRefusedFor() {}
-
-// RefusedForNotListed is Lean's CapDAG.Registry.Standing.RefusedFor.notListed.
-type RefusedForNotListed struct{}
-
-func (RefusedForNotListed) isRefusedFor() {}
-
-// RefusedForNoGreeting is Lean's CapDAG.Registry.Standing.RefusedFor.noGreeting.
-type RefusedForNoGreeting struct{}
-
-func (RefusedForNoGreeting) isRefusedFor() {}
-
-// RefusedForFingerprint is the layout fingerprint of Lean's CapDAG.Registry.Standing.RefusedFor: a package using RefusedFor from this one checks it.
-const RefusedForFingerprint = "91a09ee40115cb1635e96b7871a0fe92c843b3878a68b769c1f2bbbc14713aff"
-
-type refusedForDescriptor struct{}
-
-// RefusedForType describes CapDAG.Registry.Standing.RefusedFor for polymorphic functions.
-func RefusedForType() lungo.Type[RefusedFor] {
-	return refusedForDescriptor{}
-}
-
-func (t refusedForDescriptor) Expr() []byte { return lungo.InductiveExpr(81) }
-
-func (t refusedForDescriptor) Encode(w *lungo.Writer, v RefusedFor) error {
-	switch x := v.(type) {
-	case RefusedForCopy:
-		w.U32(0)
-		return nil
-	case *RefusedForCopy:
-		if x == nil {
-			return lungo.Malformed("a nil *RefusedForCopy")
-		}
-		return t.Encode(w, *x)
-	case RefusedForFaulty:
-		w.U32(1)
-		return nil
-	case *RefusedForFaulty:
-		if x == nil {
-			return lungo.Malformed("a nil *RefusedForFaulty")
-		}
-		return t.Encode(w, *x)
-	case RefusedForQuarantined:
-		w.U32(2)
-		return nil
-	case *RefusedForQuarantined:
-		if x == nil {
-			return lungo.Malformed("a nil *RefusedForQuarantined")
-		}
-		return t.Encode(w, *x)
-	case RefusedForDisabled:
-		w.U32(3)
-		return nil
-	case *RefusedForDisabled:
-		if x == nil {
-			return lungo.Malformed("a nil *RefusedForDisabled")
-		}
-		return t.Encode(w, *x)
-	case RefusedForNotListed:
-		w.U32(4)
-		return nil
-	case *RefusedForNotListed:
-		if x == nil {
-			return lungo.Malformed("a nil *RefusedForNotListed")
-		}
-		return t.Encode(w, *x)
-	case RefusedForNoGreeting:
-		w.U32(5)
-		return nil
-	case *RefusedForNoGreeting:
-		if x == nil {
-			return lungo.Malformed("a nil *RefusedForNoGreeting")
-		}
-		return t.Encode(w, *x)
-	}
-	return lungo.Malformed("a nil RefusedFor")
-}
-
-func (t refusedForDescriptor) Decode(r *lungo.Reader) (RefusedFor, error) {
-	c, err := r.U32()
-	if err != nil {
-		return nil, err
-	}
-	switch c {
-	case 0:
-		var v RefusedForCopy
-		return v, nil
-	case 1:
-		var v RefusedForFaulty
-		return v, nil
-	case 2:
-		var v RefusedForQuarantined
-		return v, nil
-	case 3:
-		var v RefusedForDisabled
-		return v, nil
-	case 4:
-		var v RefusedForNotListed
-		return v, nil
-	case 5:
-		var v RefusedForNoGreeting
-		return v, nil
-	}
-	return nil, lungo.Malformed("constructor index %d of CapDAG.Registry.Standing.RefusedFor", c)
 }
 
 // HostAnnounced is Lean's CapDAG.Bifaci.Announce.HostView.hostAnnounced : CapDAG.Bifaci.Announce.HostView → List String → CapDAG.Bifaci.Announce.HostStep
@@ -8847,6 +8847,23 @@ func Serves(copies []Source) (result lungo.Option[*big.Int], err error) {
 	return lungo.DecodeValue(program(), status, out, lungo.OptionType(lungo.NatType))
 }
 
+// FormerStays is Lean's CapDAG.Registry.Standing.formerStays : Option CapDAG.Registry.Standing.Standing → Bool → CapDAG.Registry.Standing.Standing → Bool
+func FormerStays(former lungo.Option[Standing], same bool, now Standing) (result bool, err error) {
+	w := lungo.NewCall(program())
+	defer w.Release()
+	if err = lungo.OptionType(StandingType()).Encode(w, former); err != nil {
+		return
+	}
+	if err = lungo.BoolType.Encode(w, same); err != nil {
+		return
+	}
+	if err = StandingType().Encode(w, now); err != nil {
+		return
+	}
+	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dRegistry_dStanding_dformerStays), w.Bytes())
+	return lungo.DecodeValue(program(), status, out, lungo.BoolType)
+}
+
 // ListingOf is Lean's CapDAG.Registry.Standing.listingOf : Bool → Bool → CapDAG.Registry.Standing.RegistryAnswer
 func ListingOf(lists bool, since bool) (result RegistryAnswer, err error) {
 	w := lungo.NewCall(program())
@@ -8861,15 +8878,15 @@ func ListingOf(lists bool, since bool) (result RegistryAnswer, err error) {
 	return lungo.DecodeValue(program(), status, out, RegistryAnswerType())
 }
 
-// StandingOf is Lean's CapDAG.Registry.Standing.standingOf : CapDAG.Registry.Standing.CartridgeFacts → CapDAG.Registry.Standing.StandingDecision
-func StandingOf(facts CartridgeFacts) (result StandingDecision, err error) {
+// StandingOf is Lean's CapDAG.Registry.Standing.standingOf : CapDAG.Registry.Standing.CartridgeFacts → CapDAG.Registry.Standing.Standing
+func StandingOf(facts CartridgeFacts) (result Standing, err error) {
 	w := lungo.NewCall(program())
 	defer w.Release()
 	if err = CartridgeFactsType().Encode(w, facts); err != nil {
 		return
 	}
 	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dRegistry_dStanding_dstandingOf), w.Bytes())
-	return lungo.DecodeValue(program(), status, out, StandingDecisionType())
+	return lungo.DecodeValue(program(), status, out, StandingType())
 }
 
 // TwinsOf is Lean's CapDAG.Registry.Standing.twinsOf : List String → List Nat
