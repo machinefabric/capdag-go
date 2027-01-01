@@ -65,8 +65,9 @@ type processEnd struct {
 	err   string
 }
 
-// awaitExit waits up to limit for process to exit and collects it. A process
-// still running then is killed, and collected.
+// awaitExit waits up to limit for a cartridge's process to exit and collects it.
+// A process still running then is killed, and collected. What it left in its
+// group is ended either way.
 func awaitExit(process *os.Process, limit time.Duration) processEnd {
 	type waited struct {
 		state *os.ProcessState
@@ -81,13 +82,14 @@ func awaitExit(process *os.Process, limit time.Duration) processEnd {
 	defer timer.Stop()
 	select {
 	case w := <-done:
+		endGroup(process.Pid)
 		if w.err != nil {
 			return processEnd{kind: processUnknown, err: w.err.Error()}
 		}
 		return processEnd{kind: processExited, state: w.state}
 	case <-timer.C:
 	}
-	killErr := process.Kill()
+	killErr := endCartridge(process)
 	w := <-done
 	if w.err != nil {
 		return processEnd{kind: processUnknown, err: w.err.Error()}

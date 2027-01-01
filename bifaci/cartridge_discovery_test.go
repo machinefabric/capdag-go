@@ -3,6 +3,7 @@ package bifaci
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -468,7 +469,9 @@ func Test1932_a_bundled_cartridge_built_for_another_fabric_is_refused_unstarted(
 
 // TEST25063: discovery ends with a cartridge that is alive and never greets: it
 // is stopped at the limit and says so. Several are waited for together, not one
-// after another, and the others are found all the same.
+// after another, and the others are found all the same. Nor does discovery wait
+// for a process a cartridge left behind that holds its output, whether the
+// cartridge failed or greeted.
 func Test25063_cartridges_that_never_greet_do_not_hold_discovery_up(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the stand-ins are shell scripts")
@@ -485,17 +488,49 @@ func Test25063_cartridges_that_never_greet_do_not_hold_discovery_up(t *testing.T
 		place(name, "exec sleep 300")
 	}
 	place("ends", "exit 3")
+	place("stubborn", "trap '' TERM INT HUP\nwhile :; do sleep 1; done")
+	silent["stubborn"] = true
+	// Each leaves a process that has left its group, so that nothing ends it.
+	place("leaves-out", "echo it is broken >&2\n"+escapes+" sleep 30 2>/dev/null </dev/null &\nexec sleep 30")
+	silent["leaves-out"] = true
+	place("leaves-err", "echo it is broken >&2\n"+escapes+" sleep 30 >/dev/null </dev/null &\nexit 3")
+	place("greets", "")
+	greets := filepath.Join(root, "dev", fmt.Sprintf("v%d", CartridgeRegistryVersion), "nightly", "greets", "1.0.0")
+	placeStandIn(t, greets, escapes+" sleep 30 >/dev/null </dev/null &\nsleep 30 >/dev/null </dev/null &\necho $! > '"+greets+".child'", "serves")
 
 	limit := 2 * time.Second
 	began := time.Now()
 	found, err := discoverWithin(root, nightlyDevIdentity(), OpenPolicy{}, NewGreetings(), limit)
 	require.NoError(t, err)
 	assert.Less(t, time.Since(began), 3*limit, "waited for together")
-	require.Len(t, found, 5)
+	require.Len(t, found, 9)
 	for _, cartridge := range found {
+		if cartridge.Id == "greets" {
+			assert.Nil(t, cartridge.Error)
+			continue
+		}
+		if strings.HasPrefix(cartridge.Id, "leaves-") {
+			assert.Contains(t, cartridge.Error.Message, "it is broken", "what it wrote is still said")
+		}
 		require.NotNil(t, cartridge.Error, "none of them runs: %s", cartridge.Id)
 		assert.Equal(t, CartridgeAttachmentErrorKindHandshakeFailed, cartridge.Error.Kind)
 		stopped := strings.Contains(cartridge.Error.Message, "did not greet its host within 2 s, so it was stopped")
 		assert.Equal(t, silent[cartridge.Id], stopped, "%s: %s", cartridge.Id, cartridge.Error.Message)
 	}
+	requireEnded(t, greets+".child")
+}
+
+// escapes starts a program outside the process group it is called in, where the
+// system has the command for it.
+const escapes = "$(command -v setsid)"
+
+// requireEnded waits until the process whose id a file holds has ended.
+func requireEnded(t *testing.T, file string) {
+	t.Helper()
+	said, err := os.ReadFile(file)
+	require.NoError(t, err)
+	child := strings.TrimSpace(string(said))
+	require.Eventually(t, func() bool {
+		return exec.Command("sh", "-c", "kill -0 "+child+" 2>/dev/null && ! ps -o stat= -p "+child+" | grep -q Z").Run() != nil
+	}, 5*time.Second, 20*time.Millisecond, "what a cartridge left in its group ends with it")
 }

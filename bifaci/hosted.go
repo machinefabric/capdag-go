@@ -125,11 +125,11 @@ func (p *cartridgeProcess) drainStderr(stderr io.Reader) {
 	}
 }
 
-// kill ends the process at once. An attached connection has none: its writer
+// kill ends the process at once, with its group. An attached connection has none: its writer
 // ends, and the other side sees that.
 func (p *cartridgeProcess) kill() {
 	if p.cmd != nil && p.cmd.Process != nil {
-		p.cmd.Process.Kill()
+		endCartridge(p.cmd.Process)
 	}
 }
 
@@ -171,7 +171,7 @@ func (s *cartridgeStart) begun(cmd *exec.Cmd) {
 	defer s.mu.Unlock()
 	s.cmd = cmd
 	if s.abandoned {
-		cmd.Process.Kill()
+		endCartridge(cmd.Process)
 	}
 }
 
@@ -180,7 +180,7 @@ func (s *cartridgeStart) abandon() {
 	defer s.mu.Unlock()
 	s.abandoned = true
 	if s.cmd != nil {
-		s.cmd.Process.Kill()
+		endCartridge(s.cmd.Process)
 	}
 }
 
@@ -208,6 +208,11 @@ type startOutcome struct {
 // check that proves the whole path to it. All of it has CartridgeStartTimeout,
 // from the spawn. Called without the host's lock: it may take as long.
 func startHosted(spec startSpec, start *cartridgeStart) startOutcome {
+	return startWithin(spec, start, CartridgeStartTimeout)
+}
+
+// startWithin is startHosted, giving the start limit.
+func startWithin(spec startSpec, start *cartridgeStart, within time.Duration) startOutcome {
 	failed := func(kind CartridgeAttachmentErrorKind, message string) startOutcome {
 		return startOutcome{start: start, refused: &Refusal{Kind: kind, Message: message}}
 	}
@@ -264,7 +269,7 @@ func startHosted(spec startSpec, start *cartridgeStart) startOutcome {
 	var greeting sync.Once
 	said := make(chan struct{})
 	go func() { greeted <- process.greet(func() { greeting.Do(func() { close(said) }) }) }()
-	deadline := time.NewTimer(CartridgeStartTimeout)
+	deadline := time.NewTimer(within)
 	defer deadline.Stop()
 	var refusal *Refusal
 	late := false
@@ -276,10 +281,11 @@ func startHosted(spec startSpec, start *cartridgeStart) startOutcome {
 	if refusal == nil && !late {
 		return startOutcome{start: start, process: process}
 	}
-	limit := int(CartridgeStartTimeout / time.Second)
+	limit := int(within / time.Second)
 	if late {
+		// Its output may stay open, held by a process it left: what was said by
+		// now is all.
 		process.kill()
-		<-greeted // the process is stopped, so its output ends
 		refusal = &Refusal{
 			Kind:    CartridgeAttachmentErrorKindHandshakeFailed,
 			Message: fmt.Sprintf("Cartridge '%s' was started but did not greet its host within %d s, so it was stopped", spec.path, limit),

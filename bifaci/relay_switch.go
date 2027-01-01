@@ -610,7 +610,10 @@ func newRelaySwitch(sockets []SocketPair, policy HostPolicy, clock hostClock) (*
 	// a host that cannot open ends the construction with nothing started.
 	openings := make([]hostOpening, len(sockets))
 	for masterIdx, sockPair := range sockets {
-		opening, err := openHost(sockPair, policy, fmt.Sprintf("master %d", masterIdx))
+		opening, err := openHost(sockPair, fmt.Sprintf("master %d", masterIdx))
+		if err == nil {
+			err = opening.givePolicy(policy)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -644,28 +647,32 @@ func emptySwitch(policy HostPolicy, clock hostClock) *RelaySwitch {
 // hostOpening is a host's connection once it has opened: what it announced
 // first, and the connection's two ends.
 type hostOpening struct {
+	who      string
 	reader   *FrameReader
 	writer   *FrameWriter
 	manifest []byte
 	limits   Limits
 }
 
-// openHost reads what a host opens its connection with and sends it the
-// policy: that goes first, before a question or anything routed, and the host
-// gives it to each cartridge it connects.
-func openHost(sockPair SocketPair, policy HostPolicy, who string) (hostOpening, error) {
-	opening := hostOpening{reader: NewFrameReader(sockPair.Read), writer: NewFrameWriter(sockPair.Write)}
+// openHost reads what a host opens its connection with. It waits for the host,
+// so no lock is held.
+func openHost(sockPair SocketPair, who string) (hostOpening, error) {
+	opening := hostOpening{who: who, reader: NewFrameReader(sockPair.Read), writer: NewFrameWriter(sockPair.Write)}
 	var err error
-	if opening.manifest, opening.limits, err = readOpening(opening.reader, who); err != nil {
-		return opening, err
-	}
-	if err := opening.writer.WriteFrame(NewPolicyFrame(policy)); err != nil {
-		return opening, &RelaySwitchError{
+	opening.manifest, opening.limits, err = readOpening(opening.reader, who)
+	return opening, err
+}
+
+// givePolicy sends an opened host the policy: that goes first, before a question
+// or anything routed, and the host gives it to each cartridge it connects.
+func (o *hostOpening) givePolicy(policy HostPolicy) error {
+	if err := o.writer.WriteFrame(NewPolicyFrame(policy)); err != nil {
+		return &RelaySwitchError{
 			Type:    RelaySwitchErrorTypeProtocol,
-			Message: fmt.Sprintf("%s: sending the policy failed: %v", who, err),
+			Message: fmt.Sprintf("%s: sending the policy failed: %v", o.who, err),
 		}
 	}
-	return opening, nil
+	return nil
 }
 
 // joinHostLocked joins an opened host in its slot: its reader is started and
@@ -742,87 +749,73 @@ func (sw *RelaySwitch) SetPolicy(policy HostPolicy) error {
 //
 // Returns the slot index (stable across reattach).
 func (sw *RelaySwitch) AddMaster(sockPair SocketPair) (int, error) {
-	sw.addMasterMu.Lock()
-	defer sw.addMasterMu.Unlock()
-
-	// Existing-slot lookup under the inner mutex so the linear scan
-	// observes a stable `masters`.
 	sw.mu.Lock()
-	existingIdx := -1
-	for i, m := range sw.masters {
-		if m.id == sockPair.ID {
-			if !m.detached {
-				state := "ready"
-				if !m.ready() {
-					state = "connected but not ready"
-				}
-				sw.mu.Unlock()
-				return 0, &RelaySwitchError{
-					Type: RelaySwitchErrorTypeProtocol,
-					Message: fmt.Sprintf(
-						"AddMaster: id %q is already attached to a %s slot at index %d — "+
-							"cardinality violation (each id may only be attached once at a time)",
-						sockPair.ID, state, i,
-					),
-				}
-			}
-			existingIdx = i
-			break
-		}
-	}
-
-	// Reserve the slot index. For the append case this is the
-	// current length under `addMasterMu`; for reattach it is the
-	// existing slot index. The reader goroutine captures this
-	// value so per-frame routing always carries the right index.
-	var masterIdx int
-	if existingIdx >= 0 {
-		masterIdx = existingIdx
-	} else {
-		masterIdx = len(sw.masters)
-	}
+	_, err := sw.slotToAttachLocked(sockPair.ID)
 	sw.mu.Unlock()
-
-	// SetPolicy holds addMasterMu, which this call holds, so the policy sent
-	// here is the one in force.
-	opening, err := openHost(sockPair, sw.policy, fmt.Sprintf("new master %d", masterIdx))
+	if err != nil {
+		return 0, err
+	}
+	// The host's first frame is waited for with no lock held: one that says
+	// nothing holds up neither another that joins nor a change of the policy.
+	opening, err := openHost(sockPair, fmt.Sprintf("new master '%s'", sockPair.ID))
 	if err != nil {
 		return 0, err
 	}
 
+	// SetPolicy holds addMasterMu, which is held until the host has joined, so
+	// the policy sent here is the one in force. Another connection may have
+	// taken the slot meanwhile.
+	sw.addMasterMu.Lock()
+	defer sw.addMasterMu.Unlock()
+	sw.mu.Lock()
+	masterIdx, err := sw.slotToAttachLocked(sockPair.ID)
+	sw.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	if err := opening.givePolicy(sw.policy); err != nil {
+		return 0, err
+	}
+
+	// Slots are added here alone, under addMasterMu, so the index stands.
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
-	if existingIdx < 0 {
-		// Append. The captured `masterIdx` MUST equal the new
-		// length; if not, a concurrent appender bypassed
-		// `addMasterMu`, which is a protocol violation.
-		if len(sw.masters) != masterIdx {
-			return 0, &RelaySwitchError{
-				Type: RelaySwitchErrorTypeProtocol,
-				Message: fmt.Sprintf(
-					"AddMaster: append-index race for id %q: reserved %d but len(masters) is now %d "+
-						"(a concurrent caller bypassed addMasterMu)",
-					sockPair.ID, masterIdx, len(sw.masters),
-				),
-			}
-		}
+	if masterIdx == len(sw.masters) {
 		sw.masters = append(sw.masters, &MasterConnection{id: sockPair.ID, detached: true, host: newHostState()})
 	} else {
-		if slot := sw.masters[masterIdx]; slot.id != sockPair.ID {
-			return 0, &RelaySwitchError{
-				Type: RelaySwitchErrorTypeProtocol,
-				Message: fmt.Sprintf(
-					"AddMaster: reattach-id mismatch at index %d: expected %q but found %q",
-					masterIdx, sockPair.ID, slot.id,
-				),
-			}
-		}
 		// The end of the former connection may still wait to be read: what it
 		// left is ended before the new one begins.
 		sw.handleMasterDeath(masterIdx)
 	}
 	sw.joinHostLocked(masterIdx, opening)
 	return masterIdx, nil
+}
+
+// slotToAttachLocked is the index of the slot a host of this id attaches to: its
+// own, when its connection is gone, or the next new one. It is an error while the
+// slot is attached. Caller holds sw.mu.
+func (sw *RelaySwitch) slotToAttachLocked(id string) (int, error) {
+	for i, m := range sw.masters {
+		if m.id != id {
+			continue
+		}
+		if m.detached {
+			return i, nil
+		}
+		state := "ready"
+		if !m.ready() {
+			state = "connected but not ready"
+		}
+		return 0, &RelaySwitchError{
+			Type: RelaySwitchErrorTypeProtocol,
+			Message: fmt.Sprintf(
+				"AddMaster: id %q is already attached to a %s slot at index %d — "+
+					"cardinality violation (each id may only be attached once at a time)",
+				id, state, i,
+			),
+		}
+	}
+	return len(sw.masters), nil
 }
 
 // SocketPair carries a relay master connection plus the stable

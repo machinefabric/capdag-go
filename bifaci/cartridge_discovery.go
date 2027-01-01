@@ -26,7 +26,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	model "github.com/machinefabric/capdag-go/formal"
@@ -40,6 +39,7 @@ const ProbeStderrTail = 4096
 // probeStderr is a probed cartridge's stderr, drained to its end, keeping
 // the last ProbeStderrTail bytes.
 type probeStderr struct {
+	mu    sync.Mutex
 	bytes []byte
 	done  chan struct{}
 }
@@ -51,10 +51,12 @@ func drainProbeStderr(stream io.Reader) *probeStderr {
 		buffer := make([]byte, 4096)
 		for {
 			read, err := stream.Read(buffer)
+			tail.mu.Lock()
 			tail.bytes = append(tail.bytes, buffer[:read]...)
 			if len(tail.bytes) > ProbeStderrTail {
 				tail.bytes = tail.bytes[len(tail.bytes)-ProbeStderrTail:]
 			}
+			tail.mu.Unlock()
 			if err != nil {
 				return
 			}
@@ -63,10 +65,17 @@ func drainProbeStderr(stream io.Reader) *probeStderr {
 	return tail
 }
 
-// quote is message, followed by what the cartridge wrote on stderr when it
-// wrote anything. Call it once the drain has ended.
+// quote is message, followed by what the cartridge, which has been stopped,
+// wrote on stderr when it wrote anything. The drain is given stderrDrainGrace to
+// read to its last line: a process it left may hold the stream open, and what
+// was read by then is what is quoted.
 func (t *probeStderr) quote(message string) string {
-	<-t.done
+	select {
+	case <-t.done:
+	case <-time.After(stderrDrainGrace):
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	text := string(t.bytes)
 	if strings.TrimSpace(text) == "" {
 		return message
@@ -490,50 +499,50 @@ func probeWithin(path string, interpreter string, limit time.Duration) ([]CapGro
 		return nil, fmt.Errorf("failed to spawn cartridge '%s': %w", path, err)
 	}
 	tail := drainProbeStderr(stderr)
-	// SIGKILL immediately once we are done — we have (or failed to get) the
-	// manifest and don't wait for a clean exit. The drain ends with the
-	// process, before Wait closes the pipe.
-	stopped := false
+	// It is stopped as soon as it has said what it can do, or failed to. Wait
+	// closes this end of its pipes, and waits for the process alone.
 	stop := func() {
-		if stopped {
+		_ = endCartridge(cmd.Process)
+	}
+	defer func() {
+		stop()
+		_ = cmd.Wait()
+	}()
+
+	// The time is kept beside the greeting, not by it: stopping the process does
+	// not end a read of output that a process it left holds open.
+	type greeted struct {
+		capGroups []CapGroup
+		err       error
+	}
+	greeting := make(chan greeted, 1)
+	go func() {
+		reader, writer := NewFrameReader(stdout), NewFrameWriter(stdin)
+		manifest, _, _, err := HandshakeInitiate(reader, writer)
+		if err != nil {
+			greeting <- greeted{err: fmt.Errorf("HELLO failed: %v", err)}
 			return
 		}
-		stopped = true
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
+		capGroups, err := parseCapGroupsFromManifest(manifest)
+		if err != nil {
+			err = fmt.Errorf("invalid manifest: %v", err)
 		}
-		<-tail.done
-		_ = cmd.Wait()
-	}
-	defer stop()
-
-	reader := NewFrameReader(stdout)
-	writer := NewFrameWriter(stdin)
-
-	// Stopping the process ends its output, which ends the read that waits on it.
-	var late atomic.Bool
-	clock := time.AfterFunc(limit, func() {
-		late.Store(true)
-		_ = cmd.Process.Kill()
-	})
-	manifest, limits, _, err := HandshakeInitiate(reader, writer)
-	clock.Stop()
-	if err != nil {
+		greeting <- greeted{capGroups, err}
+	}()
+	clock := time.NewTimer(limit)
+	defer clock.Stop()
+	select {
+	case said := <-greeting:
+		if said.err == nil {
+			return said.capGroups, nil
+		}
 		stop()
-		why := fmt.Sprintf("cartridge '%s' HELLO failed: %v", path, err)
-		if late.Load() {
-			why = fmt.Sprintf("cartridge '%s' was started but did not greet its host within %v s, so it was stopped", path, limit.Seconds())
-		}
-		return nil, fmt.Errorf("%s", tail.quote(why))
+		return nil, errors.New(tail.quote(fmt.Sprintf("cartridge '%s' %v", path, said.err)))
+	case <-clock.C:
+		stop()
+		return nil, errors.New(tail.quote(fmt.Sprintf(
+			"cartridge '%s' was started but did not greet its host within %v s, so it was stopped", path, limit.Seconds())))
 	}
-	reader.SetLimits(limits)
-	writer.SetLimits(limits)
-
-	capGroups, err := parseCapGroupsFromManifest(manifest)
-	if err != nil {
-		return nil, fmt.Errorf("cartridge '%s' invalid manifest: %w", path, err)
-	}
-	return capGroups, nil
 }
 
 // DiscoverCartridges discovers every cartridge under {cartridgesRoot}/{slug}/

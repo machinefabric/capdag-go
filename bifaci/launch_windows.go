@@ -124,3 +124,8 @@ func assignToHostJob(pid int) error {
 	}
 	return nil
 }
+
+// endGroup does nothing here: Windows ends no group of processes by its leader.
+// What a cartridge left is in this host's job object, and ends with this host;
+// until then nothing waits for it.
+func endGroup(int) {}

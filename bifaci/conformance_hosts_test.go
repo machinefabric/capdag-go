@@ -134,6 +134,7 @@ func Test25153_the_switch_follows_the_model_of_what_a_host_announces(t *testing.
 			Ask    *string  `json:"ask"`
 			Ready  bool     `json:"ready"`
 			Silent bool     `json:"silent"`
+			Timed  bool     `json:"timed"`
 			Routes []string `json:"routes"`
 		} `json:"steps"`
 	}
@@ -184,9 +185,10 @@ func Test25153_the_switch_follows_the_model_of_what_a_host_announces(t *testing.
 				ask = []string{*expected.Ask}
 			}
 			silent := decided(model.HostSilent(master.host.view))
-			if !reflect.DeepEqual(asked, ask) || master.ready() != expected.Ready || silent != expected.Silent || !reflect.DeepEqual(w.routes(), expected.Routes) {
-				wrong = append(wrong, fmt.Sprintf("script %d, step %d (%s): asked %v, ready %v, silent %v, routes %v; the model: %v, %v, %v, %v",
-					n, i, op.Op, asked, master.ready(), silent, w.routes(), ask, expected.Ready, expected.Silent, expected.Routes))
+			timed := master.host.tick != nil
+			if !reflect.DeepEqual(asked, ask) || master.ready() != expected.Ready || silent != expected.Silent || timed != expected.Timed || !reflect.DeepEqual(w.routes(), expected.Routes) {
+				wrong = append(wrong, fmt.Sprintf("script %d, step %d (%s): asked %v, ready %v, silent %v, timed %v, routes %v; the model: %v, %v, %v, %v, %v",
+					n, i, op.Op, asked, master.ready(), silent, timed, w.routes(), ask, expected.Ready, expected.Silent, expected.Timed, expected.Routes))
 				break
 			}
 			if (master.waitingReason() == "") != expected.Ready {

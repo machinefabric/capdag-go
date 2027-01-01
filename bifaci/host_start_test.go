@@ -192,7 +192,9 @@ func Test25156_another_cartridge_answers_while_one_starts_for_long(t *testing.T)
 
 // TEST25157: a cartridge that greets its host and then does not pass the
 // identity check is refused at its start, with what was wrong, and the call that
-// started it is told.
+// started it is told. One that hangs is refused when its time is over, whatever
+// it does not heed and whatever process it left holds its output; and what it
+// left in its group ends with it.
 func Test25157_a_cartridge_with_a_wrong_echo_is_refused_at_its_start(t *testing.T) {
 	spec := standInSpec(t, "garbled", "", "garbles")
 	host := newTestHost()
@@ -215,6 +217,24 @@ func Test25157_a_cartridge_with_a_wrong_echo_is_refused_at_its_start(t *testing.
 	relay.call(t, spec.Address())
 	assert.Equal(t, "CARTRIDGE_REFUSED", relay.ends(t, 5*time.Second).ErrorCode())
 	assert.Equal(t, 1, timesStarted(spec.VersionDir))
+
+	for _, leaves := range []string{
+		"trap '' TERM INT HUP\nwhile :; do sleep 1; done",
+		escapes + " sleep 30 </dev/null &\nexec sleep 30",
+		escapes + " sleep 30 >/dev/null </dev/null &\nexec sleep 30",
+		escapes + " sleep 30 2>/dev/null </dev/null &\nexec sleep 30",
+	} {
+		leaving := standInSpec(t, "leaving", "", "serves")
+		child := leaving.VersionDir + ".child"
+		placeStandIn(t, leaving.VersionDir, "echo it is broken >&2\nsleep 30 </dev/null &\necho $! > '"+child+"'\n"+leaves, "serves")
+		began := time.Now()
+		outcome := startWithin(startSpec{path: leaving.EntryPoint}, &cartridgeStart{}, time.Second)
+		assert.Less(t, time.Since(began), 15*time.Second, leaves)
+		require.NotNil(t, outcome.refused, leaves)
+		assert.Equal(t, CartridgeAttachmentErrorKindHandshakeFailed, outcome.refused.Kind)
+		assert.Contains(t, outcome.refused.Message, "it is broken", leaves)
+		requireEnded(t, child)
+	}
 }
 
 // TEST25158: a cartridge disabled while it starts is stopped when the start
