@@ -556,6 +556,8 @@ type scriptedHost struct {
 	askedOf chan string
 	lock    sync.Mutex
 	writer  *FrameWriter
+	// hangUp closes the host's end of its connection.
+	hangUp func()
 }
 
 // How a scripted host answers a question put through one of its cartridges: an
@@ -577,6 +579,10 @@ func hostOf(t *testing.T, slot string, ids []string, answers map[string]string, 
 		pair:    SocketPair{ID: slot, Read: engineRead, Write: engineWrite},
 		askedOf: make(chan string, 64),
 		writer:  NewFrameWriter(slaveWrite),
+		hangUp: func() {
+			slaveWrite.Close()
+			slaveRead.Close()
+		},
 	}
 	for number, id := range ids {
 		var held map[string]interface{}
@@ -2833,6 +2839,85 @@ func Test1901_add_master_reattach_verifies_identity(t *testing.T) {
 	}, 5*time.Second, time.Millisecond)
 	assert.False(t, servesOwnCap(sw, "one"))
 	assert.Nil(t, recordOf(t, sw, "one").AttachmentError)
+}
+
+// TEST25123: what comes late of a connection the slot has replaced is not taken
+// for the new one's: its end does not end the new one.
+func Test25123_the_end_of_a_former_connection_does_not_end_the_present_one(t *testing.T) {
+	sw := switchWithAHost(t, standardHostClock)
+	former := hostOf(t, "host", []string{"one"}, map[string]string{"one": hostEchoes}, true)
+	_, err := joinHost(sw, former.pair)
+	require.NoError(t, err)
+	// The host hangs up, and its end stands in the switch's queue, unread, when
+	// the host has already connected again.
+	former.hangUp()
+	require.Eventually(t, func() bool { return sw.SlotAcceptsAttach("host") }, 5*time.Second, time.Millisecond)
+	present := hostOf(t, "host", []string{"one", "two"}, map[string]string{"one": hostEchoes}, true)
+	idx, err := joinHost(sw, present.pair)
+	require.NoError(t, err)
+
+	// What is announced now is read after all that stood in the queue.
+	present.announce(t, present.rows)
+	present.announce(t, present.rows[:1])
+	read := make(chan struct{})
+	go func() {
+		for seenBoth := false; ; {
+			frame, err := sw.ReadFromMasters()
+			if err != nil || frame.FrameType != FrameTypeRelayNotify {
+				continue
+			}
+			said, err := frame.RelayNotifyManifest()
+			if err != nil {
+				continue
+			}
+			both := strings.Contains(string(said), `"id":"two"`)
+			if seenBoth && !both {
+				close(read)
+				return
+			}
+			seenBoth = seenBoth || both
+		}
+	}()
+	select {
+	case <-read:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the last announcement was not handed on")
+	}
+	ready, why := hostReadyAndWhy(sw, idx)
+	assert.True(t, ready, why)
+	assert.False(t, sw.SlotAcceptsAttach("host"), "the present connection is attached")
+	assert.True(t, servesOwnCap(sw, "one"))
+}
+
+// TEST25124: the calls of a host that has become not ready are ended when its
+// connection ends, like those of a ready one.
+func Test25124_the_calls_of_a_host_no_longer_ready_end_with_its_connection(t *testing.T) {
+	sw := switchWithAHost(t, standardHostClock)
+	host := hostOf(t, "host", []string{"one"}, map[string]string{"one": hostEchoes}, true)
+	idx, err := joinHost(sw, host.pair)
+	require.NoError(t, err)
+	answers := make(chan Frame, 1)
+	sw.mu.Lock()
+	err = sw.requests.Register(RequestKey{Xid: NewMessageIdFromUint(5), Rid: NewMessageIdRandom()}, NewRequestState(
+		RequestRoutingEntry{DestinationMasterIdx: idx}, nil, answers, false, uint64(DefaultInitialCredit),
+	))
+	sw.mu.Unlock()
+	require.NoError(t, err)
+	sw.StartBackgroundPump()
+
+	host.announce(t, []map[string]interface{}{{"id": "unreadable"}})
+	require.Eventually(t, func() bool {
+		ready, _ := hostReadyAndWhy(sw, idx)
+		return !ready
+	}, 5*time.Second, time.Millisecond)
+	assert.Empty(t, answers, "a host that cannot be read keeps its calls")
+	host.hangUp()
+	select {
+	case ended := <-answers:
+		assert.Equal(t, "MASTER_DIED", ended.ErrorCode())
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call is not ended")
+	}
 }
 
 // =============================================================================
