@@ -780,8 +780,7 @@ func Test25061_a_host_that_refuses_the_cartridge_asked_serves_the_others(t *test
 
 // TEST25062: what a host attaches after it joined with nothing is asked and
 // routed, and its last announcement is what is so: a cartridge it refused once,
-// as it was asked too, is routed as soon as it attaches it again. So is what it
-// announces right behind its first word, while it joins.
+// as it was asked too, is routed as soon as it attaches it again.
 func Test25062_the_last_announcement_of_a_running_host_is_what_is_routed(t *testing.T) {
 	host := hostOf(t, "host", []string{"one", "two"}, map[string]string{"one": "CARTRIDGE_UNAVAILABLE", "two": hostEchoes}, false)
 	sw := switchWithAHost(t, standardHostClock)
@@ -798,34 +797,11 @@ func Test25062_the_last_announcement_of_a_running_host_is_what_is_routed(t *test
 	host.announce(t, host.rows)
 	require.Eventually(t, func() bool { return servesOwnCap(sw, "one") }, 5*time.Second, time.Millisecond, "a refusal does not outlast the host's word")
 	assert.Len(t, host.askedOf, 1, "a host that has answered is not asked again")
-
-	sw.StartBackgroundPump()
-	for n := range 300 {
-		engineRead, slaveWrite := createSocketPair(t)
-		slaveRead, engineWrite := createSocketPair(t)
-		writer := NewFrameWriter(slaveWrite)
-		for _, discovered := range []bool{false, true} {
-			said := fmt.Sprintf(`{"discovered":%v,"installed_cartridges":[]}`, discovered)
-			require.NoError(t, SendNotify(writer, []byte(said), DefaultLimits()))
-		}
-		idx, err := sw.AddMaster(SocketPair{ID: "joining", Read: engineRead, Write: engineWrite})
-		require.NoError(t, err)
-		require.Eventually(t, func() bool {
-			sw.mu.Lock()
-			defer sw.mu.Unlock()
-			return sw.masters[idx].discovered
-		}, 5*time.Second, 50*time.Microsecond, "join %d: the last word stands", n)
-		slaveWrite.Close()
-		slaveRead.Close()
-		require.Eventually(t, func() bool { return sw.SlotAcceptsAttach("joining") }, 5*time.Second, 50*time.Microsecond)
-	}
 }
 
 // TEST7424: a host is asked by its attached cartridges in turn. One that is
 // silent holds nothing up past the interval: the next is asked as well, and
-// what it answers makes the host ready. Nor does a host that has connected and
-// says nothing: another joins meanwhile, and the policy can be changed; it is
-// given the one in force when it joins.
+// what it answers makes the host ready.
 func Test7424_a_host_is_asked_by_its_attached_cartridges_in_turn(t *testing.T) {
 	host := hostOf(t, "host", []string{"hangs", "runs", "last"}, map[string]string{"hangs": hostSilent, "runs": hostEchoes, "last": hostEchoes}, true)
 	sw := switchWithAHost(t, quick)
@@ -839,35 +815,6 @@ func Test7424_a_host_is_asked_by_its_attached_cartridges_in_turn(t *testing.T) {
 	require.Eventually(t, func() bool { return servesOwnCap(sw, "last") }, 5*time.Second, time.Millisecond)
 	time.Sleep(2 * quick.askNext)
 	assert.Empty(t, host.askedOf, "a host that has answered is asked no more")
-
-	engineRead, slaveWrite := createSocketPair(t)
-	slaveRead, engineWrite := createSocketPair(t)
-	joined := make(chan error, 2)
-	go func() {
-		_, err := sw.AddMaster(SocketPair{ID: "says nothing", Read: engineRead, Write: engineWrite})
-		joined <- err
-	}()
-	time.Sleep(50 * time.Millisecond)
-	beside := make(chan error, 2)
-	go func() {
-		beside <- sw.SetPolicy(HostPolicy{Network: NetworkPolicyOffline})
-		other := hostOf(t, "other", nil, nil, false)
-		_, err := sw.AddMaster(other.pair)
-		beside <- err
-	}()
-	for range 2 {
-		select {
-		case err := <-beside:
-			require.NoError(t, err)
-		case <-time.After(5 * time.Second):
-			t.Fatal("a host that says nothing holds up the rest")
-		}
-	}
-	require.NoError(t, SendNotify(NewFrameWriter(slaveWrite), []byte(`{"discovered":true,"installed_cartridges":[]}`), DefaultLimits()))
-	require.NoError(t, <-joined)
-	given, err := NewFrameReader(slaveRead).ReadFrame()
-	require.NoError(t, err)
-	assert.Equal(t, NewPolicyFrame(HostPolicy{Network: NetworkPolicyOffline}).Meta, given.Meta)
 }
 
 // TEST25150: a host whose every cartridge answers with an error that is not its
@@ -2958,6 +2905,67 @@ func Test25123_the_end_of_a_former_connection_does_not_end_the_present_one(t *te
 	assert.True(t, ready, why)
 	assert.False(t, sw.SlotAcceptsAttach("host"), "the present connection is attached")
 	assert.True(t, servesOwnCap(sw, "one"))
+}
+
+// TEST25133: what a host announces right behind its first word, while it joins,
+// stands: its announcements are taken in the order they came.
+func Test25133_the_second_announcement_of_a_joining_host_stands(t *testing.T) {
+	sw := switchWithAHost(t, standardHostClock)
+	sw.StartBackgroundPump()
+	for n := range 300 {
+		engineRead, slaveWrite := createSocketPair(t)
+		slaveRead, engineWrite := createSocketPair(t)
+		writer := NewFrameWriter(slaveWrite)
+		for _, discovered := range []bool{false, true} {
+			said := fmt.Sprintf(`{"discovered":%v,"installed_cartridges":[]}`, discovered)
+			require.NoError(t, SendNotify(writer, []byte(said), DefaultLimits()))
+		}
+		idx, err := sw.AddMaster(SocketPair{ID: "joining", Read: engineRead, Write: engineWrite})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			sw.mu.Lock()
+			defer sw.mu.Unlock()
+			return sw.masters[idx].discovered
+		}, 5*time.Second, 50*time.Microsecond, "join %d: the last word stands", n)
+		slaveWrite.Close()
+		slaveRead.Close()
+		require.Eventually(t, func() bool { return sw.SlotAcceptsAttach("joining") }, 5*time.Second, 50*time.Microsecond)
+	}
+}
+
+// TEST25134: a host that has connected and says nothing holds nothing up: another
+// joins meanwhile, and the policy can be changed. It is given the one in force when
+// it joins.
+func Test25134_a_host_that_says_nothing_holds_nothing_up(t *testing.T) {
+	sw := switchWithAHost(t, standardHostClock)
+	engineRead, slaveWrite := createSocketPair(t)
+	slaveRead, engineWrite := createSocketPair(t)
+	joined := make(chan error, 2)
+	go func() {
+		_, err := sw.AddMaster(SocketPair{ID: "says nothing", Read: engineRead, Write: engineWrite})
+		joined <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	beside := make(chan error, 2)
+	go func() {
+		beside <- sw.SetPolicy(HostPolicy{Network: NetworkPolicyOffline})
+		other := hostOf(t, "other", nil, nil, false)
+		_, err := sw.AddMaster(other.pair)
+		beside <- err
+	}()
+	for range 2 {
+		select {
+		case err := <-beside:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("a host that says nothing holds up the rest")
+		}
+	}
+	require.NoError(t, SendNotify(NewFrameWriter(slaveWrite), []byte(`{"discovered":true,"installed_cartridges":[]}`), DefaultLimits()))
+	require.NoError(t, <-joined)
+	given, err := NewFrameReader(slaveRead).ReadFrame()
+	require.NoError(t, err)
+	assert.Equal(t, NewPolicyFrame(HostPolicy{Network: NetworkPolicyOffline}).Meta, given.Meta)
 }
 
 // TEST25124: the calls of a host that has become not ready are ended when its

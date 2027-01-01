@@ -2,12 +2,15 @@ package bifaci
 
 // Shared cartridge discovery.
 //
-// The on-disk scan, the identity checks, what the host's policy says
-// (DiscoveryPolicy) and the HELLO probe, that classify each installed cartridge
-// version directory as attachable (Directory) or Incompatible. Only a cartridge
-// that nothing refuses or holds back is started. A bundled cartridge is not probed: its build's signed bundle
-// manifest records what the probe would learn, and its bytes are held to that
-// manifest when a host starts it. This is the single source of truth used by
+// A look at the folder (lookAtCartridges) reads what is installed, asks the
+// host's policy (DiscoveryPolicy) and what each cartridge said when it greeted
+// (Greetings), and classifies each installed version as attachable (Directory)
+// or Incompatible. It starts no cartridge, so it waits for none. One that nothing
+// refuses or holds back, and that has not greeted yet, is held back for that
+// alone, and greeted apart (greetCartridge). A bundled cartridge needs no
+// greeting: its build's signed bundle manifest records what it would say, and its
+// bytes are held to that manifest when a host starts it. This is the single
+// source of truth used by
 // BOTH the engine
 // (for its bundled cartridges/ tree) and the daemon (for the user-installed
 // cartridge tree). Keeping one implementation guarantees the two hosts accept
@@ -157,6 +160,10 @@ type DiscoveredCartridge struct {
 	// cartridge that would have served.
 	DeclaredCaps []string
 	Error        *CartridgeAttachmentError
+	// standing is where it stands, as the model says it.
+	standing model.Standing
+	// filesGone says that its folder holds other files by now, or is gone.
+	filesGone bool
 }
 
 // FoundCartridge is an installed cartridge, as a policy is asked about it.
@@ -231,51 +238,6 @@ func (OpenPolicy) CopyOfOwn(*FoundCartridge) *string           { return nil }
 func (OpenPolicy) Quarantined(*FoundCartridge, string) *string { return nil }
 func (OpenPolicy) Disabled(*FoundCartridge) *string            { return nil }
 func (OpenPolicy) Listing(*FoundCartridge) Listing             { return Listed() }
-
-// Greetings are the cartridges that have greeted this host, by the SHA-256 of
-// their directory, with what each said it can do: a discovery starts none of
-// them again. One that failed is not remembered, and is tried at every
-// discovery.
-type Greetings struct {
-	mu   sync.Mutex
-	held map[string]rememberedGreeting
-}
-
-type rememberedGreeting struct {
-	entryPoint  string
-	interpreter string
-	capGroups   []CapGroup
-}
-
-// NewGreetings is the memory of a host nobody has greeted yet.
-func NewGreetings() *Greetings {
-	return &Greetings{held: make(map[string]rememberedGreeting)}
-}
-
-// of is what the cartridge of these bytes said when it greeted, started the
-// same way: how it is started is in cartridge.json, which the hash leaves out.
-func (g *Greetings) of(sha256, entryPoint, interpreter string) ([]CapGroup, bool) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	said, ok := g.held[sha256]
-	if !ok || said.entryPoint != entryPoint || said.interpreter != interpreter {
-		return nil, false
-	}
-	return said.capGroups, true
-}
-
-// declared is the caps the cartridge of these bytes declared when it greeted.
-func (g *Greetings) declared(sha256 string) []string {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return capURNsFromGroups(g.held[sha256].capGroups)
-}
-
-func (g *Greetings) remember(sha256 string, greeting rememberedGreeting) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.held[sha256] = greeting
-}
 
 // AttachTerms is what a host holds a cartridge to before it attaches it, from
 // what the cartridge's cartridge.json says: the part of a host's identity that
@@ -553,9 +515,12 @@ func probeWithin(path string, interpreter string, limit time.Duration) ([]CapGro
 // charter rule in ReadCartridgeJsonFromDir). The channel folder IS pinned to the
 // host's channel — release and nightly artefacts never mix.
 //
-// Of each cartridge the version the host takes is validated against identity,
-// asked of policy, and greeted when neither refuses it and greetings does not
-// hold it already; the result is the full classified roster.
+// Of each cartridge the version the host takes is validated against identity and
+// asked of policy, and greeted when neither refuses it and greetings does not hold
+// it already. This is one whole answer, for who wants to wait for it: the
+// greetings are waited for together, as long as one of them has, and a cartridge
+// not reached by then awaits its greeting still. InstalledCartridges waits for
+// none.
 //
 // An empty/absent scan root is not an error — it yields an empty roster. A real
 // IO failure reading an existing scan root IS an error (it would otherwise
@@ -601,18 +566,118 @@ func together(count int, work func(at int)) {
 	going.Wait()
 }
 
-// discoverWithin is DiscoverCartridges, giving each cartridge it starts limit
-// to greet. The roster keeps the scan's order.
+// discoverWithin is DiscoverCartridges, waiting limit for the greetings, all of
+// them together.
 func discoverWithin(cartridgesRoot string, identity *DiscoveryIdentity, policy DiscoveryPolicy, greetings *Greetings, limit time.Duration) ([]DiscoveredCartridge, error) {
-	scanned, err := scanCartridges(cartridgesRoot, identity)
+	look, err := lookAtCartridges(cartridgesRoot, identity)
 	if err != nil {
 		return nil, err
 	}
+	look.retainGreetings(greetings)
+	awaiting := look.awaitGreeting(policy, greetings)
+	ended := make(chan struct{}, len(awaiting))
+	greeter := newGreeter(greetings, limit)
+	greeter.greet(awaiting, func() { ended <- struct{}{} })
+	// The first of them have all of the limit, and end a moment after it when
+	// they say nothing.
+	waited := time.NewTimer(limit + 2*stderrDrainGrace)
+	defer waited.Stop()
+	for range awaiting {
+		select {
+		case <-ended:
+			continue
+		case <-waited.C:
+		}
+		break
+	}
+	return look.stands(policy, greetings), nil
+}
+
+// greeter greets cartridges beside everything else, discoveredTogether at most at
+// a time, and never the same bytes, started the same way, twice at once.
+type greeter struct {
+	greetings *Greetings
+	limit     time.Duration
+	places    chan struct{}
+	mu        sync.Mutex
+	underWay  map[greetingKey]struct{}
+}
+
+func newGreeter(greetings *Greetings, limit time.Duration) *greeter {
+	return &greeter{greetings: greetings, limit: limit, places: make(chan struct{}, discoveredTogether), underWay: make(map[greetingKey]struct{})}
+}
+
+// greet has each of these cartridges greeted that is not under way already, and
+// calls ended as each greeting has ended and is kept. It waits for none.
+func (g *greeter) greet(awaiting []scannedCartridge, ended func()) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, cartridge := range awaiting {
+		key := cartridge.greetsAs()
+		if _, goesOn := g.underWay[key]; goesOn {
+			continue
+		}
+		g.underWay[key] = struct{}{}
+		go func() {
+			g.places <- struct{}{}
+			greetCartridge(&cartridge, g.greetings, g.limit)
+			<-g.places
+			g.mu.Lock()
+			delete(g.underWay, key)
+			g.mu.Unlock()
+			ended()
+		}()
+	}
+}
+
+// cartridgeLook is what a look at the folder of installed cartridges found, in
+// the order of their folders.
+type cartridgeLook struct {
+	scanned []scannedCartridge
+	// originals is, for each, the folder of the installed cartridge it is a copy
+	// of, or empty.
+	originals []string
+	// others are the version folders a host takes no cartridge from, another
+	// version of theirs being taken.
+	others []string
+	// read are the hashes of the folders holds has read, by folder.
+	read map[string]string
+}
+
+// retainGreetings drops the greetings of bytes that no installed version has. The
+// versions that are not taken are read only when one of them may be meant.
+func (l *cartridgeLook) retainGreetings(greetings *Greetings) {
+	installed := make(map[string]struct{})
+	for at := range l.scanned {
+		installed[l.scanned[at].found.Sha256] = struct{}{}
+	}
+	if greetings.within(installed) {
+		return
+	}
+	hashes := make([]string, len(l.others))
+	together(len(l.others), func(at int) {
+		// One that cannot be read has no greeting to keep.
+		hashes[at], _ = HashCartridgeDirectory(l.others[at])
+	})
+	for _, hash := range hashes {
+		installed[hash] = struct{}{}
+	}
+	greetings.Retain(installed)
+}
+
+// lookAtCartridges looks at the folder, starting no cartridge.
+func lookAtCartridges(cartridgesRoot string, identity *DiscoveryIdentity) (*cartridgeLook, error) {
+	look, err := scanCartridges(cartridgesRoot, identity)
+	if err != nil {
+		return nil, err
+	}
+	scanned := look.scanned
 
 	// Each one's hash, which is part of what it is. A bundled cartridge's is the
 	// one its build recorded.
 	together(len(scanned), func(at int) {
 		found := &scanned[at]
+		found.found.ArrivedUnixSeconds = arrived(found.found.VersionDir)
 		if found.recorded != nil {
 			found.found.Sha256 = found.recorded.SHA256
 			return
@@ -627,37 +692,62 @@ func discoverWithin(cartridgesRoot string, identity *DiscoveryIdentity, policy D
 				fmt.Sprintf("Cartridge directory not hashable at '%s': %v", found.found.VersionDir, err))
 		}
 	})
+	look.originals = originalsOf(scanned)
+	return look, nil
+}
 
-	// Decided, but for those that have to greet first: they are greeted side by
-	// side, so that cartridges that never answer are waited for together and not
-	// one after another.
-	roster := make([]DiscoveredCartridge, len(scanned))
-	originals := originalsOf(scanned)
-	var toGreet []int
-	for at := range scanned {
-		stands, greet := decideStanding(&scanned[at], originals[at], policy, greetings)
-		if greet {
-			toGreet = append(toGreet, at)
+// stands is where each cartridge of the look stands, by what policy says now and
+// what each said when it greeted.
+func (l *cartridgeLook) stands(policy DiscoveryPolicy, greetings *Greetings) []DiscoveredCartridge {
+	roster := make([]DiscoveredCartridge, len(l.scanned))
+	for at := range l.scanned {
+		roster[at] = decideStanding(&l.scanned[at], l.originals[at], policy, greetings)
+	}
+	refuseTwinsFound(roster)
+	return roster
+}
+
+// awaitGreeting is the cartridges of the look that are held back for their
+// greeting alone: one of each that greet alike.
+func (l *cartridgeLook) awaitGreeting(policy DiscoveryPolicy, greetings *Greetings) []scannedCartridge {
+	var awaiting []scannedCartridge
+	known := make(map[greetingKey]struct{})
+	for at := range l.scanned {
+		scanned := &l.scanned[at]
+		if !awaitsGreeting(decideStanding(scanned, l.originals[at], policy, greetings).standing) {
 			continue
 		}
-		roster[at] = stands
+		if _, twice := known[scanned.greetsAs()]; !twice {
+			known[scanned.greetsAs()] = struct{}{}
+			awaiting = append(awaiting, *scanned)
+		}
 	}
-	together(len(toGreet), func(i int) {
-		at := toGreet[i]
-		roster[at] = greetCartridge(&scanned[at], greetings, limit)
-	})
-	refuseTwinsFound(roster)
-	return roster, nil
+	return awaiting
+}
+
+// awaitsGreeting reports whether a cartridge is held back because it has not
+// greeted yet.
+func awaitsGreeting(standing model.Standing) bool {
+	held, heldBack := standing.(model.StandingHeldBack)
+	if !heldBack {
+		return false
+	}
+	_, greeting := held.Awaits.(model.HeldForGreeting)
+	return greeting
+}
+
+// greetsAs is what the greeting of a cartridge whose cartridge.json reads is kept
+// under.
+func (s *scannedCartridge) greetsAs() greetingKey {
+	return greetingKey{sha256: s.found.Sha256, entry: s.cartridge.Entry, interpreter: s.cartridge.Interpreter}
 }
 
 // decideStanding is where a cartridge stands, by what is on disk, what policy
-// says and who has greeted, decided by the proved model
-// (CapDAG.Registry.Standing.standingOf); or greet, that it is to be started
-// first. original is the folder of the installed cartridge this one is a copy
-// of, or empty.
-func decideStanding(scanned *scannedCartridge, original string, policy DiscoveryPolicy, greetings *Greetings) (stands DiscoveredCartridge, greet bool) {
+// says and what it said when it greeted, decided by the proved model
+// (CapDAG.Registry.Standing.standingOf). original is the folder of the installed
+// cartridge this one is a copy of, or empty.
+func decideStanding(scanned *scannedCartridge, original string, policy DiscoveryPolicy, greetings *Greetings) DiscoveredCartridge {
 	found := &scanned.found
-	found.ArrivedUnixSeconds = arrived(found.VersionDir)
 
 	// Everything asked is asked here, and the model says what decides.
 	copied := policy.CopyOfOwn(found)
@@ -668,15 +758,14 @@ func decideStanding(scanned *scannedCartridge, original string, policy Discovery
 	}
 	var entryPoint string
 	var quarantined *string
-	var known []CapGroup
-	hasGreeted := false
+	var said *keptGreeting
 	if scanned.fault == nil {
 		entryPoint = scanned.cartridge.ResolveEntryPoint(found.VersionDir)
 		quarantined = policy.Quarantined(found, entryPoint)
 		if scanned.recorded != nil {
-			known, hasGreeted = scanned.recorded.CapGroups, true
+			said = &keptGreeting{capGroups: scanned.recorded.CapGroups}
 		} else {
-			known, hasGreeted = greetings.of(found.Sha256, entryPoint, scanned.cartridge.Interpreter)
+			said = greetings.of(scanned.greetsAs())
 		}
 	}
 	disabled := policy.Disabled(found)
@@ -687,7 +776,6 @@ func decideStanding(scanned *scannedCartridge, original string, policy Discovery
 		Faulty:      scanned.fault != nil,
 		Quarantined: quarantined != nil,
 		Disabled:    disabled != nil,
-		Greeting:    model.CartridgeGreetingNotYet{},
 	}
 	switch listing.kind {
 	case listingListed:
@@ -697,15 +785,16 @@ func decideStanding(scanned *scannedCartridge, original string, policy Discovery
 	default:
 		facts.Voucher = model.CartridgeVoucherRegistry{Held: lungo.None[model.RegistryListing]()}
 	}
-	if hasGreeted {
+	switch {
+	case said == nil:
+		facts.Greeting = model.CartridgeGreetingNotYet{}
+	case said.failed != nil:
+		facts.Greeting = model.CartridgeGreetingFailed{}
+	default:
 		facts.Greeting = model.CartridgeGreetingGreeted{}
 	}
-	decision, decides := decided(model.StandingOf(facts)).(model.StandingDecisionStands)
-	if !decides {
-		return DiscoveredCartridge{}, true
-	}
 
-	stands = DiscoveredCartridge{
+	stands := DiscoveredCartridge{
 		Kind:        DiscoveredCartridgeIncompatible,
 		VersionDir:  found.VersionDir,
 		Id:          found.Id,
@@ -713,17 +802,24 @@ func decideStanding(scanned *scannedCartridge, original string, policy Discovery
 		RegistryURL: found.RegistryURL,
 		Version:     found.Version,
 		Sha256:      found.Sha256,
+		standing:    decided(model.StandingOf(facts)),
 	}
-	switch standing := decision.Standing.(type) {
+	switch standing := stands.standing.(type) {
 	case model.StandingAttached:
 		stands.Kind = DiscoveredCartridgeDirectory
 		stands.EntryPoint = entryPoint
 		stands.Interpreter = scanned.cartridge.Interpreter
-		stands.CapGroups = known
+		stands.CapGroups = said.capGroups
 		stands.Bundled = scanned.recorded != nil
-		return stands, false
+		return stands
 	case model.StandingHeldBack:
-		stands.Error = attachmentErrorNow(CartridgeAttachmentErrorKindRegistryUnverified, listing.message)
+		switch standing.Awaits.(type) {
+		case model.HeldForRegistry:
+			stands.Error = attachmentErrorNow(CartridgeAttachmentErrorKindRegistryUnverified, listing.message)
+		case model.HeldForGreeting:
+			stands.Error = attachmentErrorNow(CartridgeAttachmentErrorKindAwaitsGreeting,
+				"It is being started for the first time, to see what it can do.")
+		}
 	case model.StandingRefused:
 		switch standing.Why.(type) {
 		case model.RefusedForCopy:
@@ -736,16 +832,19 @@ func decideStanding(scanned *scannedCartridge, original string, policy Discovery
 			stands.Error = attachmentErrorNow(CartridgeAttachmentErrorKindDisabled, *disabled)
 		case model.RefusedForNotListed:
 			stands.Error = attachmentErrorNow(CartridgeAttachmentErrorKindNotListed, listing.message)
-		default:
-			panic("BUG: a cartridge not started yet has not failed to greet")
+		case model.RefusedForNoGreeting:
+			stands.Error = said.failed
 		}
 	}
-	if hasGreeted {
-		stands.DeclaredCaps = capURNsFromGroups(known)
+	if stands.Error == nil {
+		panic(fmt.Sprintf("BUG: a cartridge stands as %#v, and nothing says why", stands.standing))
+	}
+	if said != nil && said.failed == nil {
+		stands.DeclaredCaps = capURNsFromGroups(said.capGroups)
 	} else {
 		stands.DeclaredCaps = greetings.declared(found.Sha256)
 	}
-	return stands, false
+	return stands
 }
 
 // attachmentErrorNow is an attachment error of now.
@@ -842,12 +941,12 @@ func refuseTwinsFound(roster []DiscoveredCartridge) {
 }
 
 // scanCartridges reads the tree of installed cartridges, starting none.
-func scanCartridges(cartridgesRoot string, identity *DiscoveryIdentity) ([]scannedCartridge, error) {
-	var scanned []scannedCartridge
+func scanCartridges(cartridgesRoot string, identity *DiscoveryIdentity) (*cartridgeLook, error) {
+	look := &cartridgeLook{}
 
 	info, err := os.Stat(cartridgesRoot)
 	if err != nil || !info.IsDir() {
-		return nil, nil
+		return look, nil
 	}
 
 	slugEntries, err := os.ReadDir(cartridgesRoot)
@@ -875,12 +974,12 @@ func scanCartridges(cartridgesRoot string, identity *DiscoveryIdentity) ([]scann
 			// This slug has no subtree for the host's (version, channel) — skip.
 			continue
 		}
-		if err := scanChannelRoot(scanRoot, slugDir, folder, folderErr, identity, &scanned); err != nil {
+		if err := scanChannelRoot(scanRoot, slugDir, folder, folderErr, identity, look); err != nil {
 			return nil, err
 		}
 	}
 
-	return scanned, nil
+	return look, nil
 }
 
 // recordedVersions is a cartridge's version directories without those that hold
@@ -904,8 +1003,8 @@ func recordedVersions(versionDirs []string) []string {
 // directory's newest version against the host identity and the registry folder
 // it sits under. folder is that folder, opened through the charter stored in
 // it, or folderErr why it could not be — passed through so the charter rule is
-// enforced per cartridge. Appends results to scanned.
-func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr error, identity *DiscoveryIdentity, scanned *[]scannedCartridge) error {
+// enforced per cartridge. Appends what it finds to look.
+func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr error, identity *DiscoveryIdentity, look *cartridgeLook) error {
 	nameEntries, err := os.ReadDir(scanRoot)
 	if err != nil {
 		return fmt.Errorf("read_dir(%s): %w", scanRoot, err)
@@ -947,6 +1046,12 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 			versionDir = HeldVersionDir(versionDirs, folder, identity.FabricManifestVersion)
 		}
 
+		for _, dir := range versionDirs {
+			if dir != versionDir {
+				look.others = append(look.others, dir)
+			}
+		}
+
 		pathDerivedName := filepath.Base(nameDir)
 		pathDerivedVersion := filepath.Base(versionDir)
 
@@ -954,7 +1059,7 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 		// misplaced, for the charter's reason.
 		if folderErr != nil {
 			fmt.Fprintf(os.Stderr, "registry folder %s has no charter that reads (%s) — surfacing as incompatible: %v\n", slugDir, versionDir, folderErr)
-			*scanned = append(*scanned, scannedCartridge{
+			look.scanned = append(look.scanned, scannedCartridge{
 				found: FoundCartridge{VersionDir: versionDir, Id: pathDerivedName, Channel: identity.Channel, Version: pathDerivedVersion},
 				fault: attachmentErrorNow(CartridgeAttachmentErrorKindMisplaced,
 					fmt.Sprintf("the registry folder %s has no charter that reads: %v", slugDir, folderErr)),
@@ -983,7 +1088,7 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 				}
 			}
 			fmt.Fprintf(os.Stderr, "cartridge.json invalid or mis-placed in the registry folder %q (%s) — surfacing as incompatible: %v\n", folder.Slug(), versionDir, err)
-			*scanned = append(*scanned, scannedCartridge{
+			look.scanned = append(look.scanned, scannedCartridge{
 				found: FoundCartridge{VersionDir: versionDir, Id: pathDerivedName, Channel: identity.Channel, RegistryURL: identity.RegistryURL, Version: pathDerivedVersion},
 				fault: attachmentErrorNow(kind, message),
 			})
@@ -1007,38 +1112,22 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 			fmt.Fprintf(os.Stderr, "cartridge refused — surfacing as incompatible: %s %s: %s\n", cj.Name, cj.Version, refused.Message)
 			found.fault = refused.At(unixSecondsNow())
 		}
-		*scanned = append(*scanned, found)
+		look.scanned = append(look.scanned, found)
 	}
 
 	return nil
 }
 
-// greetCartridge starts a cartridge for what it can do, classifies it by
-// whether it says so, and remembers its greeting.
-func greetCartridge(scanned *scannedCartridge, greetings *Greetings, limit time.Duration) DiscoveredCartridge {
+// greetCartridge starts a cartridge for what it can do, and keeps what it said,
+// or why it did not greet.
+func greetCartridge(scanned *scannedCartridge, greetings *Greetings, limit time.Duration) {
 	found := &scanned.found
-	stands := DiscoveredCartridge{
-		VersionDir:  found.VersionDir,
-		Id:          found.Id,
-		Channel:     found.Channel,
-		RegistryURL: found.RegistryURL,
-		Version:     found.Version,
-		Sha256:      found.Sha256,
-	}
-	entryPoint := scanned.cartridge.ResolveEntryPoint(found.VersionDir)
-	capGroups, err := probeWithin(entryPoint, scanned.cartridge.Interpreter, limit)
+	capGroups, err := probeWithin(scanned.cartridge.ResolveEntryPoint(found.VersionDir), scanned.cartridge.Interpreter, limit)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to probe cartridge entry point — surfacing as incompatible: %s: %v\n", found.VersionDir, err)
-		stands.Kind = DiscoveredCartridgeIncompatible
-		stands.DeclaredCaps = greetings.declared(found.Sha256)
-		stands.Error = attachmentErrorNow(CartridgeAttachmentErrorKindHandshakeFailed,
-			fmt.Sprintf("HELLO handshake / cap discovery probe failed: %v", err))
-		return stands
+		greetings.keep(scanned.greetsAs(), keptGreeting{failed: attachmentErrorNow(CartridgeAttachmentErrorKindHandshakeFailed,
+			fmt.Sprintf("HELLO handshake / cap discovery probe failed: %v", err))})
+		return
 	}
-	greetings.remember(found.Sha256, rememberedGreeting{entryPoint, scanned.cartridge.Interpreter, capGroups})
-	stands.Kind = DiscoveredCartridgeDirectory
-	stands.EntryPoint = entryPoint
-	stands.Interpreter = scanned.cartridge.Interpreter
-	stands.CapGroups = capGroups
-	return stands
+	greetings.keep(scanned.greetsAs(), keptGreeting{capGroups: capGroups})
 }

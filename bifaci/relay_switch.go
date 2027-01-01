@@ -118,6 +118,11 @@ const (
 	// signature the build could not read as a network outage with "check
 	// your connection" as the remedy.
 	CartridgeAttachmentErrorKindRegistryUnverified CartridgeAttachmentErrorKind = "registry_unverified"
+	// CartridgeAttachmentErrorKindAwaitsGreeting: the cartridge has not
+	// greeted its host yet. It is being started for the first time, to see
+	// what it can do, and is held back until it has said so. Nothing is to be
+	// done.
+	CartridgeAttachmentErrorKindAwaitsGreeting CartridgeAttachmentErrorKind = "awaits_greeting"
 	// CartridgeAttachmentErrorKindFabricManifestVersionMismatch: the
 	// cartridge was built against a different fabric registry manifest
 	// version than this engine is pinned to. Both engine and cartridge
@@ -217,8 +222,9 @@ type InstalledCartridgeRecord struct {
 	// the wire. None on a cartridge that is not attached.
 	CapGroups []CapGroup `json:"cap_groups,omitempty"`
 	// AttachmentError is why this cartridge may not be used; nil when it is
-	// attached and may be called. Held back, for want of its registry's answer,
-	// is the kind registry_unverified; every other kind is a refusal.
+	// attached and may be called. Held back is the kind registry_unverified, for
+	// want of its registry's answer, and awaits_greeting, for its own; every other
+	// kind is a refusal.
 	AttachmentError *CartridgeAttachmentError `json:"attachment_error,omitempty"`
 	// DeclaredCaps are the caps the host knows of a cartridge that is not
 	// attached, as URNs. Nothing is routed by them: they name the cartridge

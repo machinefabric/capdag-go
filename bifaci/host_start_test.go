@@ -192,9 +192,7 @@ func Test25156_another_cartridge_answers_while_one_starts_for_long(t *testing.T)
 
 // TEST25157: a cartridge that greets its host and then does not pass the
 // identity check is refused at its start, with what was wrong, and the call that
-// started it is told. One that hangs is refused when its time is over, whatever
-// it does not heed and whatever process it left holds its output; and what it
-// left in its group ends with it.
+// started it is told.
 func Test25157_a_cartridge_with_a_wrong_echo_is_refused_at_its_start(t *testing.T) {
 	spec := standInSpec(t, "garbled", "", "garbles")
 	host := newTestHost()
@@ -217,24 +215,6 @@ func Test25157_a_cartridge_with_a_wrong_echo_is_refused_at_its_start(t *testing.
 	relay.call(t, spec.Address())
 	assert.Equal(t, "CARTRIDGE_REFUSED", relay.ends(t, 5*time.Second).ErrorCode())
 	assert.Equal(t, 1, timesStarted(spec.VersionDir))
-
-	for _, leaves := range []string{
-		"trap '' TERM INT HUP\nwhile :; do sleep 1; done",
-		escapes + " sleep 30 </dev/null &\nexec sleep 30",
-		escapes + " sleep 30 >/dev/null </dev/null &\nexec sleep 30",
-		escapes + " sleep 30 2>/dev/null </dev/null &\nexec sleep 30",
-	} {
-		leaving := standInSpec(t, "leaving", "", "serves")
-		child := leaving.VersionDir + ".child"
-		placeStandIn(t, leaving.VersionDir, "echo it is broken >&2\nsleep 30 </dev/null &\necho $! > '"+child+"'\n"+leaves, "serves")
-		began := time.Now()
-		outcome := startWithin(startSpec{path: leaving.EntryPoint}, &cartridgeStart{}, time.Second)
-		assert.Less(t, time.Since(began), 15*time.Second, leaves)
-		require.NotNil(t, outcome.refused, leaves)
-		assert.Equal(t, CartridgeAttachmentErrorKindHandshakeFailed, outcome.refused.Kind)
-		assert.Contains(t, outcome.refused.Message, "it is broken", leaves)
-		requireEnded(t, child)
-	}
 }
 
 // TEST25158: a cartridge disabled while it starts is stopped when the start
@@ -725,4 +705,61 @@ func Test25130_discovery_gives_the_cartridges_in_the_order_of_their_folders(t *t
 	}
 	assert.Equal(t, []string{"alpha", "bravo", "charlie", "delta", "echo"}, order)
 	assert.Equal(t, []string{"alpha", "charlie", "delta", "echo"}, attached)
+}
+
+// TEST25132: no greeting and no start waits longer than its time for a cartridge,
+// whatever it does: one that heeds no request to end, and one that left a process
+// running that holds its output, its error output or both, whether it hangs, fails
+// or greets. What it wrote by then is quoted, and what it left in its process group
+// ends with it.
+func Test25132_what_a_cartridge_leaves_running_holds_nothing_up(t *testing.T) {
+	limit := time.Second
+	child := filepath.Join(t.TempDir(), "child")
+	inGroup := func(holds string) string { return "sleep 30 " + holds + "</dev/null &\necho $! > '" + child + "'\n" }
+	for _, c := range []struct {
+		does    string
+		hangs   bool
+		greeted bool
+	}{
+		{does: "trap '' TERM INT HUP\nwhile :; do sleep 1; done", hangs: true},
+		{does: escapes + " sleep 30 </dev/null &\nexec sleep 30", hangs: true},
+		{does: escapes + " sleep 30 >/dev/null </dev/null &\nexec sleep 30", hangs: true},
+		{does: escapes + " sleep 30 2>/dev/null </dev/null &\nexec sleep 30", hangs: true},
+		{does: escapes + " sleep 30 >/dev/null </dev/null &\nexit 3"},
+		{does: escapes + " sleep 30 >/dev/null </dev/null &", greeted: true},
+	} {
+		// What is left in the group holds its output too, where it hangs.
+		before := inGroup(">/dev/null ") + c.does
+		if c.hangs {
+			before = inGroup("") + c.does
+		}
+		if !c.greeted {
+			before = "echo it is broken >&2\n" + before
+		}
+		entry := standInSpec(t, "leaving", before, "serves").EntryPoint
+
+		began := time.Now()
+		capGroups, err := probeWithin(entry, "", limit)
+		assert.Less(t, time.Since(began), 5*limit, "a greeting: %s", c.does)
+		requireEnded(t, child)
+		if c.greeted {
+			assert.NoError(t, err)
+			assert.NotEmpty(t, capGroups)
+			continue
+		}
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "it is broken", c.does)
+		assert.Equal(t, c.hangs, strings.Contains(err.Error(), "did not greet its host within 1 s, so it was stopped"), "%s: %v", c.does, err)
+		if !c.hangs {
+			continue
+		}
+
+		began = time.Now()
+		outcome := startWithin(startSpec{path: entry}, &cartridgeStart{}, limit)
+		assert.Less(t, time.Since(began), 15*limit, "a start: %s", c.does)
+		require.NotNil(t, outcome.refused, c.does)
+		assert.Equal(t, CartridgeAttachmentErrorKindHandshakeFailed, outcome.refused.Kind)
+		assert.Contains(t, outcome.refused.Message, "it is broken", c.does)
+		requireEnded(t, child)
+	}
 }

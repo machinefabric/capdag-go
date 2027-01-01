@@ -454,7 +454,12 @@ func Test25155_discovery_follows_the_model_of_where_a_cartridge_stands(t *testin
 		Disabled    bool     `json:"disabled"`
 		Voucher     string   `json:"voucher"`
 		Greeting    string   `json:"greeting"`
-		Decision    string   `json:"decision"`
+		Standing    string   `json:"standing"`
+		Former      *string  `json:"former"`
+		Same        bool     `json:"same"`
+		Callable    bool     `json:"callable"`
+		Now         string   `json:"now"`
+		Stays       bool     `json:"stays"`
 		Held        *string  `json:"held"`
 		Lists       bool     `json:"lists"`
 		Since       bool     `json:"since"`
@@ -465,8 +470,16 @@ func Test25155_discovery_follows_the_model_of_where_a_cartridge_stands(t *testin
 	kinds := map[CartridgeAttachmentErrorKind]string{
 		CartridgeAttachmentErrorKindDuplicate: "copy", CartridgeAttachmentErrorKindManifestInvalid: "faulty",
 		CartridgeAttachmentErrorKindQuarantined: "quarantined", CartridgeAttachmentErrorKindDisabled: "disabled",
-		CartridgeAttachmentErrorKindNotListed: "not_listed", CartridgeAttachmentErrorKindRegistryUnverified: "held_back",
+		CartridgeAttachmentErrorKindNotListed: "not_listed", CartridgeAttachmentErrorKindRegistryUnverified: "awaits_registry",
+		CartridgeAttachmentErrorKindAwaitsGreeting:  "awaits_greeting",
 		CartridgeAttachmentErrorKindHandshakeFailed: "no_greeting",
+	}
+	standings := map[string]model.Standing{
+		"attached": model.StandingAttached{}, "awaits_registry": model.StandingHeldBack{Awaits: model.HeldForRegistry{}},
+		"awaits_greeting": model.StandingHeldBack{Awaits: model.HeldForGreeting{}}, "copy": model.StandingRefused{Why: model.RefusedForCopy{}},
+		"faulty": model.StandingRefused{Why: model.RefusedForFaulty{}}, "quarantined": model.StandingRefused{Why: model.RefusedForQuarantined{}},
+		"disabled": model.StandingRefused{Why: model.RefusedForDisabled{}}, "not_listed": model.StandingRefused{Why: model.RefusedForNotListed{}},
+		"no_greeting": model.StandingRefused{Why: model.RefusedForNoGreeting{}},
 	}
 	listings := map[string]Listing{"nobody": Listed(), "listed": Listed(), "not_listed": NotListed("not listed"), "unanswered": NoAnswer("not asked yet")}
 	groups := capGroupsFromUrns(t, []string{rosteredCap})
@@ -494,22 +507,35 @@ func Test25155_discovery_follows_the_model_of_where_a_cartridge_stands(t *testin
 				found.fault = attachmentErrorNow(CartridgeAttachmentErrorKindManifestInvalid, "unreadable")
 			}
 			greetings := NewGreetings()
-			if r.Greeting == "greeted" {
-				greetings.remember("aa", rememberedGreeting{found.cartridge.ResolveEntryPoint(dir), "", groups})
-			}
-			stands, greet := decideStanding(found, "", statedPolicy{r.Copy, r.Quarantined, r.Disabled, listings[r.Voucher]}, greetings)
-			if greet && r.Greeting == "failed" {
+			switch r.Greeting {
+			case "greeted":
+				greetings.keep(found.greetsAs(), keptGreeting{capGroups: groups})
+			case "failed":
 				// Nothing is there to start, so it does not greet.
-				stands, greet = greetCartridge(found, greetings, time.Second), false
+				greetCartridge(found, greetings, time.Second)
 			}
-			decision := "attached"
-			if greet {
-				decision = "greet"
-			} else if stands.Error != nil {
-				decision = kinds[stands.Error.Kind]
+			stands := decideStanding(found, "", statedPolicy{r.Copy, r.Quarantined, r.Disabled, listings[r.Voucher]}, greetings)
+			standing := "attached"
+			if stands.Error != nil {
+				standing = kinds[stands.Error.Kind]
 			}
-			if decision != r.Decision {
-				wrong = append(wrong, fmt.Sprintf("row %d %+v: %s", n, r, decision))
+			if standing != r.Standing {
+				wrong = append(wrong, fmt.Sprintf("row %d %+v: %s", n, r, standing))
+			}
+		case "stays":
+			now := []DiscoveredCartridge{{Id: "c", Version: "2", Sha256: "bb", standing: standings[r.Now]}}
+			var before []DiscoveredCartridge
+			if r.Former != nil {
+				former := DiscoveredCartridge{Id: "c", Version: "1", Sha256: "aa", standing: standings[*r.Former]}
+				if r.Same {
+					former.Version, former.Sha256 = now[0].Version, now[0].Sha256
+				}
+				former.VersionDir = "former"
+				before = append(before, former)
+			}
+			picture := besideFormer(before, now, func(*DiscoveredCartridge) bool { return r.Callable })
+			if stays := picture[0].VersionDir == "former"; stays != r.Stays {
+				wrong = append(wrong, fmt.Sprintf("row %d %+v: %v", n, r, stays))
 			}
 		case "answer":
 			then := decided(model.VerdictAfter(listing(r.Held), decided(model.ListingOf(r.Lists, r.Since))))

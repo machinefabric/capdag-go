@@ -273,6 +273,9 @@ type ManagedCartridge struct {
 	// its identity's hash, the one its build's signed bundle manifest records,
 	// each time it is started, and one that was changed is refused there.
 	bundled bool
+	// filesGone says that its directory holds other files by now, those of an
+	// update that has not greeted yet: no process is started from it.
+	filesGone bool
 	// twin says that the host itself refused it, as one of two artifacts of
 	// one identity (refuseTwinsLocked): it is attached again when the other
 	// has gone. A copy a discovery refused is not one.
@@ -766,6 +769,10 @@ type RegisteredDirSpec struct {
 	// Bundled says that it is a bundled cartridge, whose directory is held to
 	// Sha256 each time it is started.
 	Bundled bool
+	// FilesGone says that its folder holds other files by now, those of an update
+	// that has not greeted yet, or is gone: a process it has goes on being
+	// called, and none is started for it.
+	FilesGone bool
 }
 
 // Address is the cartridge's full identity.
@@ -801,6 +808,7 @@ func RosterOf(discovered []DiscoveredCartridge) Roster {
 				CapGroups:   found.CapGroups,
 				Sha256:      found.Sha256,
 				Bundled:     found.Bundled,
+				FilesGone:   found.filesGone,
 			})
 			continue
 		}
@@ -825,19 +833,35 @@ type hostCommand struct {
 // CartridgeProcessHandle is a thread-safe handle for sending commands to a
 // running CartridgeHost. Obtained via ProcessHandle() before calling Run().
 type CartridgeProcessHandle struct {
-	commandCh chan hostCommand
+	host *CartridgeHost
 }
 
 // ProcessHandle returns a handle for sending commands (e.g. SyncRoster) to this
 // host while its Run loop is executing.
 func (h *CartridgeHost) ProcessHandle() *CartridgeProcessHandle {
-	return &CartridgeProcessHandle{commandCh: h.commandCh}
+	return &CartridgeProcessHandle{host: h}
 }
 
 // SyncRoster replaces everything the host holds of the installed cartridges
-// (see syncRoster). Blocks until the command is accepted by the Run loop.
+// (see syncRoster). Blocks until the command is accepted by the Run loop, or the
+// host has ended.
 func (p *CartridgeProcessHandle) SyncRoster(roster Roster) {
-	p.commandCh <- hostCommand{roster: roster}
+	select {
+	case p.host.commandCh <- hostCommand{roster: roster}:
+	case <-p.host.ended:
+	}
+}
+
+// Runs reports whether the cartridge of this identity has a process.
+func (p *CartridgeProcessHandle) Runs(cartridge CartridgeAddress) bool {
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+	for _, c := range p.host.cartridges {
+		if c.installedIdentity != nil && c.running() && cartridge.Names(c.installedIdentity) {
+			return true
+		}
+	}
+	return false
 }
 
 // TakeRoster gives a host that is not running yet what discovery found.
@@ -979,6 +1003,7 @@ func (h *CartridgeHost) registerCartridgeDirLocked(spec RegisteredDirSpec) {
 		poolStates:        make(PoolStates),
 		pendingDesired:    make(DesiredCapacities),
 		bundled:           spec.Bundled,
+		filesGone:         spec.FilesGone,
 		installedIdentity: &InstalledCartridgeRecord{
 			RegistryURL: spec.RegistryURL,
 			Id:          spec.Id,
@@ -1361,7 +1386,7 @@ func (h *CartridgeHost) syncRoster(roster Roster, out *relayOutbound) {
 			held[key] = struct{}{}
 			// How it is started is in its cartridge.json, which its identity
 			// leaves out: its next start is as it is installed now.
-			cartridge.path, cartridge.interpreter = spec.EntryPoint, spec.Interpreter
+			cartridge.path, cartridge.interpreter, cartridge.filesGone = spec.EntryPoint, spec.Interpreter, spec.FilesGone
 			if !cartridge.running() {
 				cartridge.capGroups = spec.CapGroups
 			}
@@ -1516,6 +1541,12 @@ func (h *CartridgeHost) handleRelayFrame(frame *Frame, relayWriter *relayOutboun
 				}
 			}
 			return refuse("CARTRIDGE_NOT_FOUND", fmt.Sprintf("Cartridge '%s' not found on this host", target))
+		}
+		if called := h.cartridges[cartridgeIdx]; called.attached() && called.filesGone && !called.running() {
+			// It would have to be started, and its files are not there: the call
+			// is not kept for the update, which is another cartridge.
+			return refuse("CARTRIDGE_UNAVAILABLE", fmt.Sprintf("%s %s is being replaced by an update. Try again in a moment.",
+				called.installedIdentity.Id, called.installedIdentity.Version))
 		}
 		act := h.hostedOnLocked(cartridgeIdx, model.HostedEventCall{}, relayWriter)
 		if _, refused := act.(model.HostedActRefuseCall); refused {

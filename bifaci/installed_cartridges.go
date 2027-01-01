@@ -1,0 +1,221 @@
+package bifaci
+
+import (
+	"sync"
+	"time"
+
+	model "github.com/machinefabric/capdag-go/formal"
+	lungo "github.com/machinefabric/lungo-go"
+)
+
+// InstalledCartridges keeps what is installed in a folder decided, for the host
+// that holds it: it looks at the folder when it is told to, greets beside the
+// looks the cartridges that have not greeted, and hands over the whole picture,
+// each cartridge with where it stands, whenever one is decided anew.
+//
+// A cartridge that has not greeted yet holds back itself alone. Nothing waits for
+// it: a look starts no cartridge, and every other one is used meanwhile. What the
+// host attached of the same cartridge before, an earlier version or other bytes,
+// goes on standing in its place until it is decided
+// (CapDAG.Registry.Standing.formerStays), as long as it can still be called: its
+// process runs, or its own files are still there.
+type InstalledCartridges struct {
+	root      string
+	identity  *DiscoveryIdentity
+	policy    DiscoveryPolicy
+	greetings *Greetings
+	greeter   *greeter
+	host      RosterHost
+
+	// looking is held by the look under way: another waits its turn.
+	looking sync.Mutex
+	mu      sync.Mutex
+	look    *cartridgeLook
+	picture []DiscoveredCartridge
+	closed  bool
+}
+
+// RosterHost is the host InstalledCartridges decides for: a running host's
+// CartridgeProcessHandle.
+type RosterHost interface {
+	// SyncRoster takes the whole picture. Each is given in its turn.
+	SyncRoster(Roster)
+	// Runs reports whether the cartridge of this identity has a process.
+	Runs(CartridgeAddress) bool
+}
+
+// NewInstalledCartridges keeps the cartridges installed under root decided for
+// host. It hands over nothing before the first Look. A cartridge that did not
+// greet when the host last ran is tried again.
+func NewInstalledCartridges(root string, identity *DiscoveryIdentity, policy DiscoveryPolicy, greetings *Greetings, host RosterHost) *InstalledCartridges {
+	greetings.ForgetFailures()
+	return installedWithin(root, identity, policy, greetings, host, CartridgeStartTimeout)
+}
+
+// installedWithin is NewInstalledCartridges, giving each cartridge limit to greet.
+func installedWithin(root string, identity *DiscoveryIdentity, policy DiscoveryPolicy, greetings *Greetings, host RosterHost, limit time.Duration) *InstalledCartridges {
+	return &InstalledCartridges{
+		root: root, identity: identity, policy: policy, greetings: greetings, greeter: newGreeter(greetings, limit), host: host,
+	}
+}
+
+// Look looks at the folder and hands over what it found. It starts no cartridge
+// and waits for none. An error is a folder that cannot be read: the picture
+// stands as it was.
+func (c *InstalledCartridges) Look() error {
+	c.looking.Lock()
+	defer c.looking.Unlock()
+	look, err := lookAtCartridges(c.root, c.identity)
+	if err != nil {
+		return err
+	}
+	look.retainGreetings(c.greetings)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.look = look
+	c.settleLocked()
+	return nil
+}
+
+// Refresh is a person asking anew: a cartridge that did not greet is tried again,
+// and stays refused meanwhile.
+func (c *InstalledCartridges) Refresh() error {
+	c.greetings.ForgetFailures()
+	return c.Look()
+}
+
+// PolicyChanged decides every cartridge anew by what the policy says now, without
+// a look at the folder. One that did not greet and is enabled again is tried
+// again.
+func (c *InstalledCartridges) PolicyChanged() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.look != nil {
+		c.settleLocked()
+	}
+}
+
+// Close ends the handing over. A greeting that goes on ends by itself.
+func (c *InstalledCartridges) Close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+}
+
+// settleLocked decides every cartridge by what is known now, hands the picture
+// over, and has those greeted that wait for it. Caller holds c.mu.
+func (c *InstalledCartridges) settleLocked() {
+	if c.closed {
+		return
+	}
+	now := c.look.stands(c.policy, c.greetings)
+	if c.enabledAgain(now) {
+		now = c.look.stands(c.policy, c.greetings)
+	}
+	c.picture = besideFormer(c.picture, now, c.look.stillCallable(c.host))
+	c.host.SyncRoster(RosterOf(c.picture))
+	c.greeter.greet(c.look.awaitGreeting(c.policy, c.greetings), func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.settleLocked()
+	})
+}
+
+// stillCallable says of a cartridge that stood before whether it can still be
+// called, and has it say of itself what it can no longer do: one whose folder holds
+// other files by now is served by the process it has, and is not started again.
+func (l *cartridgeLook) stillCallable(host RosterHost) func(former *DiscoveredCartridge) bool {
+	return func(former *DiscoveredCartridge) bool {
+		former.filesGone = !l.holds(former)
+		return !former.filesGone || host.Runs(former.address())
+	}
+}
+
+// holds reports whether the folder of a cartridge that stood before holds the same
+// files still. Each folder is read once for a look.
+func (l *cartridgeLook) holds(former *DiscoveredCartridge) bool {
+	for at := range l.scanned {
+		if l.scanned[at].found.VersionDir == former.VersionDir {
+			return l.scanned[at].found.Sha256 == former.Sha256
+		}
+	}
+	if l.read == nil {
+		l.read = make(map[string]string)
+	}
+	hash, read := l.read[former.VersionDir]
+	if !read {
+		// A folder that is gone has no hash.
+		hash, _ = HashCartridgeDirectory(former.VersionDir)
+		l.read[former.VersionDir] = hash
+	}
+	return hash == former.Sha256
+}
+
+// enabledAgain forgets why a cartridge did not greet when the picture before had
+// it disabled, and reports whether there was one.
+func (c *InstalledCartridges) enabledAgain(now []DiscoveredCartridge) bool {
+	disabled := make(map[string]struct{})
+	for i := range c.picture {
+		if c.picture[i].Error != nil && c.picture[i].Error.Kind == CartridgeAttachmentErrorKindDisabled {
+			disabled[c.picture[i].address().String()] = struct{}{}
+		}
+	}
+	again := false
+	for at := range now {
+		if _, was := disabled[now[at].address().String()]; was && failedToGreet(now[at].standing) {
+			c.greetings.forget(c.look.scanned[at].greetsAs())
+			again = true
+		}
+	}
+	return again
+}
+
+func failedToGreet(standing model.Standing) bool {
+	refused, isRefused := standing.(model.StandingRefused)
+	if !isRefused {
+		return false
+	}
+	_, failed := refused.Why.(model.RefusedForNoGreeting)
+	return failed
+}
+
+func (d *DiscoveredCartridge) address() CartridgeAddress {
+	return CartridgeAddress{RegistryURL: d.RegistryURL, Channel: d.Channel, Id: d.Id, Version: d.Version, Sha256: d.Sha256}
+}
+
+// besideFormer is the picture now, in which what stood of a cartridge in the
+// picture before goes on standing in place of one that has not greeted yet, where
+// the model says so (CapDAG.Registry.Standing.formerStays). callable says whether
+// one can still be called.
+func besideFormer(before, now []DiscoveredCartridge, callable func(former *DiscoveredCartridge) bool) []DiscoveredCartridge {
+	type cartridge struct {
+		registry, id string
+		channel      CartridgeChannel
+	}
+	of := func(d *DiscoveredCartridge) cartridge {
+		known := cartridge{id: d.Id, channel: d.Channel}
+		if d.RegistryURL != nil {
+			known.registry = *d.RegistryURL
+		}
+		return known
+	}
+	picture := make([]DiscoveredCartridge, len(now))
+	for at := range now {
+		picture[at] = now[at]
+		if !awaitsGreeting(now[at].standing) {
+			continue
+		}
+		for was := range before {
+			former := &before[was]
+			if of(former) != of(&now[at]) {
+				continue
+			}
+			same := former.address().String() == now[at].address().String()
+			if decided(model.FormerStays(lungo.Some(former.standing), same, callable(former), now[at].standing)) {
+				picture[at] = *former
+				break
+			}
+		}
+	}
+	return picture
+}
