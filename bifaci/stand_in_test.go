@@ -29,6 +29,7 @@ import (
 //	say <words>         writes to stderr
 //	need <path>         ends with 3 unless the path is there
 //	log <path>          writes a line that is never the same to a file
+//	calls <path>        writes such a line at every call it answers from then on
 //	leave <where> <what> <file>
 //	                    leaves a process running, whose id it writes to the file:
 //	                    in its "group" or "away" from it, where the system has a
@@ -133,6 +134,12 @@ func playStandIn(how string) int {
 			if how == "mute" {
 				continue
 			}
+			if callsFile != "" {
+				if err := writeLine(callsFile); err != nil {
+					fmt.Fprintln(os.Stderr, "the calls:", err)
+					return 2
+				}
+			}
 			if how == "garbles" {
 				body = []byte{0x43, 'n', 'o', 't'}
 			}
@@ -149,6 +156,20 @@ func playStandIn(how string) int {
 			}
 		}
 	}
+}
+
+// callsFile is where a stand-in writes a line at every call; empty for nowhere.
+var callsFile string
+
+// writeLine writes a line that is never the same to a file.
+func writeLine(path string) error {
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	_, err = fmt.Fprintln(file, time.Now().UnixNano(), os.Getpid())
+	return err
 }
 
 // takeStep takes one step; ends says that it is the last, with the exit code.
@@ -185,12 +206,11 @@ func takeStep(line string) (code int, ends bool) {
 			return 3, true
 		}
 	case "log":
-		log, err := os.OpenFile(with, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-		if err != nil {
+		if err := writeLine(with); err != nil {
 			return failed(err)
 		}
-		defer log.Close()
-		fmt.Fprintln(log, time.Now().UnixNano(), os.Getpid())
+	case "calls":
+		callsFile = with
 	case "leave":
 		parts := strings.SplitN(with, " ", 3)
 		left := exec.Command(os.Args[0])

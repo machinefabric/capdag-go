@@ -226,19 +226,17 @@ func Test25258_nothing_is_started_from_a_folder_that_holds_other_files(t *testin
 				h.serves(former)
 				assert.Equal(t, map[string]string{"cart": "1.0.0 attached"}, h.stands())
 
-				h.host.mu.Lock()
-				endCartridge(h.host.cartridges[0].process.cmd.Process)
-				h.host.mu.Unlock()
-				require.Eventually(t, func() bool { return !h.handle.Runs(former) }, 5*pace*time.Second, time.Millisecond)
+				if updated == dir {
+					started++ // by its greeting
+				}
+				require.Eventually(t, func() bool { return timesStarted(dir) == started }, 5*pace*time.Second, time.Millisecond, "the update is being greeted")
+				h.endProcess(former)
 				told := h.answers(former)
 				assert.Equal(t, "CARTRIDGE_UNAVAILABLE", told.ErrorCode())
 				class, unnamed := told.AttributionClass()
 				assert.NoError(t, unnamed)
 				assert.Equal(t, AttributionClassEnvironment, class)
 				assert.Equal(t, "cart 1.0.0 is being replaced by an update. Try again in a moment.", told.ErrorMessage())
-				if updated == dir {
-					started++ // by its greeting
-				}
 				assert.Equal(t, started, timesStarted(dir), "nothing is started under the former's name")
 			})
 		}
@@ -431,9 +429,99 @@ func Test25311_an_installation_that_lands_while_another_greets_waits_for_nothing
 	assert.Equal(t, 2, timesStarted(dir))
 }
 
+// endProcess ends the process of a cartridge, and waits until its host knows.
+func (h *installedHost) endProcess(of CartridgeAddress) {
+	h.t.Helper()
+	h.host.mu.Lock()
+	for _, cartridge := range h.host.cartridges {
+		if cartridge.running() && of.Names(cartridge.installedIdentity) {
+			endCartridge(cartridge.process.cmd.Process)
+		}
+	}
+	h.host.mu.Unlock()
+	require.Eventually(h.t, func() bool { return !h.handle.Runs(of) }, 8*pace*time.Second, time.Millisecond)
+}
+
 // underWay is how many greetings go on.
 func (h *installedHost) underWay() int {
 	h.installed.greeter.mu.Lock()
 	defer h.installed.greeter.mu.Unlock()
 	return len(h.installed.greeter.underWay)
+}
+
+// TEST25316: a cartridge that writes a new file beside itself as it is called is the
+// one it was: several looks find it at the same address, with its one process, and
+// greet nothing. After its process has ended a call starts it again, also while an
+// update is being greeted. A new host on the same data attaches it without a start.
+// Another program put in place under the same record is another cartridge. One that
+// did not greet is not carried over: with other bytes it is tried again.
+func Test25316_a_cartridge_that_writes_beside_itself_later_is_the_one_it_was(t *testing.T) {
+	root, data := t.TempDir(), t.TempDir()
+	h := hostOfInstalled(t, root, OpenPolicy{}, GreetingsKeptIn(data), 10*time.Second)
+	dir := filepath.Join(h.tree, "cart", "1.0.0")
+	h.place("cart", "1.0.0", "calls "+filepath.Join(dir, "calls"))
+	broken := h.place("broken", "1.0.0", "exit 3")
+	h.looks(h.installed.Look)
+	stands := map[string]string{"cart": "1.0.0 attached", "broken": "1.0.0 handshake_failed"}
+	h.comesTo(5*time.Second, stands)
+	address := addressIn(dir)
+	same := func() {
+		t.Helper()
+		for range 3 {
+			h.serves(address)
+			require.NotEqual(t, address.Sha256, hashOf(dir), "it has written")
+			h.looks(h.installed.Look)
+			h.comesTo(time.Second, stands)
+			for _, record := range h.host.Announcement().InstalledCartridges {
+				assert.Equal(t, record.Id == "cart", address.Names(&record), "at the same address")
+			}
+		}
+	}
+	same()
+	assert.Equal(t, 2, timesStarted(dir), "one greeting, one process")
+	h.endProcess(address)
+	same()
+	assert.Equal(t, 3, timesStarted(dir), "a call starts it again")
+
+	require.Equal(t, 1, timesStarted(broken))
+	require.NoError(t, writeLine(filepath.Join(broken, "late")))
+	h.looks(h.installed.Look)
+	require.Eventually(t, func() bool { return timesStarted(broken) == 2 }, 5*pace*time.Second, time.Millisecond, "one that did not greet is tried again")
+
+	update := h.place("cart", "2.0.0", "hang")
+	h.looks(h.installed.Look)
+	require.Eventually(t, func() bool { return timesStarted(update) == 1 }, 5*pace*time.Second, time.Millisecond)
+	h.serves(address)
+	h.endProcess(address)
+	h.serves(address)
+	assert.Equal(t, 4, timesStarted(dir), "its folder holds it, beside an update")
+	require.NoError(t, os.RemoveAll(update))
+	h.looks(h.installed.Look)
+	h.comesTo(time.Second, stands)
+	h.serves(address)
+	assert.Equal(t, 4, timesStarted(dir), "and after the update is gone")
+	h.looks(h.installed.Look)
+	h.installed.Close()
+
+	h = hostOfInstalled(t, root, OpenPolicy{}, GreetingsKeptIn(data), 10*time.Second)
+	h.looks(h.installed.Look)
+	h.comesTo(5*time.Second, stands)
+	assert.Equal(t, 4, timesStarted(dir), "known, and not started")
+	address = addressIn(dir)
+	h.serves(address)
+
+	launcher, err := os.ReadFile(filepath.Join(dir, standInEntry))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, standInEntry), append(launcher, '\n'), 0o755))
+	h.looks(h.installed.Look)
+	require.Eventually(t, func() bool { return timesStarted(dir) == 6 }, 5*pace*time.Second, time.Millisecond, "another program is greeted")
+	h.comesTo(5*time.Second, stands)
+	require.Eventually(t, func() bool {
+		for _, record := range h.host.Announcement().InstalledCartridges {
+			if address.Names(&record) {
+				return false
+			}
+		}
+		return true
+	}, 5*pace*time.Second, time.Millisecond, "and is another")
 }

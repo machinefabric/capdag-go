@@ -162,6 +162,10 @@ type DiscoveredCartridge struct {
 	Error        *CartridgeAttachmentError
 	// standing is where it stands, as the model says it.
 	standing model.Standing
+	// installation is what its folder held when it was decided, and greetedAs what
+	// its greeting is kept under.
+	installation installation
+	greetedAs    greetingKey
 	// filesGone says that its folder holds other files by now, or is gone.
 	filesGone bool
 }
@@ -549,40 +553,49 @@ type scannedCartridge struct {
 	fault     *CartridgeAttachmentError
 	cartridge *CartridgeJson
 	recorded  *BundledCartridge
-	// record is the file its cartridge.json was when it was read.
-	record os.FileInfo
+	// installation is what the folder held when its cartridge.json was read.
+	installation installation
+	// onDisk is the hash its folder had when it was last read. It is another than
+	// found's where the cartridge has written beside itself since it was decided.
+	onDisk string
 }
 
-// installation is one installation of a cartridge: its version folder, and the file
-// its cartridge.json is there, as it was left. An installation that lands in the
-// folder writes another, and is another; what a cartridge writes beside itself
-// changes its bytes, and not which installation it is.
+// installation is one installation of a cartridge: its version folder, and what its
+// cartridge.json and the program it is started as are there, which files they are and
+// as they were left. An installation that lands in the folder writes others, and is
+// another; what a cartridge writes beside itself changes its bytes, and not which
+// installation it is.
 type installation struct {
-	dir    string
-	record os.FileInfo
+	dir             string
+	record, program os.FileInfo
 }
 
-func (s *scannedCartridge) installation() installation {
-	return installation{s.found.VersionDir, s.record}
+// installationOf is the installation a version folder holds now, of a cartridge
+// started as entry. Without its record or its program it is none (is).
+func installationOf(versionDir, entry string) installation {
+	return installation{versionDir, fileAt(filepath.Join(versionDir, "cartridge.json")), fileAt(entry)}
 }
 
-// is reports whether both are the one installation: the same file, untouched, in
+// is reports whether both are the one installation: the same files, untouched, in
 // the same folder.
 func (i installation) is(other installation) bool {
-	return i.dir == other.dir && i.record != nil && other.record != nil && os.SameFile(i.record, other.record) &&
-		i.record.Size() == other.record.Size() && i.record.ModTime().Equal(other.record.ModTime())
+	return i.dir == other.dir && sameFile(i.record, other.record) && sameFile(i.program, other.program)
 }
 
-// recordIn is the file a version folder's cartridge.json is; nil when there is
-// none.
-func recordIn(versionDir string) os.FileInfo {
-	record, err := os.Stat(filepath.Join(versionDir, "cartridge.json"))
+// sameFile reports whether both are the one file, untouched.
+func sameFile(a, b os.FileInfo) bool {
+	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
+// fileAt is the file at a path; nil when there is none.
+func fileAt(path string) os.FileInfo {
+	file, err := os.Stat(path)
 	if err != nil {
 		return nil
 	}
 	// On Windows which file it is is read when it is first compared: that is now.
-	os.SameFile(record, record)
-	return record
+	os.SameFile(file, file)
+	return file
 }
 
 func (f *FoundCartridge) address() CartridgeAddress {
@@ -620,7 +633,7 @@ func discoverWithin(cartridgesRoot string, identity *DiscoveryIdentity, policy D
 			return nil, err
 		}
 		look.readOthers(greetings)
-		look.retainGreetings(greetings)
+		look.retainGreetings(nil, greetings)
 		awaiting := look.awaitGreeting(policy, greetings)
 		ended := make(chan greetingEnd, len(awaiting))
 		greeter.greet(awaiting, func(end greetingEnd) {
@@ -661,8 +674,8 @@ func (l *cartridgeLook) greeted(end greetingEnd) {
 		return
 	}
 	for at := range l.scanned {
-		if l.scanned[at].installation().is(end.installation) {
-			l.scanned[at].found.Sha256 = end.now
+		if l.scanned[at].installation.is(end.installation) {
+			l.scanned[at].found.Sha256, l.scanned[at].onDisk = end.now, end.now
 		}
 	}
 }
@@ -697,7 +710,7 @@ func (g *greeter) greet(awaiting []scannedCartridge, ended func(greetingEnd)) {
 		if g.goesOnLocked(&cartridge) {
 			continue
 		}
-		g.underWay = append(g.underWay, greetingUnderWay{cartridge.installation(), cartridge.greetsAs()})
+		g.underWay = append(g.underWay, greetingUnderWay{cartridge.installation, cartridge.greetsAs()})
 		go func() {
 			g.places <- struct{}{}
 			end := greetCartridge(&cartridge, g.greetings, g.limit)
@@ -712,7 +725,7 @@ func (g *greeter) greet(awaiting []scannedCartridge, ended func(greetingEnd)) {
 // being greeted waits for nothing. Caller holds g.mu.
 func (g *greeter) goesOnLocked(cartridge *scannedCartridge) bool {
 	for _, each := range g.underWay {
-		if each.is(cartridge.installation()) || (each.dir != cartridge.found.VersionDir && each.as == cartridge.greetsAs()) {
+		if each.is(cartridge.installation) || (each.dir != cartridge.found.VersionDir && each.as == cartridge.greetsAs()) {
 			return true
 		}
 	}
@@ -749,6 +762,37 @@ type cartridgeLook struct {
 	read map[string]string
 }
 
+// carryOver has the installations that the host's picture before had, and that had
+// greeted, keep the hash they were decided under, where their folders have other bytes by now: what a
+// cartridge writes beside itself as it serves, a cache or a log, makes no other
+// cartridge of it. What it said is kept for the bytes it has now as well, so that the
+// host knows it when it starts again. A bundled one is no part of this: its hash is
+// the one its build recorded, and it is held to it. One that did not greet is not
+// carried over, and is tried again with its other bytes.
+func (l *cartridgeLook) carryOver(before []DiscoveredCartridge, greetings *Greetings) {
+	for at := range l.scanned {
+		now := &l.scanned[at]
+		if now.fault != nil || now.recorded != nil {
+			continue
+		}
+		for _, was := range before {
+			if !now.installation.is(was.installation) || now.onDisk == was.Sha256 {
+				continue
+			}
+			said := greetings.of(was.greetedAs)
+			if said == nil || said.failed != nil {
+				continue
+			}
+			if as := now.greetsAs(); greetings.of(as) == nil {
+				greetings.keep(as, *said)
+			}
+			now.found.Sha256 = was.Sha256
+		}
+	}
+	// A copy is one of the bytes that the one in its own folder is known by.
+	l.originals = originalsOf(l.scanned)
+}
+
 // readOthers reads the versions that are not taken, when a greeting is kept that may
 // be of one of them. Folders are read here, so no lock is held.
 func (l *cartridgeLook) readOthers(greetings *Greetings) {
@@ -762,10 +806,10 @@ func (l *cartridgeLook) readOthers(greetings *Greetings) {
 	})
 }
 
-// retainGreetings drops the greetings of bytes that no installed version has, once
-// readOthers has found that there may be some, and the look knows what has greeted
-// since it read the folders.
-func (l *cartridgeLook) retainGreetings(greetings *Greetings) {
+// retainGreetings drops the greetings of bytes that no installed version has, and
+// none that stood before, once readOthers has found that there may be some, and the
+// look knows what has greeted since it read the folders.
+func (l *cartridgeLook) retainGreetings(before []DiscoveredCartridge, greetings *Greetings) {
 	if l.otherHashes == nil {
 		return
 	}
@@ -773,16 +817,21 @@ func (l *cartridgeLook) retainGreetings(greetings *Greetings) {
 	for _, hash := range l.otherHashes {
 		installed[hash] = struct{}{}
 	}
+	for _, was := range before {
+		installed[was.Sha256] = struct{}{}
+	}
 	if !greetings.within(installed) {
 		greetings.Retain(installed)
 	}
 }
 
-// installed is the hashes of the versions that are taken.
+// installed is the hashes of the versions that are taken, those they were decided
+// under and those their folders have.
 func (l *cartridgeLook) installed() map[string]struct{} {
 	installed := make(map[string]struct{})
 	for at := range l.scanned {
 		installed[l.scanned[at].found.Sha256] = struct{}{}
+		installed[l.scanned[at].onDisk] = struct{}{}
 	}
 	return installed
 }
@@ -807,7 +856,7 @@ func lookAtCartridges(cartridgesRoot string, identity *DiscoveryIdentity) (*cart
 		hash, err := HashCartridgeDirectory(found.found.VersionDir)
 		switch {
 		case err == nil:
-			found.found.Sha256 = hash
+			found.found.Sha256, found.onDisk = hash, hash
 		case found.fault == nil:
 			fmt.Fprintf(os.Stderr, "cartridge directory cannot be hashed — surfacing as incompatible: %s: %v\n", found.found.VersionDir, err)
 			found.fault = attachmentErrorNow(CartridgeAttachmentErrorKindEntryPointMissing,
@@ -881,13 +930,15 @@ func decideStanding(scanned *scannedCartridge, original string, policy Discovery
 	var entryPoint string
 	var quarantined *string
 	var said *keptGreeting
+	var as greetingKey
 	if scanned.fault == nil {
 		entryPoint = scanned.cartridge.ResolveEntryPoint(found.VersionDir)
 		quarantined = policy.Quarantined(found, entryPoint)
 		if scanned.recorded != nil {
 			said = &keptGreeting{capGroups: scanned.recorded.CapGroups}
 		} else {
-			said = greetings.of(scanned.greetsAs())
+			as = scanned.greetsAs()
+			said = greetings.of(as)
 		}
 	}
 	disabled := policy.Disabled(found)
@@ -917,14 +968,16 @@ func decideStanding(scanned *scannedCartridge, original string, policy Discovery
 	}
 
 	stands := DiscoveredCartridge{
-		Kind:        DiscoveredCartridgeIncompatible,
-		VersionDir:  found.VersionDir,
-		Id:          found.Id,
-		Channel:     found.Channel,
-		RegistryURL: found.RegistryURL,
-		Version:     found.Version,
-		Sha256:      found.Sha256,
-		standing:    decided(model.StandingOf(facts)),
+		Kind:         DiscoveredCartridgeIncompatible,
+		VersionDir:   found.VersionDir,
+		Id:           found.Id,
+		Channel:      found.Channel,
+		RegistryURL:  found.RegistryURL,
+		Version:      found.Version,
+		Sha256:       found.Sha256,
+		installation: scanned.installation,
+		greetedAs:    as,
+		standing:     decided(model.StandingOf(facts)),
 	}
 	switch standing := stands.standing.(type) {
 	case model.StandingAttached:
@@ -1192,7 +1245,7 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 		// folder the cartridge ACTUALLY sits in: its declared registry_url
 		// must be the folder's anchor. A non-null registry_url under dev/, or
 		// another registry's anchor, fails here as misplaced.
-		record := recordIn(versionDir)
+		record := fileAt(filepath.Join(versionDir, "cartridge.json"))
 		cj, err := ReadCartridgeJsonFromDir(versionDir, folder)
 		if err != nil {
 			// A folder mismatch is a bad INSTALL CONTEXT, distinct from an
@@ -1227,10 +1280,10 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 			}
 		}
 		found := scannedCartridge{
-			found:     FoundCartridge{VersionDir: versionDir, Id: cj.Name, Channel: CartridgeChannel(cj.Channel), RegistryURL: cj.RegistryURL, Version: cj.Version},
-			cartridge: cj,
-			recorded:  recorded,
-			record:    record,
+			found:        FoundCartridge{VersionDir: versionDir, Id: cj.Name, Channel: CartridgeChannel(cj.Channel), RegistryURL: cj.RegistryURL, Version: cj.Version},
+			cartridge:    cj,
+			recorded:     recorded,
+			installation: installation{versionDir, record, fileAt(cj.ResolveEntryPoint(versionDir))},
 		}
 		if refused != nil {
 			fmt.Fprintf(os.Stderr, "cartridge refused — surfacing as incompatible: %s %s: %s\n", cj.Name, cj.Version, refused.Message)
@@ -1251,16 +1304,17 @@ func greetCartridge(scanned *scannedCartridge, greetings *Greetings, limit time.
 	found := &scanned.found
 	said := keptGreeting{}
 	var err error
-	said.capGroups, err = probeWithin(scanned.cartridge.ResolveEntryPoint(found.VersionDir), scanned.cartridge.Interpreter, limit)
+	entryPoint := scanned.cartridge.ResolveEntryPoint(found.VersionDir)
+	said.capGroups, err = probeWithin(entryPoint, scanned.cartridge.Interpreter, limit)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to probe cartridge entry point — surfacing as incompatible: %s: %v\n", found.VersionDir, err)
 		said = keptGreeting{failed: attachmentErrorNow(CartridgeAttachmentErrorKindHandshakeFailed, err.Error())}
 	}
-	end := greetingEnd{installation: scanned.installation()}
+	end := greetingEnd{installation: scanned.installation}
 	// The record is looked at after the bytes, so that an installation that lands
 	// while they are read is seen.
 	end.now, err = HashCartridgeDirectory(found.VersionDir)
-	if err != nil || !end.is(installation{found.VersionDir, recordIn(found.VersionDir)}) {
+	if err != nil || !end.is(installationOf(found.VersionDir, entryPoint)) {
 		end.replaced = true
 		return end
 	}

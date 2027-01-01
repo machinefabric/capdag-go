@@ -101,11 +101,12 @@ func (c *InstalledCartridges) handOver(look *cartridgeLook) {
 	if c.closed {
 		return
 	}
-	c.look = look
 	for _, end := range c.endedMeanwhile {
 		look.greeted(end)
 	}
-	look.retainGreetings(c.greetings)
+	look.carryOver(c.picture, c.greetings)
+	c.look = look
+	look.retainGreetings(c.picture, c.greetings)
 	c.settleLocked()
 }
 
@@ -177,13 +178,17 @@ func (l *cartridgeLook) stillCallable(host RosterHost) func(former *DiscoveredCa
 	}
 }
 
-// holds reports whether the folder of a cartridge that stood before holds the same
-// files still. Each folder is read once for a look.
+// holds reports whether the folder of a cartridge that stood before holds it still:
+// the same installation, whatever it has written beside itself, or the same bytes.
+// Each folder is read once for a look.
 func (l *cartridgeLook) holds(former *DiscoveredCartridge) bool {
 	for at := range l.scanned {
 		if l.scanned[at].found.VersionDir == former.VersionDir {
 			return l.scanned[at].found.Sha256 == former.Sha256
 		}
+	}
+	if former.installation.is(installationOf(former.VersionDir, former.EntryPoint)) {
+		return true
 	}
 	if l.read == nil {
 		l.read = make(map[string]string)

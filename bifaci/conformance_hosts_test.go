@@ -486,7 +486,10 @@ func Test25155_discovery_follows_the_model_of_where_a_cartridge_stands(t *testin
 	listings := map[string]Listing{"nobody": Listed(), "listed": Listed(), "not_listed": NotListed("not listed"), "unanswered": NoAnswer("not asked yet")}
 	groups := capGroupsFromUrns(t, []string{rosteredCap})
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "cartridge.json"), []byte("{}"), 0o644))
+	// Its program is there, and cannot be started.
+	for _, file := range []string{"cartridge.json", "no-program"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, file), []byte("{}"), 0o644))
+	}
 	listing := func(name *string) lungo.Option[model.RegistryListing] {
 		switch {
 		case name == nil:
@@ -503,9 +506,9 @@ func Test25155_discovery_follows_the_model_of_where_a_cartridge_stands(t *testin
 		switch r.Kind {
 		case "decide":
 			found := &scannedCartridge{
-				found:     FoundCartridge{VersionDir: dir, Id: "c", Channel: CartridgeChannelRelease, Version: "1.0.0", Sha256: hashOf(dir)},
-				cartridge: &CartridgeJson{Entry: "not-there"},
-				record:    recordIn(dir),
+				found:        FoundCartridge{VersionDir: dir, Id: "c", Channel: CartridgeChannelRelease, Version: "1.0.0", Sha256: hashOf(dir)},
+				cartridge:    &CartridgeJson{Entry: "no-program"},
+				installation: installationOf(dir, filepath.Join(dir, "no-program")),
 			}
 			if r.Faulty {
 				found.fault = attachmentErrorNow(CartridgeAttachmentErrorKindManifestInvalid, "unreadable")
@@ -515,7 +518,7 @@ func Test25155_discovery_follows_the_model_of_where_a_cartridge_stands(t *testin
 			case "greeted":
 				greetings.keep(found.greetsAs(), keptGreeting{capGroups: groups})
 			case "failed":
-				// Nothing is there to start, so it does not greet.
+				// Its program cannot be started, so it does not greet.
 				greetCartridge(found, greetings, time.Second)
 			}
 			stands := decideStanding(found, "", statedPolicy{r.Copy, r.Quarantined, r.Disabled, listings[r.Voucher]}, greetings)
