@@ -1593,10 +1593,10 @@ func anyRecordHasID(records []InstalledCartridgeRecord, id string) bool {
 	return false
 }
 
-// TEST7089: A cartridge whose HELLO permanently failed stays IN the
-// inventory advertisement carrying a handshake_failed attachment error and
-// no cap groups — failure is named, never silently absent; a
-// roster-retired cartridge disappears entirely.
+// TEST7089: A cartridge that did not greet stays IN the inventory
+// advertisement carrying a handshake_failed attachment error and no cap
+// groups, refused until its host looks again — failure is named, never
+// silently absent; a roster-retired cartridge disappears entirely.
 func Test7089_hello_failed_stays_in_inventory_with_error(t *testing.T) {
 	host := newTestHost()
 	registerTempCartridge(t, host, "stalecart", standard.CapIdentity)
@@ -1617,7 +1617,7 @@ func Test7089_hello_failed_stays_in_inventory_with_error(t *testing.T) {
 	host.mu.Unlock()
 	require.Len(t, records, 1, "a hello-failed cartridge must remain in the inventory (never silent)")
 	assert.Equal(t, "stalecart", records[0].Id)
-	assert.Empty(t, records[0].CapGroups, "failed ⇒ never routable")
+	assert.Empty(t, records[0].CapGroups, "refused ⇒ not routable")
 	assert.Equal(t, []string{standard.CapIdentity}, records[0].DeclaredCaps, "what it could do is still named")
 	require.NotNil(t, records[0].AttachmentError, "failure must be named on the record")
 	assert.Equal(t, CartridgeAttachmentErrorKindHandshakeFailed, records[0].AttachmentError.Kind,
@@ -1881,7 +1881,7 @@ func Test662_rebuild_capabilities_includes_non_running_cartridges(t *testing.T) 
 
 // TEST663: a cartridge that could not be started has no caps to route to, until
 // its host looks again
-func Test663_hello_failed_cartridge_removed_from_capabilities(t *testing.T) {
+func Test663_a_cartridge_that_failed_to_start_advertises_nothing(t *testing.T) {
 	host := newTestHost()
 	registerTempCartridge(t, host, "brokencartridge",
 		standard.CapIdentity,
