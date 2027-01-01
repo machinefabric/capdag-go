@@ -301,17 +301,12 @@ func (c *ManagedCartridge) installedCartridgeRecord() *InstalledCartridgeRecord 
 	return c.installedIdentity
 }
 
-// namedRefusal is what a call addressed to this cartridge, which is refused, is
-// told. One that did not greet, or that cannot be started at all, is
+// refusalSaid is what a call addressed to a cartridge refused for why is told.
+// One that did not greet, or that cannot be started at all, is
 // CARTRIDGE_UNAVAILABLE; one the host refused — a twin of another artifact of
 // its identity, a failed identity check, a disabled, misplaced or changed
-// install — is CARTRIDGE_REFUSED. Either way with the refusal's words. Mirrors
-// the reference ManagedCartridge::named_refusal.
-func (c *ManagedCartridge) namedRefusal() (code, message string) {
-	if c.installedIdentity == nil || c.installedIdentity.AttachmentError == nil {
-		panic(fmt.Sprintf("BUG: the cartridge at '%s' is refused, and no reason was recorded", c.path))
-	}
-	why := c.installedIdentity.AttachmentError
+// install — is CARTRIDGE_REFUSED. Either way with the refusal's words.
+func refusalSaid(why *CartridgeAttachmentError) (code, message string) {
 	switch why.Kind {
 	case CartridgeAttachmentErrorKindHandshakeFailed, CartridgeAttachmentErrorKindManifestInvalid,
 		CartridgeAttachmentErrorKindIncompatible, CartridgeAttachmentErrorKindEntryPointMissing:
@@ -1409,6 +1404,34 @@ func (h *CartridgeHost) syncRoster(roster Roster, out *relayOutbound) {
 	h.rebuildCapabilitiesLocked(out)
 }
 
+// calledLocked is the cartridge a call naming target is for: the attached one,
+// which a refused or retired artifact of the same identity does not shut out;
+// else one that is refused, else one that is retired, for what the call is told
+// (unusable). Two artifacts of one identity are never both attached. -1 when the
+// host holds none. Caller holds h.mu.
+func (h *CartridgeHost) calledLocked(target CartridgeAddress) int {
+	refused, retired := -1, -1
+	for idx, c := range h.cartridges {
+		if c.installedIdentity == nil || !target.Names(c.installedIdentity) {
+			continue
+		}
+		switch {
+		case c.attached():
+			return idx
+		case !c.retired():
+			if refused < 0 {
+				refused = idx
+			}
+		case retired < 0:
+			retired = idx
+		}
+	}
+	if refused >= 0 {
+		return refused
+	}
+	return retired
+}
+
 // handleRelayFrame routes an incoming frame from the relay to the
 // correct cartridge. Mirrors the Rust `handle_relay_frame` design
 // in capdag/src/bifaci/host_runtime.rs.
@@ -1475,16 +1498,7 @@ func (h *CartridgeHost) handleRelayFrame(frame *Frame, relayWriter *relayOutboun
 			return nil
 		}
 
-		// What a call naming a cartridge that cannot serve it is told
-		// (namedRefusal). Two artifacts of one identity are both refused
-		// (Duplicate), so a name matches one cartridge at most.
-		cartridgeIdx := -1
-		for idx, c := range h.cartridges {
-			if !c.retired() && c.installedIdentity != nil && target.Names(c.installedIdentity) {
-				cartridgeIdx = idx
-				break
-			}
-		}
+		cartridgeIdx := h.calledLocked(target)
 		refuse := func(code, message string) error {
 			errFrame := NewErr(frame.Id, code, AttributionClassEnvironment, message, nil)
 			errFrame.RoutingId = frame.RoutingId
@@ -1494,11 +1508,18 @@ func (h *CartridgeHost) handleRelayFrame(frame *Frame, relayWriter *relayOutboun
 			return nil
 		}
 		if cartridgeIdx < 0 {
+			// One the last roster refuses, and that was never taken up, is
+			// told why as well.
+			for i := range h.refused {
+				if target.Names(&h.refused[i]) {
+					return refuse(refusalSaid(h.refused[i].AttachmentError))
+				}
+			}
 			return refuse("CARTRIDGE_NOT_FOUND", fmt.Sprintf("Cartridge '%s' not found on this host", target))
 		}
 		act := h.hostedOnLocked(cartridgeIdx, model.HostedEventCall{}, relayWriter)
 		if _, refused := act.(model.HostedActRefuseCall); refused {
-			return refuse(h.cartridges[cartridgeIdx].namedRefusal())
+			return refuse(h.cartridges[cartridgeIdx].unusable())
 		}
 		if _, starts := act.(model.HostedActStart); starts {
 			h.beginStartLocked(cartridgeIdx)

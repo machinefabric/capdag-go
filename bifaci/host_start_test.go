@@ -283,12 +283,16 @@ func Test25160_the_same_version_with_other_bytes_is_another_cartridge(t *testing
 }
 
 // TEST25161: the rest of the frames of a call the host refused are stragglers
-// of a call that has ended, never counted as lost.
+// of a call that has ended, never counted as lost. One the host refused without
+// ever taking it up tells why as well.
 func Test25161_the_frames_of_a_refused_call_are_not_counted_as_lost(t *testing.T) {
 	host, spec, out := rosterFixture(t)
-	host.syncRoster(Roster{Refused: []InstalledCartridgeRecord{refusedAs(spec, CartridgeAttachmentErrorKindNotListed)}}, out)
-	elsewhere := CartridgeAddressOf(host.cartridges[0].installedIdentity)
-	for _, target := range []CartridgeAddress{elsewhere, {Id: "nobody", Channel: CartridgeChannelRelease, Version: "1.0.0", Sha256: "aa"}} {
+	never := spec
+	never.Id, never.VersionDir = "never", "/never"
+	host.syncRoster(Roster{Refused: []InstalledCartridgeRecord{
+		refusedAs(spec, CartridgeAttachmentErrorKindNotListed), refusedAs(never, CartridgeAttachmentErrorKindManifestInvalid),
+	}}, out)
+	for _, target := range []CartridgeAddress{spec.Address(), never.Address(), {Id: "nobody", Channel: CartridgeChannelRelease, Version: "1.0.0", Sha256: "aa"}} {
 		rid, xid := NewMessageIdRandom(), NewMessageIdFromUint(9)
 		frames := identityProbeFrames(rid, xid)
 		target.Stamp(frames[0])
@@ -297,9 +301,15 @@ func Test25161_the_frames_of_a_refused_call_are_not_counted_as_lost(t *testing.T
 		}
 	}
 	_, errs := lastAnnounced(t, out)
-	assert.Len(t, errs, 2)
+	var told []string
+	for _, err := range errs {
+		told = append(told, err.ErrorCode()+" "+err.ErrorMessage())
+	}
+	require.Len(t, told, 3)
+	assert.Equal(t, []string{"CARTRIDGE_REFUSED refused as not_listed", "CARTRIDGE_UNAVAILABLE refused as manifest_invalid"}, told[:2])
+	assert.Contains(t, told[2], "CARTRIDGE_NOT_FOUND")
 	assert.Zero(t, host.ProtocolStats().Drops.Total)
-	assert.Equal(t, uint64(8), host.ProtocolStats().Stragglers.Total, "four frames of each")
+	assert.Equal(t, uint64(12), host.ProtocolStats().Stragglers.Total, "four frames of each")
 }
 
 // TEST25162: a call kept for its cartridge's start is cancelled: it ends with
@@ -624,4 +634,47 @@ func Test25168_a_cartridge_runs_under_the_interpreter_its_install_recorded(t *te
 	}
 	answers()
 	assert.Equal(t, [2]int{2, 2}, started(), "and it is started under the new one")
+}
+
+// TEST25169: the calls a running cartridge serves, and those it had made, end
+// CARTRIDGE_RETIRED when its host stops it because it may no longer be used: one
+// disabled at once, one refused otherwise or gone when its time to finish is
+// over.
+func Test25169_the_calls_of_a_cartridge_its_host_stops_end_as_retired(t *testing.T) {
+	for why, next := range map[string]func(spec RegisteredDirSpec) Roster{
+		"refused as disabled": func(spec RegisteredDirSpec) Roster {
+			return Roster{Refused: []InstalledCartridgeRecord{refusedAs(spec, CartridgeAttachmentErrorKindDisabled)}}
+		},
+		"refused as not_listed": func(spec RegisteredDirSpec) Roster {
+			return Roster{Refused: []InstalledCartridgeRecord{refusedAs(spec, CartridgeAttachmentErrorKindNotListed)}}
+		},
+		"no longer in the host's desired roster": func(RegisteredDirSpec) Roster { return Roster{} },
+	} {
+		host, spec, out := rosterFixture(t)
+		served := callTo(t, host, 0, out)
+		made := NewReq(NewMessageIdRandom(), "cap:peer", nil, "text/plain")
+		host.handleCartridgeFrame(0, made, out)
+		drainFrames(out)
+
+		host.syncRoster(next(spec), out)
+		_, errs := lastAnnounced(t, out)
+		if why != "refused as disabled" {
+			assert.Empty(t, errs, "%s: it is given time to finish", why)
+			host.mu.Lock()
+			host.expireDrainsLocked(time.Now().Add(retireDrainTimeout), out)
+			host.mu.Unlock()
+			_, errs = lastAnnounced(t, out)
+		}
+		assert.False(t, host.cartridges[0].running(), why)
+		ended := make(map[string]string)
+		for _, err := range errs {
+			ended[err.Id.ToString()] = err.ErrorCode()
+			class, unnamed := err.AttributionClass()
+			assert.NoError(t, unnamed)
+			assert.Equal(t, AttributionClassEnvironment, class, why)
+			assert.Contains(t, err.ErrorMessage(), why)
+			assert.Contains(t, err.ErrorMessage(), spec.EntryPoint)
+		}
+		assert.Equal(t, map[string]string{served.Id.ToString(): "CARTRIDGE_RETIRED", made.Id.ToString(): "CARTRIDGE_RETIRED"}, ended, why)
+	}
 }

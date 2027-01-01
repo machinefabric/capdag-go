@@ -1320,7 +1320,7 @@ func Test7423_a_host_refuses_a_call_addressed_to_no_cartridge_it_carries(t *test
 // Duplicate, naming the identity and where each is, and neither's caps are
 // advertised. A call addressed to that identity is refused CARTRIDGE_REFUSED
 // with those words and reaches neither. When one of them leaves, the other is
-// attached again.
+// attached again, and where one is refused the other is called.
 func Test7425_two_artifacts_of_one_identity_on_a_host_are_both_left_unattached(t *testing.T) {
 	root := t.TempDir()
 	first, second, other := filepath.Join(root, "first"), filepath.Join(root, "second"), filepath.Join(root, "other")
@@ -1427,6 +1427,20 @@ func Test7425_two_artifacts_of_one_identity_on_a_host_are_both_left_unattached(t
 	require.Len(t, twins, 1)
 	assert.Nil(t, twins[0].AttachmentError, "the one left is attached")
 	assert.NotEmpty(t, twins[0].CapGroups, "and advertises its caps")
+
+	// One is refused and the other sound: a call reaches the sound one.
+	driven, copied, out := rosterFixture(t)
+	sound := copied
+	sound.VersionDir = "/sound"
+	driven.syncRoster(Roster{
+		Attached: []RegisteredDirSpec{sound},
+		Refused:  []InstalledCartridgeRecord{refusedAs(copied, CartridgeAttachmentErrorKindDuplicate)},
+	}, out)
+	drainFrames(out)
+	callTo(t, driven, 1, out)
+	_, errs := lastAnnounced(t, out)
+	assert.Empty(t, errs)
+	assert.True(t, driven.cartridges[1].starting(), "a refused one shuts out no sound one of its identity")
 }
 
 // TEST424: Concurrent requests to the same cartridge are handled independently

@@ -374,9 +374,8 @@ func (h *CartridgeHost) hostedOnLocked(idx int, event model.HostedEvent, out *re
 	c.hosted = turn.Next
 	switch turn.Act.(type) {
 	case model.HostedActStop:
-		code, message := c.unusable(idx)
 		h.loseProcessLocked(idx)
-		h.endCallsLocked(idx, code, AttributionClassEnvironment, message, out)
+		h.endCallsLocked(idx, "CARTRIDGE_RETIRED", AttributionClassEnvironment, c.stopped(), out)
 	case model.HostedActDrain:
 		if c.drainingSince == nil {
 			now := time.Now()
@@ -389,12 +388,30 @@ func (h *CartridgeHost) hostedOnLocked(idx int, event model.HostedEvent, out *re
 	return turn.Act
 }
 
-// unusable is what a call is told of a cartridge that may not be used.
-func (c *ManagedCartridge) unusable(idx int) (code, message string) {
+// unusable is what a call addressed to this cartridge, or kept for its start, is
+// told when it may not be used: why it is refused, or that it is gone.
+func (c *ManagedCartridge) unusable() (code, message string) {
 	if c.retired() {
-		return "CARTRIDGE_RETIRED", fmt.Sprintf("cartridge %d retired: it is no longer in the host's desired roster", idx)
+		return "CARTRIDGE_RETIRED", fmt.Sprintf("Cartridge '%s' is no longer among what its host holds", c.path)
 	}
-	return c.namedRefusal()
+	return refusalSaid(c.refusal())
+}
+
+// refusal is why this cartridge, which is refused, is.
+func (c *ManagedCartridge) refusal() *CartridgeAttachmentError {
+	if c.installedIdentity == nil || c.installedIdentity.AttachmentError == nil {
+		panic(fmt.Sprintf("BUG: the cartridge at '%s' is refused, and no reason was recorded", c.path))
+	}
+	return c.installedIdentity.AttachmentError
+}
+
+// stopped is what the calls of this cartridge are told when its host stops its
+// process, because it may no longer be used.
+func (c *ManagedCartridge) stopped() string {
+	if c.retired() {
+		return fmt.Sprintf("Cartridge %s retired: it is no longer in the host's desired roster.", c.path)
+	}
+	return fmt.Sprintf("Cartridge %s was stopped: %s", c.path, c.refusal().Message)
 }
 
 // beginStartLocked starts the cartridge's process beside the loop, which hears
@@ -463,7 +480,7 @@ func (h *CartridgeHost) startEndedLocked(idx int, outcome *startOutcome, out *re
 // has the reason with the cartridge. Caller holds h.mu.
 func (h *CartridgeHost) refuseKeptLocked(idx int, out *relayOutbound) {
 	h.rebuildCapabilitiesLocked(out)
-	code, message := h.cartridges[idx].unusable(idx)
+	code, message := h.cartridges[idx].unusable()
 	h.endCallsLocked(idx, code, AttributionClassEnvironment, message, out)
 }
 

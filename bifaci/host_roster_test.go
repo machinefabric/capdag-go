@@ -258,7 +258,7 @@ func Test1945_roster_retire_drains_a_busy_cartridge_before_killing_it(t *testing
 	_, errs = lastAnnounced(t, out)
 	require.Len(t, errs, 1, "it takes no new call")
 	assert.True(t, errs[0].Id.Equals(late.Id))
-	assert.Equal(t, "CARTRIDGE_NOT_FOUND", errs[0].ErrorCode())
+	assert.Equal(t, "CARTRIDGE_RETIRED", errs[0].ErrorCode())
 
 	endCall(host, 0, first, out)
 	assert.True(t, host.cartridges[0].running(), "one call is still served")
