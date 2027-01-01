@@ -494,13 +494,11 @@ func (h *InProcessCartridgeHost) BuildManifest() []byte {
 			MemoryRSSMB:        0,
 			RestartCount:       0,
 		},
-		// In-process cartridges have no on-disk presence to inspect and no
-		// registry to verify against — the embedder constructed them directly.
-		// They are operational from the moment the host advertises them.
-		Lifecycle: CartridgeLifecycleOperational,
 	}
 
 	payload := RelayNotifyCapabilitiesPayload{
+		// Its handlers are all there is, and were given to it.
+		Discovered:          true,
 		InstalledCartridges: []InstalledCartridgeRecord{cartridge},
 	}
 	out, err := json.Marshal(payload)

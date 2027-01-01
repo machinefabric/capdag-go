@@ -95,19 +95,20 @@ func Test1871_sync_roster_adds_and_removes_registered_dir_live(t *testing.T) {
 		initial := readNotifyIDs(t, r)
 
 		// Add the cartridge live.
-		_ = handle.SyncRoster([]RegisteredDirSpec{{
+		handle.SyncRoster(Roster{Attached: []RegisteredDirSpec{{
 			EntryPoint:  entry,
 			VersionDir:  dir,
+			Sha256:      hashOf(dir),
 			Id:          "latejoiner",
 			Channel:     CartridgeChannelRelease,
 			RegistryURL: nil,
 			Version:     "1.0.0",
 			CapGroups:   capGroupsFromUrns(t, []string{`cap:in="media:void";late;out="media:void"`}),
-		}})
+		}}})
 		afterAdd := readNotifyIDs(t, r)
 
 		// Remove it again (empty roster).
-		_ = handle.SyncRoster([]RegisteredDirSpec{})
+		handle.SyncRoster(Roster{})
 		afterRemove := readNotifyIDs(t, r)
 
 		// Drop the relay so the host's Run loop exits.
@@ -132,131 +133,164 @@ func Test1871_sync_roster_adds_and_removes_registered_dir_live(t *testing.T) {
 		"an empty SyncRoster must retire the cartridge; got %v", res.afterRemove)
 }
 
-// retireFixture builds a registered-dir cartridge, marked running, for
-// roster-retire tests. Mirrors the reference test helper.
-func retireFixture(t *testing.T) (*CartridgeHost, string, string) {
+// rosterFixture is a host holding one cartridge registered from a directory,
+// whose process runs, and the spec it was registered with.
+func rosterFixture(t *testing.T) (*CartridgeHost, RegisteredDirSpec, *relayOutbound) {
 	t.Helper()
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(
-		filepath.Join(dir, "cartridge.json"),
-		[]byte(`{"name":"retiring","version":"1.0.0","channel":"release","registry_url":null,"entry":"bin","installed_at":"2026-01-01T00:00:00Z","installed_from":"dev"}`),
-		0o644,
-	))
 	entry := filepath.Join(dir, "bin")
 	require.NoError(t, os.WriteFile(entry, []byte("#!/bin/sh\n"), 0o755))
-
+	spec := RegisteredDirSpec{
+		EntryPoint: entry,
+		VersionDir: dir,
+		Id:         "rostered",
+		Channel:    CartridgeChannelRelease,
+		Version:    "1.0.0",
+		Sha256:     hashOf(dir),
+		CapGroups:  capGroupsFromUrns(t, []string{rosteredCap}),
+	}
 	host := newTestHost()
-	host.RegisterCartridgeDir(RegisteredDirSpec{
-		EntryPoint:  entry,
-		VersionDir:  dir,
-		Id:          "retiring",
-		Channel:     CartridgeChannelRelease,
-		RegistryURL: nil,
-		Version:     "1.0.0",
-		CapGroups:   capGroupsFromUrns(t, []string{`cap:in="media:void";out="media:void";retiring`}),
-	})
-	// Pretend it started: retirement only has to make a decision about a LIVE
-	// process.
-	host.cartridges[0].running = true
-	return host, dir, entry
+	host.startCartridge = neverStarts
+	host.RegisterCartridgeDir(spec)
+	out := &relayOutbound{ch: make(chan *Frame, 64)}
+	first := callTo(t, host, 0, out)
+	require.Empty(t, startedRunning(host, 0, out))
+	endCall(host, 0, first, out)
+	drainFrames(out)
+	return host, spec, out
 }
 
-// TEST1945: a roster retire DRAINS a busy cartridge instead of killing it.
+const rosteredCap = `cap:in="media:void";out="media:void";rostered`
+
+// neverStarts is a start that is still under way: a test says itself what a
+// start came to (startedRunning, or startEndedLocked with its own outcome).
+func neverStarts(startSpec, *cartridgeStart) startOutcome { select {} }
+
+// callTo makes a call to the cartridge at idx, as a switch does: its REQ,
+// addressed, and the end of its body.
+func callTo(t *testing.T, h *CartridgeHost, idx int, out *relayOutbound) *Frame {
+	t.Helper()
+	req := NewReq(NewMessageIdRandom(), rosteredCap, []byte{}, "text/plain")
+	xid := NewMessageIdFromUint(uint64(len(h.incomingRxids)) + 1)
+	req.RoutingId = &xid
+	CartridgeAddressOf(h.cartridges[idx].installedIdentity).Stamp(req)
+	require.NoError(t, h.handleRelayFrame(req, out))
+	end := NewEnd(req.Id, nil)
+	end.RoutingId = &xid
+	require.NoError(t, h.handleRelayFrame(end, out))
+	return req
+}
+
+// endCall is the cartridge at idx ending its answer to req.
+func endCall(h *CartridgeHost, idx int, req *Frame, out *relayOutbound) {
+	end := NewEnd(req.Id, nil)
+	end.RoutingId = req.RoutingId
+	h.handleCartridgeFrame(idx, end, out)
+}
+
+// startedRunning is the start of the cartridge at idx having ended with a
+// process that runs; it gives the frames the process was sent.
+func startedRunning(h *CartridgeHost, idx int, out *relayOutbound) []*Frame {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c := h.cartridges[idx]
+	h.startEndedLocked(idx, &startOutcome{start: c.start, process: &cartridgeProcess{
+		path: c.path, limits: DefaultLimits(), poolStates: make(PoolStates), capGroups: c.capGroups,
+	}}, out)
+	return nil
+}
+
+// drainFrames takes what the host has sent its relay.
+func drainFrames(out *relayOutbound) []*Frame {
+	var frames []*Frame
+	for len(out.ch) > 0 {
+		frames = append(frames, <-out.ch)
+	}
+	return frames
+}
+
+// lastAnnounced is the last thing the host announced, and the ERRs it answered
+// with, of everything it has sent.
+func lastAnnounced(t *testing.T, out *relayOutbound) (*RelayNotifyCapabilitiesPayload, []*Frame) {
+	t.Helper()
+	var said *RelayNotifyCapabilitiesPayload
+	var errs []*Frame
+	for _, frame := range drainFrames(out) {
+		switch frame.FrameType {
+		case FrameTypeRelayNotify:
+			manifest, err := frame.RelayNotifyManifest()
+			require.NoError(t, err)
+			said, err = parseRelayNotifyPayload(manifest)
+			require.NoError(t, err)
+		case FrameTypeErr:
+			errs = append(errs, frame)
+		}
+	}
+	return said, errs
+}
+
+// refusedAs is spec's record in a roster that refuses it as kind.
+func refusedAs(spec RegisteredDirSpec, kind CartridgeAttachmentErrorKind) InstalledCartridgeRecord {
+	return InstalledCartridgeRecord{
+		RegistryURL: spec.RegistryURL, Id: spec.Id, Channel: string(spec.Channel), Version: spec.Version, Sha256: spec.Sha256,
+		AttachmentError: (&Refusal{Kind: kind, Message: "refused as " + string(kind)}).At(0),
+	}
+}
+
+// TEST1945: a roster that no longer holds a busy cartridge lets it finish: it
+// leaves the announcement and takes no new call at once, its process is not
+// killed, and it is stopped when the last call it serves has ended.
 //
 // The incident this pins: a transient registry outage shrank the roster and the
 // host killed three cartridges outright, ERRing every request they were
-// serving. Retirement means "no NEW work" — the process must survive until the
-// requests it is already handling terminate.
+// serving.
 func Test1945_roster_retire_drains_a_busy_cartridge_before_killing_it(t *testing.T) {
-	host, _, _ := retireFixture(t)
-	out := &relayOutbound{ch: make(chan *Frame, 64)}
+	host, _, out := rosterFixture(t)
+	first, second := callTo(t, host, 0, out), callTo(t, host, 0, out)
 
-	// One request in flight on this cartridge.
-	host.incomingRxids[rxidKey{xid: "x1", rid: "r1"}] = incomingRoute{
-		cartridgeIdx: 0,
-		xid:          NewMessageIdFromUint(1),
-		rid:          NewMessageIdFromUint(2),
-	}
+	host.syncRoster(Roster{}, out)
+	said, errs := lastAnnounced(t, out)
+	assert.Empty(t, said.InstalledCartridges, "a retired cartridge leaves the announcement at once")
+	assert.Empty(t, errs, "and the calls it serves go on")
+	assert.True(t, host.cartridges[0].running())
 
-	host.syncRegisteredRoster([]RegisteredDirSpec{}, out)
+	late := callTo(t, host, 0, out)
+	_, errs = lastAnnounced(t, out)
+	require.Len(t, errs, 1, "it takes no new call")
+	assert.True(t, errs[0].Id.Equals(late.Id))
+	assert.Equal(t, "CARTRIDGE_NOT_FOUND", errs[0].ErrorCode())
 
-	assert.True(t, host.cartridges[0].removed && host.cartridges[0].helloFailed,
-		"a retired cartridge must leave the cap table and inventory immediately")
-	assert.NotNil(t, host.cartridges[0].retiringSince,
-		"a busy retired cartridge must be marked draining")
-	assert.True(t, host.cartridges[0].running,
-		"a cartridge mid-request must not be killed by a roster change")
-
-	// Still busy → still alive.
-	host.mu.Lock()
-	host.reapDrainedCartridgesLocked()
-	host.mu.Unlock()
-	assert.True(t, host.cartridges[0].running)
-
-	// The request terminates; the next reap collects it.
-	delete(host.incomingRxids, rxidKey{xid: "x1", rid: "r1"})
-	host.mu.Lock()
-	host.reapDrainedCartridgesLocked()
-	host.mu.Unlock()
-	assert.False(t, host.cartridges[0].running,
-		"a drained cartridge must be shut down once its last request ends")
-	assert.Nil(t, host.cartridges[0].retiringSince)
+	endCall(host, 0, first, out)
+	assert.True(t, host.cartridges[0].running(), "one call is still served")
+	endCall(host, 0, second, out)
+	assert.False(t, host.cartridges[0].running(), "it is stopped when its last call has ended")
+	assert.Nil(t, host.cartridges[0].process)
+	_, errs = lastAnnounced(t, out)
+	assert.Empty(t, errs)
 }
 
-// TEST1946: an IDLE cartridge is retired immediately (no reason to keep a
-// process nothing routes to).
+// TEST1946: an idle cartridge the roster no longer holds is stopped at once.
 func Test1946_roster_retire_kills_an_idle_cartridge_as_retired(t *testing.T) {
-	host, _, _ := retireFixture(t)
-	out := &relayOutbound{ch: make(chan *Frame, 64)}
-
-	host.syncRegisteredRoster([]RegisteredDirSpec{}, out)
-
-	assert.Nil(t, host.cartridges[0].retiringSince)
-	assert.False(t, host.cartridges[0].running)
-	assert.True(t, host.cartridges[0].removed)
+	host, _, out := rosterFixture(t)
+	host.syncRoster(Roster{}, out)
+	assert.False(t, host.cartridges[0].running())
+	assert.True(t, host.cartridges[0].retired())
 }
 
-// TEST1947: a roster that flaps — retire then restore the same identity — keeps
-// the SAME live process. This is the incident's shape end to end: the registry
-// became unreachable, the roster shrank, and 26 seconds later it came back.
-// Nothing about that sequence should cost a running cartridge, its warm model,
-// or the work queued on it.
+// TEST1947: a roster that flaps — retire, then restore the same identity — keeps
+// the same live process, with its warm model and the work queued on it.
 func Test1947_roster_flap_cancels_retirement_instead_of_respawning(t *testing.T) {
-	host, dir, entry := retireFixture(t)
-	out := &relayOutbound{ch: make(chan *Frame, 64)}
-	spec := RegisteredDirSpec{
-		EntryPoint:  entry,
-		VersionDir:  dir,
-		Id:          "retiring",
-		Channel:     CartridgeChannelRelease,
-		RegistryURL: nil,
-		Version:     "1.0.0",
-		CapGroups:   capGroupsFromUrns(t, []string{`cap:in="media:void";out="media:void";retiring`}),
-	}
+	host, spec, out := rosterFixture(t)
+	busy := callTo(t, host, 0, out)
+	process := host.cartridges[0].process
+	host.syncRoster(Roster{}, out)
+	require.NotNil(t, host.cartridges[0].drainingSince)
 
-	// Busy, so the outage puts it into a drain rather than killing it.
-	host.incomingRxids[rxidKey{xid: "x1", rid: "r1"}] = incomingRoute{
-		cartridgeIdx: 0,
-		xid:          NewMessageIdFromUint(1),
-		rid:          NewMessageIdFromUint(2),
-	}
-	host.syncRegisteredRoster([]RegisteredDirSpec{}, out)
-	require.NotNil(t, host.cartridges[0].retiringSince)
-
-	// The registry answers again and the roster is restored.
-	host.syncRegisteredRoster([]RegisteredDirSpec{spec}, out)
-
-	assert.Len(t, host.cartridges, 1,
-		"the restored identity must reuse the draining process, not spawn a second one")
-	assert.Nil(t, host.cartridges[0].retiringSince)
-	assert.False(t, host.cartridges[0].removed)
-	assert.False(t, host.cartridges[0].helloFailed)
-	assert.True(t, host.cartridges[0].running, "the process must never have been killed")
-
-	// And it is not reaped afterwards.
-	delete(host.incomingRxids, rxidKey{xid: "x1", rid: "r1"})
-	host.mu.Lock()
-	host.reapDrainedCartridgesLocked()
-	host.mu.Unlock()
-	assert.True(t, host.cartridges[0].running)
+	host.syncRoster(Roster{Attached: []RegisteredDirSpec{spec}}, out)
+	require.Len(t, host.cartridges, 1, "the restored identity is the cartridge it was")
+	assert.True(t, host.cartridges[0].attached())
+	assert.Nil(t, host.cartridges[0].drainingSince)
+	endCall(host, 0, busy, out)
+	assert.True(t, host.cartridges[0].running(), "and it is not stopped when its call ends")
+	assert.Same(t, process, host.cartridges[0].process)
 }

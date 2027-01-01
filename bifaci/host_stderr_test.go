@@ -28,6 +28,9 @@ func TestMain(m *testing.M) {
 	if role := os.Getenv(lifecycleRoleEnv); role != "" {
 		os.Exit(playLifecycleRole(role))
 	}
+	if how := os.Getenv(standInEnv); how != "" {
+		os.Exit(playStandIn(how))
+	}
 	if os.Getenv(dyingCartridgeEnv) != "" {
 		os.Exit(runDyingCartridge())
 	}

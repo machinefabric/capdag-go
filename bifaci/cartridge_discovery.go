@@ -2,9 +2,10 @@ package bifaci
 
 // Shared cartridge discovery.
 //
-// The on-disk scan + identity validation + HELLO probe that classifies each
-// installed cartridge version directory as attachable (Directory) or
-// Incompatible. A bundled cartridge is not probed: its build's signed bundle
+// The on-disk scan, the identity checks, what the host's policy says
+// (DiscoveryPolicy) and the HELLO probe, that classify each installed cartridge
+// version directory as attachable (Directory) or Incompatible. Only a cartridge
+// that nothing refuses or holds back is started. A bundled cartridge is not probed: its build's signed bundle
 // manifest records what the probe would learn, and its bytes are held to that
 // manifest when a host starts it. This is the single source of truth used by
 // BOTH the engine
@@ -29,6 +30,7 @@ import (
 	"time"
 
 	model "github.com/machinefabric/capdag-go/formal"
+	lungo "github.com/machinefabric/lungo-go"
 )
 
 // ProbeStderrTail is how much of what a probed cartridge writes on stderr is
@@ -132,15 +134,145 @@ type DiscoveredCartridge struct {
 	RegistryURL *string
 	Version     string
 	CapGroups   []CapGroup
-	// BundleSHA256 is, for a bundled Directory cartridge, the directory hash
-	// its build's signed bundle manifest records; nil for an installed or dev
-	// one, and for an Incompatible one.
-	//
-	// Discovery does not hash a bundled cartridge. A host holds its directory
-	// to this value each time it starts the cartridge (VerifyBundledContent),
-	// and refuses to start one that was changed.
-	BundleSHA256 *string
+	// Sha256 is the SHA-256 of its directory, part of its identity; empty when
+	// the directory cannot be read. Of a bundled cartridge, the one its build's
+	// signed bundle manifest records: discovery reads none of its bytes.
+	Sha256 string
+	// Bundled says that a Directory cartridge is a bundled one: a host holds
+	// its directory to Sha256 each time it starts the cartridge
+	// (VerifyBundledContent), and refuses to start one that was changed.
+	Bundled bool
+	// DeclaredCaps are the caps the host knows an Incompatible cartridge
+	// declares: those it said when these same bytes last greeted this host, or
+	// its build's record of them. Nothing is routed by them; they name the
+	// cartridge that would have served.
+	DeclaredCaps []string
 	Error        *CartridgeAttachmentError
+}
+
+// FoundCartridge is an installed cartridge, as a policy is asked about it.
+type FoundCartridge struct {
+	VersionDir string
+	Id         string
+	Channel    CartridgeChannel
+	// RegistryURL is nil for a dev cartridge, and for one whose registry
+	// cannot be told.
+	RegistryURL *string
+	Version     string
+	// Sha256 is the SHA-256 of its directory; empty when the directory cannot
+	// be read.
+	Sha256 string
+	// ArrivedUnixSeconds is when its version directory came to be as it is on
+	// this machine, by the file system and not by what the package says; nil
+	// when the file system does not tell. What a registry said before then says
+	// nothing of it (NotListed).
+	ArrivedUnixSeconds *int64
+}
+
+// Listing is what a cartridge's registry has said of it.
+type Listing struct {
+	kind    listingKind
+	message string
+}
+
+type listingKind int
+
+const (
+	listingNoAnswer listingKind = iota
+	listingListed
+	listingNotListed
+)
+
+// Listed: its registry lists this version. A dev cartridge has no registry to
+// ask, and is listed.
+func Listed() Listing { return Listing{kind: listingListed} }
+
+// NotListed: its registry has answered since the cartridge was installed, and
+// does not list this version: why, as a person reads it.
+func NotListed(message string) Listing { return Listing{listingNotListed, message} }
+
+// NoAnswer: no answer of its registry is held, or only one from before the
+// cartridge was installed that does not list it: the cartridge is held back,
+// not failed.
+func NoAnswer(message string) Listing { return Listing{listingNoAnswer, message} }
+
+// DiscoveryPolicy is what a host's owner knows of the cartridges installed that
+// their folders do not say. What it says is weighed before a cartridge is
+// started, in the order of these methods, with what is on disk looked at
+// between the first and the second; the first that refuses decides. Each
+// refusal is its message, and nil is none.
+type DiscoveryPolicy interface {
+	// CopyOfOwn: it is a copy of a cartridge the app itself brings.
+	CopyOfOwn(cartridge *FoundCartridge) *string
+	// Quarantined: it is quarantined. entryPoint is the program it starts.
+	Quarantined(cartridge *FoundCartridge, entryPoint string) *string
+	// Disabled: the operator disabled it.
+	Disabled(cartridge *FoundCartridge) *string
+	// Listing is what its registry has said of it.
+	Listing(cartridge *FoundCartridge) Listing
+}
+
+// OpenPolicy is the policy of a tree nobody decides about: what is on disk, and
+// the greeting, decide alone. A build's own bundle has it, and the command's
+// installed cartridges, which the command asks a registry about when a run
+// needs one.
+type OpenPolicy struct{}
+
+func (OpenPolicy) CopyOfOwn(*FoundCartridge) *string           { return nil }
+func (OpenPolicy) Quarantined(*FoundCartridge, string) *string { return nil }
+func (OpenPolicy) Disabled(*FoundCartridge) *string            { return nil }
+func (OpenPolicy) Listing(*FoundCartridge) Listing             { return Listed() }
+
+// Greetings are the cartridges that have greeted this host, by the SHA-256 of
+// their directory, with what each said it can do: a discovery starts none of
+// them again. One that failed is not remembered, and is tried at every
+// discovery.
+type Greetings struct {
+	mu   sync.Mutex
+	held map[string]rememberedGreeting
+}
+
+type rememberedGreeting struct {
+	entryPoint  string
+	interpreter string
+	capGroups   []CapGroup
+}
+
+// NewGreetings is the memory of a host nobody has greeted yet.
+func NewGreetings() *Greetings {
+	return &Greetings{held: make(map[string]rememberedGreeting)}
+}
+
+// of is what the cartridge of these bytes said when it greeted, started the
+// same way: how it is started is in cartridge.json, which the hash leaves out.
+func (g *Greetings) of(sha256, entryPoint, interpreter string) ([]CapGroup, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	said, ok := g.held[sha256]
+	if !ok || said.entryPoint != entryPoint || said.interpreter != interpreter {
+		return nil, false
+	}
+	return said.capGroups, true
+}
+
+// declared is the caps the cartridge of these bytes declared when it greeted.
+func (g *Greetings) declared(sha256 string) []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return capURNsFromGroups(g.held[sha256].capGroups)
+}
+
+func (g *Greetings) remember(sha256 string, greeting rememberedGreeting) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.held[sha256] = greeting
+}
+
+// hashCovers reports whether the hash of a version directory covers the
+// program entry names in it. An install made by hand may name one outside it,
+// which can change while the hash does not.
+func hashCovers(entry string) bool {
+	return filepath.IsLocal(entry)
 }
 
 // AttachTerms is what a host holds a cartridge to before it attaches it, from
@@ -412,57 +544,299 @@ func probeWithin(path string, interpreter string, limit time.Duration) ([]CapGro
 }
 
 // DiscoverCartridges discovers every cartridge under {cartridgesRoot}/{slug}/
-// {channel}/, scanning EVERY registry folder present on disk (full parity). The
-// host's baked RegistryURL does NOT restrict which folders are scanned; each
-// cartridge is validated in place against the registry folder it sits under,
-// as the charter stored in that folder names it (the charter rule in
-// ReadCartridgeJsonFromDir). The channel folder IS pinned to the host's
-// channel — release and nightly artefacts never mix.
+// v{CartridgeRegistryVersion}/{channel}/, scanning EVERY registry folder present
+// on disk (full parity). The host's baked RegistryURL does NOT restrict which
+// folders are scanned; each cartridge is validated in place against the registry
+// folder it sits under, as the charter stored in that folder names it (the
+// charter rule in ReadCartridgeJsonFromDir). The channel folder IS pinned to the
+// host's channel — release and nightly artefacts never mix.
+//
+// Of each cartridge the version the host takes is validated against identity,
+// asked of policy, and greeted when neither refuses it and greetings does not
+// hold it already; the result is the full classified roster.
 //
 // An empty/absent scan root is not an error — it yields an empty roster. A real
 // IO failure reading an existing scan root IS an error (it would otherwise
 // masquerade as "no cartridges installed").
-func DiscoverCartridges(cartridgesRoot string, identity *DiscoveryIdentity) ([]DiscoveredCartridge, error) {
-	return discoverWithin(cartridgesRoot, identity, CartridgeStartTimeout)
+func DiscoverCartridges(cartridgesRoot string, identity *DiscoveryIdentity, policy DiscoveryPolicy, greetings *Greetings) ([]DiscoveredCartridge, error) {
+	return discoverWithin(cartridgesRoot, identity, policy, greetings, CartridgeStartTimeout)
 }
 
-// greetedTogether is how many cartridges are greeted at the same time.
-const greetedTogether = 8
+// discoveredTogether is how many cartridges are hashed, and how many greeted,
+// at the same time.
+const discoveredTogether = 8
 
-// scannedCartridge is a cartridge the scan came to: classified by what is on
-// disk, or, with greet set, one that has to be started to say what it can do.
+// scannedCartridge is a cartridge the scan came to, with what its folder says
+// of it.
 type scannedCartridge struct {
-	classified DiscoveredCartridge
-	greet      func(limit time.Duration) DiscoveredCartridge
+	found FoundCartridge
+	// fault is what is wrong with it on disk; nil when nothing is, and then
+	// cartridge is its cartridge.json, and recorded a bundled one's record in
+	// its build's signed bundle manifest.
+	fault     *CartridgeAttachmentError
+	cartridge *CartridgeJson
+	recorded  *BundledCartridge
+}
+
+func (f *FoundCartridge) address() CartridgeAddress {
+	return CartridgeAddress{RegistryURL: f.RegistryURL, Channel: f.Channel, Id: f.Id, Version: f.Version, Sha256: f.Sha256}
+}
+
+// together does work for each of count items, discoveredTogether at a time, and
+// returns when all are done.
+func together(count int, work func(at int)) {
+	places := make(chan struct{}, discoveredTogether)
+	var going sync.WaitGroup
+	for at := 0; at < count; at++ {
+		going.Add(1)
+		go func(at int) {
+			defer going.Done()
+			places <- struct{}{}
+			defer func() { <-places }()
+			work(at)
+		}(at)
+	}
+	going.Wait()
 }
 
 // discoverWithin is DiscoverCartridges, giving each cartridge it starts limit
-// to greet. They are greeted side by side, so that cartridges that never answer
-// are waited for together and not one after another; the roster keeps the
-// scan's order.
-func discoverWithin(cartridgesRoot string, identity *DiscoveryIdentity, limit time.Duration) ([]DiscoveredCartridge, error) {
+// to greet. The roster keeps the scan's order.
+func discoverWithin(cartridgesRoot string, identity *DiscoveryIdentity, policy DiscoveryPolicy, greetings *Greetings, limit time.Duration) ([]DiscoveredCartridge, error) {
 	scanned, err := scanCartridges(cartridgesRoot, identity)
 	if err != nil {
 		return nil, err
 	}
-	discovered := make([]DiscoveredCartridge, len(scanned))
-	places := make(chan struct{}, greetedTogether)
-	var greetings sync.WaitGroup
-	for i, found := range scanned {
-		if found.greet == nil {
-			discovered[i] = found.classified
+
+	// Each one's hash, which is part of what it is. A bundled cartridge's is the
+	// one its build recorded.
+	together(len(scanned), func(at int) {
+		found := &scanned[at]
+		if found.recorded != nil {
+			found.found.Sha256 = found.recorded.SHA256
+			return
+		}
+		hash, err := HashCartridgeDirectory(found.found.VersionDir)
+		switch {
+		case err == nil:
+			found.found.Sha256 = hash
+		case found.fault == nil:
+			fmt.Fprintf(os.Stderr, "cartridge directory cannot be hashed — surfacing as incompatible: %s: %v\n", found.found.VersionDir, err)
+			found.fault = attachmentErrorNow(CartridgeAttachmentErrorKindEntryPointMissing,
+				fmt.Sprintf("Cartridge directory not hashable at '%s': %v", found.found.VersionDir, err))
+		}
+	})
+
+	// Decided, but for those that have to greet first: they are greeted side by
+	// side, so that cartridges that never answer are waited for together and not
+	// one after another.
+	roster := make([]DiscoveredCartridge, len(scanned))
+	originals := originalsOf(scanned)
+	var toGreet []int
+	for at := range scanned {
+		stands, greet := decideStanding(&scanned[at], originals[at], policy, greetings)
+		if greet {
+			toGreet = append(toGreet, at)
 			continue
 		}
-		greetings.Add(1)
-		go func(i int, greet func(time.Duration) DiscoveredCartridge) {
-			defer greetings.Done()
-			places <- struct{}{}
-			defer func() { <-places }()
-			discovered[i] = greet(limit)
-		}(i, found.greet)
+		roster[at] = stands
 	}
-	greetings.Wait()
-	return discovered, nil
+	together(len(toGreet), func(i int) {
+		at := toGreet[i]
+		roster[at] = greetCartridge(&scanned[at], greetings, limit)
+	})
+	refuseTwinsFound(roster)
+	return roster, nil
+}
+
+// decideStanding is where a cartridge stands, by what is on disk, what policy
+// says and who has greeted, decided by the proved model
+// (CapDAG.Registry.Standing.standingOf); or greet, that it is to be started
+// first. original is the folder of the installed cartridge this one is a copy
+// of, or empty.
+func decideStanding(scanned *scannedCartridge, original string, policy DiscoveryPolicy, greetings *Greetings) (stands DiscoveredCartridge, greet bool) {
+	found := &scanned.found
+	found.ArrivedUnixSeconds = arrived(found.VersionDir)
+
+	// Everything asked is asked here, and the model says what decides.
+	copied := policy.CopyOfOwn(found)
+	if copied == nil && original != "" {
+		message := fmt.Sprintf("%s %s is installed in %s, and there is a copy of it in %s. Remove the copy.",
+			found.Id, found.Version, original, found.VersionDir)
+		copied = &message
+	}
+	var entryPoint string
+	var quarantined *string
+	var known []CapGroup
+	hasGreeted := false
+	if scanned.fault == nil {
+		entryPoint = scanned.cartridge.ResolveEntryPoint(found.VersionDir)
+		quarantined = policy.Quarantined(found, entryPoint)
+		if scanned.recorded != nil {
+			known, hasGreeted = scanned.recorded.CapGroups, true
+		} else {
+			known, hasGreeted = greetings.of(found.Sha256, entryPoint, scanned.cartridge.Interpreter)
+		}
+	}
+	disabled := policy.Disabled(found)
+	listing := policy.Listing(found)
+
+	facts := model.CartridgeFacts{
+		Copy:        copied != nil,
+		Faulty:      scanned.fault != nil,
+		Quarantined: quarantined != nil,
+		Disabled:    disabled != nil,
+		Greeting:    model.CartridgeGreetingNotYet{},
+	}
+	switch listing.kind {
+	case listingListed:
+		facts.Voucher = model.CartridgeVoucherRegistry{Held: lungo.Some[model.RegistryListing](model.RegistryListingListed{})}
+	case listingNotListed:
+		facts.Voucher = model.CartridgeVoucherRegistry{Held: lungo.Some[model.RegistryListing](model.RegistryListingNotListed{})}
+	default:
+		facts.Voucher = model.CartridgeVoucherRegistry{Held: lungo.None[model.RegistryListing]()}
+	}
+	if hasGreeted {
+		facts.Greeting = model.CartridgeGreetingGreeted{}
+	}
+	decision, decides := decided(model.StandingOf(facts)).(model.StandingDecisionStands)
+	if !decides {
+		return DiscoveredCartridge{}, true
+	}
+
+	stands = DiscoveredCartridge{
+		Kind:        DiscoveredCartridgeIncompatible,
+		VersionDir:  found.VersionDir,
+		Id:          found.Id,
+		Channel:     found.Channel,
+		RegistryURL: found.RegistryURL,
+		Version:     found.Version,
+		Sha256:      found.Sha256,
+	}
+	switch standing := decision.Standing.(type) {
+	case model.StandingAttached:
+		stands.Kind = DiscoveredCartridgeDirectory
+		stands.EntryPoint = entryPoint
+		stands.Interpreter = scanned.cartridge.Interpreter
+		stands.CapGroups = known
+		stands.Bundled = scanned.recorded != nil
+		return stands, false
+	case model.StandingHeldBack:
+		stands.Error = attachmentErrorNow(CartridgeAttachmentErrorKindRegistryUnverified, listing.message)
+	case model.StandingRefused:
+		switch standing.Why.(type) {
+		case model.RefusedForCopy:
+			stands.Error = attachmentErrorNow(CartridgeAttachmentErrorKindDuplicate, *copied)
+		case model.RefusedForFaulty:
+			stands.Error = scanned.fault
+		case model.RefusedForQuarantined:
+			stands.Error = attachmentErrorNow(CartridgeAttachmentErrorKindQuarantined, *quarantined)
+		case model.RefusedForDisabled:
+			stands.Error = attachmentErrorNow(CartridgeAttachmentErrorKindDisabled, *disabled)
+		case model.RefusedForNotListed:
+			stands.Error = attachmentErrorNow(CartridgeAttachmentErrorKindNotListed, listing.message)
+		default:
+			panic("BUG: a cartridge not started yet has not failed to greet")
+		}
+	}
+	if hasGreeted {
+		stands.DeclaredCaps = capURNsFromGroups(known)
+	} else {
+		stands.DeclaredCaps = greetings.declared(found.Sha256)
+	}
+	return stands, false
+}
+
+// attachmentErrorNow is an attachment error of now.
+func attachmentErrorNow(kind CartridgeAttachmentErrorKind, message string) *CartridgeAttachmentError {
+	return (&Refusal{Kind: kind, Message: message}).At(unixSecondsNow())
+}
+
+// originalsOf gives, for each cartridge the scan came to, the folder of the
+// installed one it is a copy of, or empty: one of the same full identity, which
+// stands in the folder of its name ({id}/{version}/) where this one does not.
+func originalsOf(scanned []scannedCartridge) []string {
+	inItsOwnFolder := func(found *FoundCartridge) bool {
+		return strings.EqualFold(filepath.Base(filepath.Dir(found.VersionDir)), found.Id)
+	}
+	placed := make(map[string]string)
+	for i := range scanned {
+		if found := &scanned[i].found; found.Sha256 != "" && inItsOwnFolder(found) {
+			identity := found.address().String()
+			if _, taken := placed[identity]; !taken {
+				placed[identity] = found.VersionDir
+			}
+		}
+	}
+	originals := make([]string, len(scanned))
+	for i := range scanned {
+		if found := &scanned[i].found; found.Sha256 != "" && !inItsOwnFolder(found) {
+			originals[i] = placed[found.address().String()]
+		}
+	}
+	return originals
+}
+
+// twin is a cartridge that shares its full identity with another: its place in
+// the list asked about, and what it is refused with.
+type twin struct {
+	at      int
+	message string
+}
+
+// twinsAmong gives, of cartridges by their full identities, those that share
+// theirs with another (CapDAG.Registry.Standing.twinsOf). place says where the
+// one at an index is.
+//
+// A call is addressed to a cartridge by its identity, so two of one identity
+// cannot be addressed apart, and neither is attached.
+func twinsAmong(cartridges []CartridgeAddress, place func(at int) string) []twin {
+	identities := make([]string, len(cartridges))
+	for i, cartridge := range cartridges {
+		identities[i] = cartridge.String()
+	}
+	places := make(map[string][]string)
+	var at []int
+	for _, found := range decided(model.TwinsOf(identities)) {
+		i := int(count(found))
+		at = append(at, i)
+		places[identities[i]] = append(places[identities[i]], place(i))
+	}
+	twins := make([]twin, len(at))
+	for n, i := range at {
+		where := places[identities[i]]
+		twins[n] = twin{i, fmt.Sprintf(
+			"cartridge %s is on this host %d times (%s): a call is addressed to a cartridge by its identity, so none of them is attached; remove all but one",
+			identities[i], len(where), strings.Join(where, ", "))}
+	}
+	return twins
+}
+
+// refuseTwinsFound refuses the twins among what a discovery attaches.
+func refuseTwinsFound(roster []DiscoveredCartridge) {
+	var attached []int
+	var addresses []CartridgeAddress
+	for at, found := range roster {
+		if found.Kind == DiscoveredCartridgeDirectory {
+			attached = append(attached, at)
+			addresses = append(addresses, CartridgeAddress{
+				RegistryURL: found.RegistryURL, Channel: found.Channel, Id: found.Id, Version: found.Version, Sha256: found.Sha256,
+			})
+		}
+	}
+	for _, twin := range twinsAmong(addresses, func(i int) string { return roster[attached[i]].VersionDir }) {
+		found := &roster[attached[twin.at]]
+		*found = DiscoveredCartridge{
+			Kind:         DiscoveredCartridgeIncompatible,
+			VersionDir:   found.VersionDir,
+			Id:           found.Id,
+			Channel:      found.Channel,
+			RegistryURL:  found.RegistryURL,
+			Version:      found.Version,
+			Sha256:       found.Sha256,
+			DeclaredCaps: capURNsFromGroups(found.CapGroups),
+			Error:        attachmentErrorNow(CartridgeAttachmentErrorKindDuplicate, twin.message),
+		}
+	}
 }
 
 // scanCartridges reads the tree of installed cartridges, starting none.
@@ -555,24 +929,16 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 
 		pathDerivedName := filepath.Base(nameDir)
 		pathDerivedVersion := filepath.Base(versionDir)
-		detectedAt := unixSecondsNow()
 
 		// A folder with no charter that reads makes every cartridge in it
 		// misplaced, for the charter's reason.
 		if folderErr != nil {
 			fmt.Fprintf(os.Stderr, "registry folder %s has no charter that reads (%s) — surfacing as incompatible: %v\n", slugDir, versionDir, folderErr)
-			*scanned = append(*scanned, scannedCartridge{classified: DiscoveredCartridge{
-				Kind:       DiscoveredCartridgeIncompatible,
-				VersionDir: versionDir,
-				Id:         pathDerivedName,
-				Channel:    identity.Channel,
-				Version:    pathDerivedVersion,
-				Error: &CartridgeAttachmentError{
-					Kind:                  CartridgeAttachmentErrorKindMisplaced,
-					Message:               fmt.Sprintf("the registry folder %s has no charter that reads: %v", slugDir, folderErr),
-					DetectedAtUnixSeconds: detectedAt,
-				},
-			}})
+			*scanned = append(*scanned, scannedCartridge{
+				found: FoundCartridge{VersionDir: versionDir, Id: pathDerivedName, Channel: identity.Channel, Version: pathDerivedVersion},
+				fault: attachmentErrorNow(CartridgeAttachmentErrorKindMisplaced,
+					fmt.Sprintf("the registry folder %s has no charter that reads: %v", slugDir, folderErr)),
+			})
 			continue
 		}
 		// ReadCartridgeJsonFromDir enforces the charter rule against the
@@ -590,95 +956,58 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 				kind = CartridgeAttachmentErrorKindMisplaced
 			}
 			fmt.Fprintf(os.Stderr, "cartridge.json invalid or mis-placed in the registry folder %q (%s) — surfacing as incompatible: %v\n", folder.Slug(), versionDir, err)
-			*scanned = append(*scanned, scannedCartridge{classified: DiscoveredCartridge{
-				Kind:        DiscoveredCartridgeIncompatible,
-				VersionDir:  versionDir,
-				Id:          pathDerivedName,
-				Channel:     identity.Channel,
-				RegistryURL: identity.RegistryURL,
-				Version:     pathDerivedVersion,
-				Error: &CartridgeAttachmentError{
-					Kind:                  kind,
-					Message:               fmt.Sprintf("cartridge.json failed to load in the registry folder '%s': %v", folder.Slug(), err),
-					DetectedAtUnixSeconds: detectedAt,
-				},
-			}})
+			*scanned = append(*scanned, scannedCartridge{
+				found: FoundCartridge{VersionDir: versionDir, Id: pathDerivedName, Channel: identity.Channel, RegistryURL: identity.RegistryURL, Version: pathDerivedVersion},
+				fault: attachmentErrorNow(kind, fmt.Sprintf("cartridge.json failed to load in the registry folder '%s': %v", folder.Slug(), err)),
+			})
 			continue
 		}
 
 		recorded, refused := CartridgeAdmission(cj, identity.AttachTerms())
+		found := scannedCartridge{
+			found:     FoundCartridge{VersionDir: versionDir, Id: cj.Name, Channel: CartridgeChannel(cj.Channel), RegistryURL: cj.RegistryURL, Version: cj.Version},
+			cartridge: cj,
+			recorded:  recorded,
+		}
 		if refused != nil {
 			fmt.Fprintf(os.Stderr, "cartridge refused — surfacing as incompatible: %s %s: %s\n", cj.Name, cj.Version, refused.Message)
-			*scanned = append(*scanned, scannedCartridge{classified: DiscoveredCartridge{
-				Kind:        DiscoveredCartridgeIncompatible,
-				VersionDir:  versionDir,
-				Id:          cj.Name,
-				Channel:     CartridgeChannel(cj.Channel),
-				RegistryURL: cj.RegistryURL,
-				Version:     cj.Version,
-				Error:       refused.At(detectedAt),
-			}})
-			continue
+			found.fault = refused.At(unixSecondsNow())
 		}
-		// A bundled cartridge is neither started nor hashed here: its build's
-		// signed bundle manifest records the caps a probe would learn, and a
-		// host holds its bytes to the recorded hash when it starts it, which is
-		// when they are about to run.
-		if recorded != nil {
-			bundleSHA256 := recorded.SHA256
-			*scanned = append(*scanned, scannedCartridge{classified: DiscoveredCartridge{
-				Kind:         DiscoveredCartridgeDirectory,
-				EntryPoint:   cj.ResolveEntryPoint(versionDir),
-				Interpreter:  cj.Interpreter,
-				VersionDir:   versionDir,
-				Id:           cj.Name,
-				Channel:      CartridgeChannel(cj.Channel),
-				RegistryURL:  cj.RegistryURL,
-				Version:      cj.Version,
-				CapGroups:    recorded.CapGroups,
-				BundleSHA256: &bundleSHA256,
-			}})
-			continue
-		}
-
-		*scanned = append(*scanned, scannedCartridge{greet: func(limit time.Duration) DiscoveredCartridge {
-			return greetCartridge(versionDir, cj, limit)
-		}})
+		*scanned = append(*scanned, found)
 	}
 
 	return nil
 }
 
-// greetCartridge starts the cartridge in versionDir for what it can do, and
-// classifies it by whether it says so.
-func greetCartridge(versionDir string, cj *CartridgeJson, limit time.Duration) DiscoveredCartridge {
-	entryPoint := cj.ResolveEntryPoint(versionDir)
-	capGroups, err := probeWithin(entryPoint, cj.Interpreter, limit)
+// greetCartridge starts a cartridge for what it can do, classifies it by
+// whether it says so, and remembers its greeting, unless its hash does not
+// cover the program that greeted.
+func greetCartridge(scanned *scannedCartridge, greetings *Greetings, limit time.Duration) DiscoveredCartridge {
+	found := &scanned.found
+	stands := DiscoveredCartridge{
+		VersionDir:  found.VersionDir,
+		Id:          found.Id,
+		Channel:     found.Channel,
+		RegistryURL: found.RegistryURL,
+		Version:     found.Version,
+		Sha256:      found.Sha256,
+	}
+	entryPoint := scanned.cartridge.ResolveEntryPoint(found.VersionDir)
+	capGroups, err := probeWithin(entryPoint, scanned.cartridge.Interpreter, limit)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to probe cartridge entry point — surfacing as incompatible: %s: %v\n", versionDir, err)
-		return DiscoveredCartridge{
-			Kind:        DiscoveredCartridgeIncompatible,
-			VersionDir:  versionDir,
-			Id:          cj.Name,
-			Channel:     CartridgeChannel(cj.Channel),
-			RegistryURL: cj.RegistryURL,
-			Version:     cj.Version,
-			Error: &CartridgeAttachmentError{
-				Kind:                  CartridgeAttachmentErrorKindHandshakeFailed,
-				Message:               fmt.Sprintf("HELLO handshake / cap discovery probe failed: %v", err),
-				DetectedAtUnixSeconds: unixSecondsNow(),
-			},
-		}
+		fmt.Fprintf(os.Stderr, "Failed to probe cartridge entry point — surfacing as incompatible: %s: %v\n", found.VersionDir, err)
+		stands.Kind = DiscoveredCartridgeIncompatible
+		stands.DeclaredCaps = greetings.declared(found.Sha256)
+		stands.Error = attachmentErrorNow(CartridgeAttachmentErrorKindHandshakeFailed,
+			fmt.Sprintf("HELLO handshake / cap discovery probe failed: %v", err))
+		return stands
 	}
-	return DiscoveredCartridge{
-		Kind:        DiscoveredCartridgeDirectory,
-		EntryPoint:  entryPoint,
-		Interpreter: cj.Interpreter,
-		VersionDir:  versionDir,
-		Id:          cj.Name,
-		Channel:     CartridgeChannel(cj.Channel),
-		RegistryURL: cj.RegistryURL,
-		Version:     cj.Version,
-		CapGroups:   capGroups,
+	if hashCovers(scanned.cartridge.Entry) {
+		greetings.remember(found.Sha256, rememberedGreeting{entryPoint, scanned.cartridge.Interpreter, capGroups})
 	}
+	stands.Kind = DiscoveredCartridgeDirectory
+	stands.EntryPoint = entryPoint
+	stands.Interpreter = scanned.cartridge.Interpreter
+	stands.CapGroups = capGroups
+	return stands
 }

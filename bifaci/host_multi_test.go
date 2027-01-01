@@ -3,6 +3,7 @@ package bifaci
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/machinefabric/capdag-go/cap"
+	model "github.com/machinefabric/capdag-go/formal"
 	"github.com/machinefabric/capdag-go/standard"
 	"github.com/machinefabric/capdag-go/urn"
 	"github.com/stretchr/testify/assert"
@@ -177,7 +179,6 @@ func Test6601_attached_cartridge_identity_derived_from_manifest(t *testing.T) {
 	assert.Equal(t, "nightly", rec.Channel)
 	assert.Len(t, rec.Sha256, 64, "sha256 hex must be 64 chars")
 	assert.Nil(t, rec.AttachmentError)
-	assert.Equal(t, CartridgeLifecycleOperational, rec.Lifecycle)
 
 	// Deterministic.
 	again := installedCartridgeRecordFromManifest(manifest)
@@ -209,7 +210,7 @@ func Test413_register_cartridge_records_its_caps(t *testing.T) {
 	assert.Equal(t, []string{"cap:convert", "cap:analyze"}, capURNsFromGroups(host.cartridges[0].capGroups))
 
 	assert.Equal(t, 1, len(host.cartridges))
-	assert.False(t, host.cartridges[0].running, "registered cartridge must not be running")
+	assert.False(t, host.cartridges[0].running(), "registered cartridge must not be running")
 }
 
 // TEST6594: capabilities() returns empty JSON initially (no running cartridges)
@@ -295,14 +296,15 @@ func startBundled(t *testing.T, recorded func(dir string) string) (string, strin
 	const capUrn = `cap:in="media:void";test;out="media:void"`
 	host := newTestHost()
 	host.RegisterCartridgeDir(RegisteredDirSpec{
-		EntryPoint:   entry,
-		VersionDir:   dir,
-		Id:           "cart",
-		Channel:      CartridgeChannelRelease,
-		RegistryURL:  nil,
-		Version:      "1.0.0",
-		CapGroups:    capGroupsFromURNs(t, capUrn),
-		BundleSHA256: &hash,
+		EntryPoint:  entry,
+		VersionDir:  dir,
+		Sha256:      hash,
+		Id:          "cart",
+		Channel:     CartridgeChannelRelease,
+		RegistryURL: nil,
+		Version:     "1.0.0",
+		CapGroups:   capGroupsFromURNs(t, capUrn),
+		Bundled:     true,
 	})
 	target0 := addressOf(t, host, 0)
 	// Registration takes the recorded hash as the cartridge's identity rather
@@ -316,6 +318,8 @@ func startBundled(t *testing.T, recorded func(dir string) string) (string, strin
 	target0.Stamp(req)
 	req.RoutingId = &xid
 	require.NoError(t, host.handleRelayFrame(req, out))
+	// The start runs beside the loop, which hears what it came to.
+	host.handleEvent(<-host.eventCh, out)
 
 	var code, said string
 	for len(out.ch) > 0 {
@@ -396,10 +400,10 @@ func Test416_attach_cartridge_handshake(t *testing.T) {
 	assert.Equal(t, 0, idx, "first attached cartridge is index 0")
 
 	host.mu.Lock()
-	assert.True(t, host.cartridges[0].running, "attached cartridge must be running")
+	assert.True(t, host.cartridges[0].running(), "attached cartridge must be running")
 	// `cap:in=media:;out=media:;effect=none` canonicalizes to `cap:effect=none`
 	// (in/out at top of order, no y-tags).
-	assert.Equal(t, []string{standard.CapIdentity}, host.cartridges[0].caps)
+	assert.Equal(t, []string{standard.CapIdentity}, capURNsFromGroups(host.cartridges[0].capGroups))
 	host.mu.Unlock()
 
 	caps := host.Capabilities()
@@ -1332,6 +1336,7 @@ func Test7425_two_artifacts_of_one_identity_on_a_host_are_both_left_unattached(t
 		host.RegisterCartridgeDir(RegisteredDirSpec{
 			EntryPoint: filepath.Join(dir, name),
 			VersionDir: dir,
+			Sha256:     hashOf(dir),
 			Id:         name,
 			Channel:    CartridgeChannelRelease,
 			Version:    "1.0.0",
@@ -1411,12 +1416,12 @@ func Test7425_two_artifacts_of_one_identity_on_a_host_are_both_left_unattached(t
 
 	// One leaves: the other is attached again.
 	host.mu.Lock()
-	for _, c := range host.cartridges {
+	for idx, c := range host.cartridges {
 		if c.cartridgeDir == second {
-			c.removed = true
+			host.hostedOnLocked(idx, model.HostedEventRetire{}, nil)
 		}
 	}
-	host.refuseDuplicatesLocked()
+	host.refuseTwinsLocked(nil)
 	host.mu.Unlock()
 	twins = twinsOf(inventory())
 	require.Len(t, twins, 1)
@@ -1603,23 +1608,24 @@ func Test7089_hello_failed_stays_in_inventory_with_error(t *testing.T) {
 	require.Len(t, records, 1)
 	assert.Nil(t, records[0].AttachmentError)
 
-	// HELLO permanently fails (e.g. a pre-v3 binary rejected by the
-	// version check): the record STAYS, carrying the failure — the UI
-	// must always be able to name why a cartridge is not serving.
+	// Its start fails (e.g. a pre-v3 binary rejected by the version check):
+	// the record STAYS, carrying the failure — the UI must always be able to
+	// name why a cartridge is not serving.
 	host.mu.Lock()
-	host.cartridges[0].helloFailed = true
+	failToStart(host, 0, CartridgeAttachmentErrorKindHandshakeFailed, "it is of another protocol")
 	records = host.buildInstalledCartridgeIdentities()
 	host.mu.Unlock()
 	require.Len(t, records, 1, "a hello-failed cartridge must remain in the inventory (never silent)")
 	assert.Equal(t, "stalecart", records[0].Id)
 	assert.Empty(t, records[0].CapGroups, "failed ⇒ never routable")
+	assert.Equal(t, []string{standard.CapIdentity}, records[0].DeclaredCaps, "what it could do is still named")
 	require.NotNil(t, records[0].AttachmentError, "failure must be named on the record")
 	assert.Equal(t, CartridgeAttachmentErrorKindHandshakeFailed, records[0].AttachmentError.Kind,
 		"the failure kind identifies the handshake as the cause")
 
 	// Static inventory records (discovery outcomes the host doesn't
 	// manage) ride every advertisement too.
-	host.SetStaticInventoryRecords([]InstalledCartridgeRecord{{
+	host.refused = []InstalledCartridgeRecord{{
 		Id:      "rejectedcart",
 		Channel: string(CartridgeChannelRelease),
 		Version: "2.0.0",
@@ -1628,8 +1634,7 @@ func Test7089_hello_failed_stays_in_inventory_with_error(t *testing.T) {
 			Message:               "version not listed in registry",
 			DetectedAtUnixSeconds: 1,
 		},
-		Lifecycle: CartridgeLifecycleDiscovered,
-	}})
+	}}
 	host.mu.Lock()
 	records = host.buildInstalledCartridgeIdentities()
 	host.mu.Unlock()
@@ -1639,7 +1644,7 @@ func Test7089_hello_failed_stays_in_inventory_with_error(t *testing.T) {
 	// Roster retirement is NOT a failure: a removed cartridge disappears
 	// from the inventory entirely (there is nothing to report).
 	host.mu.Lock()
-	host.cartridges[0].removed = true
+	host.hostedOnLocked(0, model.HostedEventRetire{}, nil)
 	records = host.buildInstalledCartridgeIdentities()
 	host.mu.Unlock()
 	require.Len(t, records, 1, "retired installs vanish from the inventory")
@@ -1762,7 +1767,7 @@ func Test485_attach_cartridge_identity_verification_succeeds(t *testing.T) {
 	assert.Equal(t, 0, idx)
 
 	host.mu.Lock()
-	assert.True(t, host.cartridges[0].running, "Cartridge must be running after identity verification")
+	assert.True(t, host.cartridges[0].running(), "Cartridge must be running after identity verification")
 	// Verify both caps are registered (identity is included).
 	parsedCaps := 0
 	hasIdentity := false
@@ -1882,9 +1887,8 @@ func Test663_hello_failed_cartridge_removed_from_capabilities(t *testing.T) {
 		`cap:in="media:void";broken;out="media:void"`,
 	)
 
-	// Manually mark it as hello_failed (simulating HELLO handshake failure).
 	host.mu.Lock()
-	host.cartridges[0].helloFailed = true
+	failToStart(host, 0, CartridgeAttachmentErrorKindHandshakeFailed, "it did not greet")
 	host.rebuildCapabilities()
 	host.mu.Unlock()
 
@@ -2020,7 +2024,7 @@ func seedIncomingRxidsForTest(host *CartridgeHost, count int) []rxidKey {
 		xid := NewMessageIdFromUint(uint64(i))
 		rid := NewMessageIdFromUint(uint64(i))
 		key := makeRxidKey(xid, rid)
-		host.incomingRxids[key] = incomingRoute{cartridgeIdx: 0, xid: xid, rid: rid}
+		host.incomingRxids[key] = incomingRoute{cartridgeIdx: 0, xid: xid, rid: rid, ended: true}
 		// Bypass touchIncomingRxid so we can assign a deterministic age.
 		host.incomingRxidsTouched[key] = uint64(i)
 		keys = append(keys, key)
@@ -2122,19 +2126,20 @@ func Test987_gc_secondary_pass_enforces_hard_cap(t *testing.T) {
 func Test8067_stale_reader_death_cannot_kill_replacement_generation(t *testing.T) {
 	host := newTestHost()
 	host.cartridges = append(host.cartridges, &ManagedCartridge{
-		running:           true,
+		hosted:            model.Hosted{Place: model.HostedPlaceAttached{}, Process: model.HostedProcessRunning{}, Serving: nat(0)},
+		process:           &cartridgeProcess{writerCh: make(chan *Frame, 8)},
 		generation:        7,
 		pendingHeartbeats: make(map[string]time.Time),
 	})
 	out := &relayOutbound{ch: make(chan *Frame, 8)}
 
 	host.handleCartridgeDeath(0, 6, streamEnd{kind: streamClosed}, out)
-	assert.True(t, host.cartridges[0].running)
+	assert.True(t, host.cartridges[0].running())
 	assert.Equal(t, uint64(7), host.cartridges[0].generation)
 	assert.Empty(t, out.ch)
 
 	host.handleCartridgeDeath(0, 7, streamEnd{kind: streamClosed}, out)
-	assert.False(t, host.cartridges[0].running)
+	assert.False(t, host.cartridges[0].running())
 	assert.Equal(t, uint64(8), host.cartridges[0].generation)
 }
 
@@ -2193,4 +2198,23 @@ func Test12712_parse_cap_groups_rejects_an_invalid_definition(t *testing.T) {
 		"args": []any{left},
 	})
 	assert.Contains(t, text, "RULE21")
+}
+
+// hashOf is the hash discovery takes of a cartridge's directory.
+func hashOf(dir string) string {
+	hash, err := HashCartridgeDirectory(dir)
+	if err != nil {
+		panic(fmt.Sprintf("a test's cartridge directory is hashable: %v", err))
+	}
+	return hash
+}
+
+// failToStart has the host find, as a call starts the cartridge at idx, that it
+// does not start, for this reason. The host's lock is held, and no relay is
+// there to hear of it.
+func failToStart(h *CartridgeHost, idx int, kind CartridgeAttachmentErrorKind, why string) {
+	c := h.cartridges[idx]
+	h.hostedOnLocked(idx, model.HostedEventCall{}, nil)
+	c.start = &cartridgeStart{}
+	h.startEndedLocked(idx, &startOutcome{start: c.start, refused: &Refusal{Kind: kind, Message: why}}, nil)
 }

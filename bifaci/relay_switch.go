@@ -6,12 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
-	"github.com/machinefabric/capdag-go/standard"
 	"github.com/machinefabric/capdag-go/urn"
 )
 
@@ -147,37 +146,6 @@ type CartridgeAttachmentError struct {
 	DetectedAtUnixSeconds int64                        `json:"detected_at_unix_seconds"`
 }
 
-// CartridgeLifecycle is the positive lifecycle phase that runs
-// BEFORE a cartridge becomes dispatchable. See
-// `macfloom/docs/cartridge state machine.md` for the canonical
-// state diagram. Mutually exclusive with the AttachmentError on
-// InstalledCartridgeRecord: when the cartridge has a failed
-// terminal classification, AttachmentError is set and Lifecycle is
-// irrelevant. When AttachmentError is nil, Lifecycle carries the
-// in-progress phase and the cartridge is dispatchable iff
-// Lifecycle == CartridgeLifecycleOperational.
-type CartridgeLifecycle string
-
-const (
-	// CartridgeLifecycleDiscovered: discovery scan has found the
-	// version directory and is about to inspect it. Transient.
-	CartridgeLifecycleDiscovered CartridgeLifecycle = "discovered"
-	// CartridgeLifecycleInspecting: reading cartridge.json,
-	// computing directory hash, validating on-disk install
-	// context. Hashing can take seconds for large model
-	// cartridges; runs on a background queue so other
-	// cartridges' inspections proceed in parallel.
-	CartridgeLifecycleInspecting CartridgeLifecycle = "inspecting"
-	// CartridgeLifecycleVerifying: inspection succeeded; awaiting
-	// a verdict from the registry verifier service. Skipped for
-	// dev cartridges (registry_url == nil) and bundle cartridges.
-	CartridgeLifecycleVerifying CartridgeLifecycle = "verifying"
-	// CartridgeLifecycleOperational: cleared every gate. Caps are
-	// registered with the engine and dispatch can route requests
-	// to this cartridge.
-	CartridgeLifecycleOperational CartridgeLifecycle = "operational"
-)
-
 // CartridgeRuntimeStats holds live statistics for a managed cartridge.
 type CartridgeRuntimeStats struct {
 	// Pools is the cartridge's full concurrency-pool state map (pools.go):
@@ -243,34 +211,20 @@ type InstalledCartridgeRecord struct {
 	Channel     string  `json:"channel"`
 	Version     string  `json:"version"`
 	Sha256      string  `json:"sha256"`
-	// CapGroups carries the cartridge's manifest cap_groups so the
-	// engine can register content-inspection adapters per cartridge.
-	// Empty when the cartridge failed attachment before its manifest
-	// could be parsed; the flat cap-urn snapshot is computed from
-	// these groups, not stored separately on the wire.
-	CapGroups       []CapGroup                `json:"cap_groups,omitempty"`
+	// CapGroups carries an attached cartridge's manifest cap_groups, so the
+	// engine can register content-inspection adapters per cartridge. The flat
+	// cap-urn snapshot is computed from these groups, not stored separately on
+	// the wire. None on a cartridge that is not attached.
+	CapGroups []CapGroup `json:"cap_groups,omitempty"`
+	// AttachmentError is why this cartridge may not be used; nil when it is
+	// attached and may be called. Held back, for want of its registry's answer,
+	// is the kind registry_unverified; every other kind is a refusal.
 	AttachmentError *CartridgeAttachmentError `json:"attachment_error,omitempty"`
-	RuntimeStats    *CartridgeRuntimeStats    `json:"runtime_stats,omitempty"`
-	// Lifecycle is the positive lifecycle phase. Mutually
-	// exclusive with AttachmentError: when AttachmentError != nil
-	// this field is irrelevant. When AttachmentError == nil, the
-	// cartridge is dispatchable iff Lifecycle ==
-	// CartridgeLifecycleOperational. Defaults (empty string) to
-	// CartridgeLifecycleDiscovered on the wire so a producer that
-	// forgets to set it never accidentally appears as Operational.
-	Lifecycle CartridgeLifecycle `json:"lifecycle,omitempty"`
-}
-
-// EffectiveLifecycle returns the lifecycle phase, defaulting to
-// CartridgeLifecycleDiscovered when the field is empty (producer
-// forgot to set it). Callers SHOULD use this rather than reading
-// Lifecycle directly so an unset field cannot be mistaken for
-// CartridgeLifecycleOperational.
-func (i *InstalledCartridgeRecord) EffectiveLifecycle() CartridgeLifecycle {
-	if i.Lifecycle == "" {
-		return CartridgeLifecycleDiscovered
-	}
-	return i.Lifecycle
+	// DeclaredCaps are the caps the host knows of a cartridge that is not
+	// attached, as URNs. Nothing is routed by them: they name the cartridge
+	// that would have served. None on an attached one.
+	DeclaredCaps []string               `json:"declared_caps,omitempty"`
+	RuntimeStats *CartridgeRuntimeStats `json:"runtime_stats,omitempty"`
 }
 
 // CapURNs returns the flat de-duplicated cap-URN list across this
@@ -291,9 +245,11 @@ func (i *InstalledCartridgeRecord) CapURNs() []string {
 	return out
 }
 
-// UnmarshalJSON enforces "required-but-nullable" for RegistryURL
-// (see CartridgeJson.UnmarshalJSON for the same pattern). Missing
-// key is rejected.
+// UnmarshalJSON enforces "required-but-nullable" for RegistryURL (see
+// CartridgeJson.UnmarshalJSON for the same pattern) and the record's two
+// shapes: attached, with what it can do; or not attached, with why, and no
+// cap_groups. The host's decision is the whole of it, so a record that names a
+// lifecycle, or carries both shapes, is refused.
 func (i *InstalledCartridgeRecord) UnmarshalJSON(data []byte) error {
 	type rawIdentity InstalledCartridgeRecord
 	var raw rawIdentity
@@ -310,6 +266,15 @@ func (i *InstalledCartridgeRecord) UnmarshalJSON(data []byte) error {
 				"It must be present, with value null for dev installs or " +
 				"a URL string for registry installs.")
 	}
+	if _, present := asMap["lifecycle"]; present {
+		return fmt.Errorf("cartridge '%s' carries a `lifecycle`: a host announces only what it has decided, attached or not with why", raw.Id)
+	}
+	if _, present := asMap["cap_groups"]; present && raw.AttachmentError != nil {
+		return fmt.Errorf("cartridge '%s' carries both `attachment_error` and `cap_groups`: one that is not attached has no caps to route to", raw.Id)
+	}
+	if _, present := asMap["declared_caps"]; present && raw.AttachmentError == nil {
+		return fmt.Errorf("cartridge '%s' is attached and carries `declared_caps`: its caps are its `cap_groups`", raw.Id)
+	}
 	*i = InstalledCartridgeRecord(raw)
 	return nil
 }
@@ -318,6 +283,11 @@ func (i *InstalledCartridgeRecord) UnmarshalJSON(data []byte) error {
 // The flat cap-urn list is no longer carried on the wire — consumers derive
 // it from `InstalledCartridges[*].CapGroups` via `CapURNs()`.
 type RelayNotifyCapabilitiesPayload struct {
+	// Discovered says whether the host has looked at all at what is installed:
+	// false until its first look has ended, when it announces nothing
+	// installed. Required. A switch's own announcement says so when every host
+	// joined to it does.
+	Discovered          bool                       `json:"discovered"`
 	InstalledCartridges []InstalledCartridgeRecord `json:"installed_cartridges"`
 	// HostProtocolStats carries the host's protocol-level observability
 	// snapshot (L8): drop counters and routing-table sizes. Refreshed with
@@ -361,15 +331,20 @@ func (p RelayNotifyCapabilitiesPayload) WithHostProtocolStats(stats HostProtocol
 // constant across the death-and-reconnect cycle. Once set at slot
 // creation it is never overwritten.
 type MasterConnection struct {
-	id                  string
-	socketWriter        *FrameWriter
-	manifest            []byte
-	limits              Limits
-	caps                []string
+	id           string
+	socketWriter *FrameWriter
+	limits       Limits
+	// installedCartridges and discovered are what the host last announced, as
+	// it announced it: the switch writes nothing of its own into them.
 	installedCartridges []InstalledCartridgeRecord
-	// failedChecks are the cartridges that did not pass this switch's
-	// identity check. Mutated only under RelaySwitch.mu.
-	failedChecks failedChecks
+	discovered          bool
+	// host is what the switch holds of the host on its present connection:
+	// what it attaches, and whether it has answered. Mutated only under
+	// RelaySwitch.mu.
+	host hostState
+	// connection counts the connections this slot has had: what a former one
+	// still delivers is not the present one's.
+	connection uint64
 	// hostProtocolStats is the latest per-host protocol stats (drops,
 	// routing-table sizes) reported by this master's RelayNotify. nil until
 	// the first advertisement that carries them. Previously this payload
@@ -377,23 +352,14 @@ type MasterConnection struct {
 	// ProtocolStats can name the host behind a drop. Mirrors Rust
 	// MasterConnection.host_protocol_stats.
 	hostProtocolStats *HostProtocolStats
-	healthy           bool
 	// detached is true once the slot's CONNECTION is gone — its reader
 	// exited (EOF/error) or handleMasterDeath declared it dead — and
-	// false while a socket is attached, healthy or not. Attachment is
-	// decided by this, never by `healthy`: a slot with its identity
-	// probe pending is unhealthy yet attached, and reattaching over it
-	// would strand the host on the other end. Mirrors the Rust
-	// reference, which decides by the reader task's liveness. Mutated
-	// only under RelaySwitch.mu.
+	// false while a socket is attached, ready or not. Attachment is
+	// decided by this, never by ready: a host that has not answered yet is
+	// attached, and reattaching over it would strand the host on the other
+	// end. Mirrors the Rust reference, which decides by the reader task's
+	// liveness. Mutated only under RelaySwitch.mu.
 	detached bool
-	// lastError carries the most recent attachment / identity-probe
-	// failure reason for this slot (nil when none). Set when a
-	// synchronous or deferred identity probe fails, cleared when a
-	// deferred probe later passes. Surfaced on the inventory view so
-	// the engine can report WHY a master with visible cartridges is
-	// not routable. Mutated only under RelaySwitch.mu.
-	lastError *string
 }
 
 // RelaySwitch is a cap-aware routing multiplexer for multiple RelayMasters
@@ -406,9 +372,8 @@ type RelaySwitch struct {
 	// the switch dispatches through it at a time.
 	admission *AdmissionController
 	// requests is the unified per-request state (L7): routing, origin, peer
-	// markers, cancel-cascade children, external response channel (used by
-	// the deferred runtime identity probe — this mirror has no execute_cap-
-	// style external caller API), per-stream flow stats, and the rid→xid
+	// markers, cancel-cascade children, the question a host is asked,
+	// external response channel, per-stream flow stats, and the rid→xid
 	// index — one entry, one registration, one termination. Replaces the
 	// retired requestRouting/peerRequests/peerCallParents/
 	// externalResponseChannels maps. Guarded by mu (the table itself is
@@ -429,26 +394,22 @@ type RelaySwitch struct {
 	// frameRx is the switch's inbound stream: frames from the master reader
 	// goroutines, and the end of bringing a held peer request's provider —
 	// one stream, handled in order, so a held request's replay is ordered
-	// with every frame its caller sends after.
+	// with every frame its caller sends after. What a host announces, and its
+	// answers to the switch's questions, its reader takes itself
+	// (takeHostFrame): whether a host is ready waits for nobody to read here.
 	frameRx chan inbound
 	mu      sync.Mutex
-	// pendingProbes queues master indices that went from no attached
-	// cartridge to one in the last RelayNotify update and
-	// therefore need an end-to-end identity probe before their caps may
-	// become routable. handleMasterFrame enqueues; the probe-driver
-	// goroutine (started by StartBackgroundPump) drains and runs the
-	// probe. Buffered + non-blocking enqueue so the frame loop never
-	// stalls while holding sw.mu.
-	pendingProbes chan int
-	// capWatch broadcasts the routable (health-filtered) capabilities
+	// clock is the times this switch asks its hosts by.
+	clock hostClock
+	// capWatch broadcasts the routable capabilities, those of ready hosts, as
 	// wire bytes. Subscribers receive the current snapshot on subscribe
 	// and a fresh one whenever the routable set changes — the engine
-	// readiness signal that flips when a deferred probe makes a master's
-	// caps routable. send_replace semantics: the value persists even
+	// readiness signal that changes when a host has answered and its caps
+	// become routable. send_replace semantics: the value persists even
 	// with zero current receivers.
 	capWatch *capWatch
 	// xidCounter mints unique routing ids (XIDs) for relay-internal
-	// requests such as the deferred identity probe.
+	// requests such as the question a host is asked.
 	xidCounter uint64
 	// bgPumpStarted guards StartBackgroundPump idempotency.
 	bgPumpStarted bool
@@ -457,7 +418,7 @@ type RelaySwitch struct {
 	// it must be decided once per slot and stay stable for the slot's
 	// lifetime. Concurrent AddMaster calls would race on `len(masters)`
 	// — two appenders could both decide they are slot N. The mutex
-	// covers the I/O too (RelayNotify read + identity probe) so the
+	// covers the I/O too (the opening RelayNotify) so the
 	// reattach branch sees a stable view of `masters` for the
 	// duration; contention is bounded by the small slot count.
 	addMasterMu sync.Mutex
@@ -571,10 +532,16 @@ func (r *CapabilitiesReceiver) Changed() []byte {
 	return append([]byte(nil), r.w.value...)
 }
 
+// MasterFrame is a frame of a master, or the end of its connection.
 type MasterFrame struct {
 	MasterIdx int
 	Frame     *Frame
 	Err       error
+	// connection is the one of the slot it came on.
+	connection uint64
+	// taken marks what the reader has already applied: Frame is handed on as
+	// it is, and Err is the refusal of what the host announced.
+	taken bool
 }
 
 // NewRelaySwitch creates a new RelaySwitch with the given socket pairs.
@@ -584,9 +551,17 @@ type MasterFrame struct {
 // to the same slot index; duplicate ids in the constructor list are
 // a wiring bug and surface as a hard `ProtocolError` (without this
 // guard the first reconnect would reattach to whichever slot is
-// found first by the linear scan, leaving the other stuck unhealthy
+// found first by the linear scan, leaving the other never ready
 // forever — the exact bug class this contract closes).
+//
+// Every host joins with the first RelayNotify it sends; joining waits for no
+// answer of its cartridges. A host's caps are routed once it has answered
+// (SubscribeCapabilities tells when).
 func NewRelaySwitch(sockets []SocketPair, policy HostPolicy) (*RelaySwitch, error) {
+	return newRelaySwitch(sockets, policy, standardHostClock)
+}
+
+func newRelaySwitch(sockets []SocketPair, policy HostPolicy, clock hostClock) (*RelaySwitch, error) {
 	if len(sockets) == 0 {
 		return nil, &RelaySwitchError{
 			Type:    RelaySwitchErrorTypeProtocol,
@@ -606,124 +581,83 @@ func NewRelaySwitch(sockets []SocketPair, policy HostPolicy) (*RelaySwitch, erro
 		seen[sp.ID] = true
 	}
 
-	frameRx := make(chan inbound, 100)
-	var masters []*MasterConnection
+	sw := emptySwitch(policy, clock)
 
-	// pendingReader carries a verified master's reader to phase 2 so
-	// reader goroutines are spawned only after every master has
-	// cleared identity verification — mirroring the Rust two-phase
-	// constructor.
-	type pendingReader struct {
-		masterIdx    int
-		socketReader *FrameReader
-	}
-	var pendingReaders []pendingReader
-
-	// Phase 1: For each master, read RelayNotify and verify identity.
-	// Reader goroutines are spawned only after verification succeeds.
+	// Every host's opening is read, and its policy sent, before any is joined:
+	// a host that cannot open ends the construction with nothing started.
+	openings := make([]hostOpening, len(sockets))
 	for masterIdx, sockPair := range sockets {
-		socketReader := NewFrameReader(sockPair.Read)
-		socketWriter := NewFrameWriter(sockPair.Write)
-
-		// Perform handshake (read initial RelayNotify)
-		frame, err := socketReader.ReadFrame()
+		opening, err := openHost(sockPair, policy, fmt.Sprintf("master %d", masterIdx))
 		if err != nil {
 			return nil, err
 		}
-		if frame == nil {
-			return nil, &RelaySwitchError{
-				Type:    RelaySwitchErrorTypeProtocol,
-				Message: "relay connection closed before receiving RelayNotify",
-			}
-		}
-		if frame.FrameType != FrameTypeRelayNotify {
-			return nil, &RelaySwitchError{
-				Type:    RelaySwitchErrorTypeProtocol,
-				Message: fmt.Sprintf("expected RelayNotify, got %d", frame.FrameType),
-			}
-		}
-
-		opening, err := readHostOpening(frame, fmt.Sprintf("master %d", masterIdx))
-		if err != nil {
-			return nil, err
-		}
-
-		// The policy goes first, before the identity probe or anything
-		// routed: the host gives it to each cartridge it connects.
-		if err := socketWriter.WriteFrame(NewPolicyFrame(policy)); err != nil {
-			return nil, &RelaySwitchError{
-				Type:    RelaySwitchErrorTypeProtocol,
-				Message: fmt.Sprintf("master %d: sending the policy failed: %v", masterIdx, err),
-			}
-		}
-
-		// End-to-end identity verification: a cartridge of the host answers a
-		// call. A host with none attached has nothing to check; it joins so
-		// its installed_cartridges attachment errors reach the engine.
-		if err := opening.checkHost(socketReader, socketWriter, fmt.Sprintf("master %d", masterIdx)); err != nil {
-			return nil, &RelaySwitchError{
-				Type:    RelaySwitchErrorTypeProtocol,
-				Message: fmt.Sprintf("master %d: %v", masterIdx, err),
-			}
-		}
-
-		pendingReaders = append(pendingReaders, pendingReader{
-			masterIdx:    masterIdx,
-			socketReader: socketReader,
-		})
-
-		masters = append(masters, &MasterConnection{
-			id:                  sockPair.ID,
-			socketWriter:        socketWriter,
-			manifest:            opening.manifest,
-			limits:              opening.limits,
-			caps:                opening.payload.CapURNs(),
-			installedCartridges: opening.payload.InstalledCartridges,
-			failedChecks:        opening.failed,
-			hostProtocolStats:   opening.payload.HostProtocolStats,
-			healthy:             true,
-		})
+		openings[masterIdx] = opening
 	}
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	for masterIdx, opening := range openings {
+		sw.masters = append(sw.masters, &MasterConnection{id: sockets[masterIdx].ID, detached: true, host: newHostState()})
+		sw.joinHostLocked(masterIdx, opening)
+	}
+	return sw, nil
+}
 
-	sw := &RelaySwitch{
-		masters:                      masters,
+// emptySwitch is a switch no host has joined.
+func emptySwitch(policy HostPolicy, clock hostClock) *RelaySwitch {
+	return &RelaySwitch{
 		capTable:                     []CapTableEntry{},
 		requests:                     NewRequestTable(),
 		drops:                        NewDropCounters(),
 		stragglers:                   NewStragglerCounters(),
 		aggregateInstalledCartridges: []InstalledCartridgeRecord{},
-		frameRx:                      frameRx,
-		pendingProbes:                make(chan int, 256),
+		frameRx:                      make(chan inbound, 100),
+		clock:                        clock,
 		capWatch:                     newCapWatch(),
 		admission:                    NewAdmissionController(),
 		policy:                       policy,
 	}
+}
 
-	// Phase 2: All masters verified — spawn reader goroutines. The same
-	// reader AddMaster uses, so a dying socket detaches the slot the same
-	// way whichever path attached it.
-	for _, pr := range pendingReaders {
-		go sw.readMaster(pr.masterIdx, pr.socketReader)
+// hostOpening is a host's connection once it has opened: what it announced
+// first, and the connection's two ends.
+type hostOpening struct {
+	reader   *FrameReader
+	writer   *FrameWriter
+	manifest []byte
+	limits   Limits
+}
+
+// openHost reads what a host opens its connection with and sends it the
+// policy: that goes first, before a question or anything routed, and the host
+// gives it to each cartridge it connects.
+func openHost(sockPair SocketPair, policy HostPolicy, who string) (hostOpening, error) {
+	opening := hostOpening{reader: NewFrameReader(sockPair.Read), writer: NewFrameWriter(sockPair.Write)}
+	var err error
+	if opening.manifest, opening.limits, err = readOpening(opening.reader, who); err != nil {
+		return opening, err
 	}
-
-	// Seed admission from every master's initial inventory, so the very first
-	// dispatch is gated exactly like every later one.
-	for idx := range sw.masters {
-		if err := sw.configureMasterAdmissionLocked(idx, sw.masters[idx].installedCartridges); err != nil {
-			return nil, err
+	if err := opening.writer.WriteFrame(NewPolicyFrame(policy)); err != nil {
+		return opening, &RelaySwitchError{
+			Type:    RelaySwitchErrorTypeProtocol,
+			Message: fmt.Sprintf("%s: sending the policy failed: %v", who, err),
 		}
 	}
+	return opening, nil
+}
 
-	sw.rebuildCapTable()
-	// rebuildCapabilities (routable, health-filtered) and
-	// rebuildInstalledCartridges (inventory, unfiltered) are independent:
-	// each reads the per-master state directly. Order between them no
-	// longer matters.
-	sw.rebuildInstalledCartridges()
-	sw.rebuildCapabilities()
-	sw.rebuildLimits()
-
-	return sw, nil
+// joinHostLocked joins an opened host in its slot: its reader is started and
+// what it announced is taken. One whose announcement cannot be read joins too,
+// not ready, with why. Caller holds sw.mu.
+func (sw *RelaySwitch) joinHostLocked(masterIdx int, opening hostOpening) {
+	slot := sw.masters[masterIdx]
+	slot.connection++
+	slot.socketWriter = opening.writer
+	slot.limits = opening.limits
+	slot.detached = false
+	go sw.readMaster(masterIdx, slot.connection, opening.reader)
+	if err := sw.hostAnnouncedLocked(masterIdx, opening.manifest, opening.limits); err != nil {
+		fmt.Fprintf(os.Stderr, "[RelaySwitch] host '%s' joined and is not ready: %v\n", slot.id, err)
+	}
 }
 
 // Policy is the policy in force (12.2 §Policy).
@@ -768,19 +702,20 @@ func (sw *RelaySwitch) SetPolicy(policy HostPolicy) error {
 //
 // `sockPair.ID` is the stable identity of the cardinality slot:
 //
-//   - Existing slot, currently UNHEALTHY → reattach in place at the
+//   - Existing slot whose connection is gone → reattach in place at the
 //     existing slot index. The dead master's reader goroutine has
 //     already exited on EOF; the new connection installs a fresh
-//     writer + reader goroutine and clears the unhealthy flag.
-//     `requestRouting` and `capTable` entries keyed by `masterIdx`
-//     stay coherent because the index does not change.
-//   - Existing slot, currently HEALTHY → caller bug
+//     writer + reader goroutine. `requestRouting` and `capTable` entries
+//     keyed by `masterIdx` stay coherent because the index does not change.
+//   - Existing slot, connected → caller bug
 //     (the same master must not be added twice). Surface as a
 //     `RelaySwitchError` so the wiring mistake is fixed instead of
 //     silently growing zombie slots.
 //   - No existing slot with that id → append a fresh slot at
 //     `len(masters)`. The reader goroutine is spawned with that
 //     index baked in.
+//
+// Joining waits for no answer: the host's caps are routed once it has answered.
 //
 // Returns the slot index (stable across reattach).
 func (sw *RelaySwitch) AddMaster(sockPair SocketPair) (int, error) {
@@ -794,9 +729,9 @@ func (sw *RelaySwitch) AddMaster(sockPair SocketPair) (int, error) {
 	for i, m := range sw.masters {
 		if m.id == sockPair.ID {
 			if !m.detached {
-				state := "healthy"
-				if !m.healthy {
-					state = "attached but unhealthy"
+				state := "ready"
+				if !m.ready() {
+					state = "connected but not ready"
 				}
 				sw.mu.Unlock()
 				return 0, &RelaySwitchError{
@@ -825,65 +760,13 @@ func (sw *RelaySwitch) AddMaster(sockPair SocketPair) (int, error) {
 	}
 	sw.mu.Unlock()
 
-	// Handshake: read RelayNotify.
-	socketReader := NewFrameReader(sockPair.Read)
-	socketWriter := NewFrameWriter(sockPair.Write)
-	frame, err := socketReader.ReadFrame()
-	if err != nil {
-		return 0, err
-	}
-	if frame == nil {
-		return 0, &RelaySwitchError{
-			Type:    RelaySwitchErrorTypeProtocol,
-			Message: "AddMaster: relay connection closed before receiving RelayNotify",
-		}
-	}
-	if frame.FrameType != FrameTypeRelayNotify {
-		return 0, &RelaySwitchError{
-			Type:    RelaySwitchErrorTypeProtocol,
-			Message: fmt.Sprintf("AddMaster: expected RelayNotify, got %d", frame.FrameType),
-		}
-	}
-	who := fmt.Sprintf("new master %d", masterIdx)
-	opening, err := readHostOpening(frame, who)
+	// SetPolicy holds addMasterMu, which this call holds, so the policy sent
+	// here is the one in force.
+	opening, err := openHost(sockPair, sw.policy, fmt.Sprintf("new master %d", masterIdx))
 	if err != nil {
 		return 0, err
 	}
 
-	// The current policy goes first, before the identity probe or anything
-	// routed. SetPolicy holds addMasterMu, which this call holds.
-	if err := socketWriter.WriteFrame(NewPolicyFrame(sw.policy)); err != nil {
-		return 0, &RelaySwitchError{
-			Type:    RelaySwitchErrorTypeProtocol,
-			Message: fmt.Sprintf("AddMaster master %d: sending the policy failed: %v", masterIdx, err),
-		}
-	}
-
-	// End-to-end identity verification — the runtime counterpart of the
-	// synchronous probe NewRelaySwitch runs. Mirrors Rust add_master:
-	// whenever the (re)attaching host advertises at least one cap, prove
-	// its handler chain answers identity end-to-end BEFORE its caps
-	// become routable. The probe must run on the synchronous socket here
-	// (before the reader goroutine is spawned) so its reply frames are
-	// not stolen by the per-master reader.
-	//
-	// A cartridge that does not pass leaves the host to the next. A host that
-	// is not ready still joins, but as UNHEALTHY: its installed_cartridges stay
-	// visible to the inventory aggregate while its caps are held out of the
-	// routing table. We do NOT error out — that would make the whole reattach
-	// fail and hide the inventory.
-	var identityFailure *string
-	if err := opening.checkHost(socketReader, socketWriter, who); err != nil {
-		msg := fmt.Sprintf("%s: %v", who, err)
-		identityFailure = &msg
-	}
-	installed := opening.payload.InstalledCartridges
-	healthyAtRegister := identityFailure == nil
-
-	// Spawn reader goroutine bound to masterIdx.
-	go sw.readMaster(masterIdx, socketReader)
-
-	// Commit the connection state into the slot.
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 	if existingIdx < 0 {
@@ -900,21 +783,9 @@ func (sw *RelaySwitch) AddMaster(sockPair SocketPair) (int, error) {
 				),
 			}
 		}
-		sw.masters = append(sw.masters, &MasterConnection{
-			id:                  sockPair.ID,
-			socketWriter:        socketWriter,
-			manifest:            opening.manifest,
-			limits:              opening.limits,
-			caps:                opening.payload.CapURNs(),
-			installedCartridges: installed,
-			failedChecks:        opening.failed,
-			hostProtocolStats:   opening.payload.HostProtocolStats,
-			healthy:             healthyAtRegister,
-			lastError:           identityFailure,
-		})
+		sw.masters = append(sw.masters, &MasterConnection{id: sockPair.ID, detached: true, host: newHostState()})
 	} else {
-		slot := sw.masters[masterIdx]
-		if slot.id != sockPair.ID {
+		if slot := sw.masters[masterIdx]; slot.id != sockPair.ID {
 			return 0, &RelaySwitchError{
 				Type: RelaySwitchErrorTypeProtocol,
 				Message: fmt.Sprintf(
@@ -923,30 +794,11 @@ func (sw *RelaySwitch) AddMaster(sockPair SocketPair) (int, error) {
 				),
 			}
 		}
-		// In-place mutation. The dead master's reader goroutine
-		// has already exited on EOF (Go goroutines aren't
-		// cancellable; we rely on the natural EOF exit).
-		slot.socketWriter = socketWriter
-		slot.manifest = opening.manifest
-		slot.limits = opening.limits
-		slot.caps = opening.payload.CapURNs()
-		slot.installedCartridges = installed
-		slot.failedChecks = opening.failed
-		slot.hostProtocolStats = opening.payload.HostProtocolStats
-		slot.healthy = healthyAtRegister
-		slot.lastError = identityFailure
-		slot.detached = false
+		// The end of the former connection may still wait to be read: what it
+		// left is ended before the new one begins.
+		sw.handleMasterDeath(masterIdx)
 	}
-
-	if err := sw.configureMasterAdmissionLocked(masterIdx, installed); err != nil {
-		return 0, err
-	}
-
-	sw.rebuildCapTable()
-	sw.rebuildInstalledCartridges()
-	sw.rebuildCapabilities()
-	sw.rebuildLimits()
-
+	sw.joinHostLocked(masterIdx, opening)
 	return masterIdx, nil
 }
 
@@ -955,14 +807,14 @@ func (sw *RelaySwitch) AddMaster(sockPair SocketPair) (int, error) {
 // in `AddMaster` matches against this id so a reconnecting host
 // lands back in the same slot index — preserving routing entries
 // keyed by index. Re-adding the same id while the slot is still
-// healthy is a wiring bug and is rejected.
+// connected is a wiring bug and is rejected.
 type SocketPair struct {
 	ID    string
 	Read  net.Conn
 	Write net.Conn
 }
 
-// Capabilities returns the aggregate capabilities of all healthy masters
+// Capabilities returns the routable capabilities: those of every ready host
 func (sw *RelaySwitch) Capabilities() []byte {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
@@ -971,7 +823,7 @@ func (sw *RelaySwitch) Capabilities() []byte {
 	return result
 }
 
-// InstalledCartridges returns the aggregate installed cartridge identities of all healthy masters
+// InstalledCartridges returns every installed cartridge the hosts announced, each as its host gave it
 func (sw *RelaySwitch) InstalledCartridges() []InstalledCartridgeRecord {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
@@ -1021,8 +873,7 @@ func (sw *RelaySwitch) masterInitialCreditLocked(destIdx int) uint64 {
 // SubscribeCapabilities subscribes to changes in the *routable* capability
 // set. The returned receiver yields the current capabilities snapshot
 // immediately (Borrow) and a fresh snapshot every time the routable set
-// changes — including when a deferred identity probe completes and a
-// previously-unhealthy master's caps become routable. An engine-facing
+// changes — including when a host answers and its caps become routable. An engine-facing
 // relay uses this to advertise readiness tied to master health, not to
 // mere inventory presence. Mirrors Rust's `subscribe_capabilities`.
 func (sw *RelaySwitch) SubscribeCapabilities() *CapabilitiesReceiver {
@@ -1085,15 +936,11 @@ func (sw *RelaySwitch) SetTerminateObserver(observer TerminateObserver) {
 	sw.requests.SetTerminateObserver(observer)
 }
 
-// StartBackgroundPump spawns the persistent frame-drain pump and the
-// runtime identity-probe driver. The pump consumes frames from every
-// master through handleMasterFrame (the same dispatch path the
+// StartBackgroundPump spawns the persistent frame-drain pump. The pump consumes
+// frames from every master through handleMasterFrame (the same dispatch path the
 // per-execution ReadFromMasters callers use); pass-through frames it
-// returns have no owner in the background path and are discarded. The
-// probe driver drains pendingProbes and runs an end-to-end identity probe
-// against each master that went from no attached cartridge to one, gating
-// cap-table publication on probe success. Idempotent — a second call is a
-// no-op. Mirrors Rust's start_background_pump + spawn_identity_probe_driver.
+// returns have no owner in the background path and are discarded. Idempotent — a
+// second call is a no-op. Mirrors Rust's start_background_pump.
 func (sw *RelaySwitch) StartBackgroundPump() {
 	sw.mu.Lock()
 	if sw.bgPumpStarted {
@@ -1106,182 +953,12 @@ func (sw *RelaySwitch) StartBackgroundPump() {
 	go func() {
 		for {
 			// Pass-through frames and pass-through errors have no owner
-			// in the background path; keep draining so RelayNotify
-			// capability updates and probe responses are serviced.
+			// in the background path.
 			if _, err := sw.ReadFromMasters(); err != nil {
 				continue
 			}
 		}
 	}()
-
-	go sw.runProbeDriver()
-}
-
-// runProbeDriver serially drains pendingProbes and probes each named
-// master. It flips one that is ready healthy and rebuilds the cap table so
-// its cartridges' caps become routable; it keeps one that is not unhealthy
-// and stamps lastError. Mirrors Rust's spawn_identity_probe_driver.
-func (sw *RelaySwitch) runProbeDriver() {
-	for masterIdx := range sw.pendingProbes {
-		err := sw.runIdentityProbeViaRelay(masterIdx)
-
-		sw.mu.Lock()
-		if masterIdx >= 0 && masterIdx < len(sw.masters) {
-			if err == nil {
-				sw.masters[masterIdx].healthy = true
-				sw.masters[masterIdx].lastError = nil
-			} else {
-				sw.masters[masterIdx].healthy = false
-				msg := err.Error()
-				sw.masters[masterIdx].lastError = &msg
-			}
-			// Only the health-filtered surfaces depend on this flip.
-			sw.rebuildCapTable()
-			sw.rebuildCapabilities()
-		}
-		sw.mu.Unlock()
-	}
-}
-
-// identityProbeAnswerTimeout is how long a cartridge's answer to the identity
-// probe is waited for once it is running.
-const identityProbeAnswerTimeout = 10 * time.Second
-
-// IdentityProbeTimeout is how long the identity probe of a master waits for
-// its echo. The probe is addressed to a cartridge, and a host starts a
-// cartridge that is not running to answer it, so the probe waits as long as a
-// host gives a start (CartridgeStartTimeout) and then for the answer. A start
-// that fails is answered at once, with the host's reason. Mirrors the
-// reference IDENTITY_PROBE_TIMEOUT.
-const IdentityProbeTimeout = CartridgeStartTimeout + identityProbeAnswerTimeout
-
-// runIdentityProbeViaRelay checks a registered master's cartridges until it is
-// known whether it is ready (hostReadinessOf), marking each that does not pass
-// in its inventory. An error says why it is not ready. Mirrors Rust's
-// run_identity_probe_via_relay.
-func (sw *RelaySwitch) runIdentityProbeViaRelay(masterIdx int) error {
-	return checkCartridgesInTurn(
-		func() []InstalledCartridgeRecord {
-			sw.mu.Lock()
-			defer sw.mu.Unlock()
-			if masterIdx < 0 || masterIdx >= len(sw.masters) {
-				return nil
-			}
-			return append([]InstalledCartridgeRecord(nil), sw.masters[masterIdx].installedCartridges...)
-		},
-		func(target CartridgeAddress) error { return sw.probeIdentityOf(masterIdx, target) },
-		func(target CartridgeAddress, why string) {
-			sw.mu.Lock()
-			defer sw.mu.Unlock()
-			master := sw.masters[masterIdx]
-			master.failedChecks.add(target, why)
-			master.failedChecks.mark(master.installedCartridges)
-			held := RelayNotifyCapabilitiesPayload{InstalledCartridges: master.installedCartridges}
-			master.caps = held.CapURNs()
-			sw.rebuildInstalledCartridges()
-			sw.rebuildCapabilities()
-		},
-	)
-}
-
-// probeIdentityOf runs an end-to-end CAP_IDENTITY probe against one cartridge
-// of a master through the relay's normal master writer + reader path. The
-// probe is registered on the unified request table (L7) exactly like any
-// other request — origin nil (external), destination masterIdx, external
-// channel `ch` — so its reply frames route back through handleMasterFrame's
-// normal response-continuation path (RouteBack::External) instead of a
-// bespoke interception map. Whatever the outcome (success, failure, or
-// timeout) the entry is unconditionally terminated on exit — the success and
-// failure paths already self-terminate via handleMasterFrame's End/Err
-// handling; the final Terminate call here only matters for the timeout case,
-// where it is the sole cleanup path. A cartridge that does not pass is a
-// cartridgeCheckError; any other error is the host's. Mirrors Rust's
-// probe_identity_of + register_external.
-func (sw *RelaySwitch) probeIdentityOf(masterIdx int, target CartridgeAddress) error {
-	probeTimeout := IdentityProbeTimeout
-
-	rid := NewMessageIdRandom()
-	xid := NewMessageIdFromUint(atomic.AddUint64(&sw.xidCounter, 1))
-	key := RequestKey{Xid: xid, Rid: rid}
-
-	// Buffered so handleMasterFrame's delivery (under sw.mu) never blocks
-	// for the bounded probe response (REQ echo is STREAM_START + CHUNK +
-	// STREAM_END + END, or a single ERR).
-	ch := make(chan Frame, 64)
-
-	// Register the request and send all five probe frames under sw.mu so
-	// the writes don't interleave with other master writers (the relay
-	// serialises every switch→master write through sw.mu).
-	sw.mu.Lock()
-	if masterIdx < 0 || masterIdx >= len(sw.masters) {
-		sw.mu.Unlock()
-		return fmt.Errorf("runtime identity probe: master index %d out of range", masterIdx)
-	}
-	probeCap := standard.CapIdentity
-	state := NewRequestState(
-		RequestRoutingEntry{SourceMasterIdx: nil, DestinationMasterIdx: masterIdx},
-		nil,
-		ch,
-		false,
-		sw.masterInitialCreditLocked(masterIdx),
-	).WithCapUrn(&probeCap)
-	if regErr := sw.requests.Register(key, state); regErr != nil {
-		sw.mu.Unlock()
-		return fmt.Errorf("runtime identity probe registration failed: %w", regErr)
-	}
-	writer := sw.masters[masterIdx].socketWriter
-
-	seq := NewSeqAssigner()
-	var sendErr error
-	frames := identityProbeFrames(rid, xid)
-	target.Stamp(frames[0])
-	for _, fr := range frames {
-		seq.Assign(fr)
-		if werr := writer.WriteFrame(fr); werr != nil {
-			sendErr = werr
-			break
-		}
-	}
-	sw.mu.Unlock()
-
-	probeErr := func() error {
-		if sendErr != nil {
-			return fmt.Errorf("identity probe send failed: %w", sendErr)
-		}
-
-		timeout := time.After(probeTimeout)
-		var echo identityEcho
-		for {
-			select {
-			case <-timeout:
-				return &cartridgeCheckError{checkSilent, fmt.Sprintf("runtime identity probe timed out after %v", probeTimeout)}
-			case fr, ok := <-ch:
-				if !ok {
-					return fmt.Errorf("runtime identity probe channel closed before END")
-				}
-				done, err := echo.accept(&fr)
-				if err != nil {
-					return &cartridgeCheckError{checkFailed, err.Error()}
-				}
-				if done {
-					return nil
-				}
-			}
-		}
-	}()
-
-	// Always terminate the request on exit — whether the probe succeeded,
-	// failed, or timed out. Leaking the entry would waste memory and
-	// confuse introspection over time (L7).
-	kind := TerminalKindEnd
-	if probeErr != nil {
-		kind = TerminalKindErr
-	}
-	sw.mu.Lock()
-	sw.requests.Terminate(key, kind)
-	sw.mu.Unlock()
-
-	return probeErr
 }
 
 // SlotAcceptsAttach reports whether AddMaster(id) is legitimate RIGHT
@@ -1289,9 +966,8 @@ func (sw *RelaySwitch) probeIdentityOf(masterIdx int, target CartridgeAddress) e
 // that reconnects on every control-plane event must ask this BEFORE
 // dialling — AddMaster can only learn the answer after consuming a fresh
 // socket, and a socket dialled into an attached slot is a duplicate
-// connection the host side has to refuse. A slot that is merely
-// UNHEALTHY (identity probe pending or failed) with its socket open is
-// still attached. Mirrors Rust RelaySwitch::slot_accepts_attach.
+// connection the host side has to refuse. A slot whose host has not
+// answered yet, with its socket open, is still attached. Mirrors Rust RelaySwitch::slot_accepts_attach.
 func (sw *RelaySwitch) SlotAcceptsAttach(id string) bool {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
@@ -1304,12 +980,9 @@ func (sw *RelaySwitch) SlotAcceptsAttach(id string) bool {
 }
 
 // deliverExternal attempts a non-blocking send onto an external response
-// channel (the deferred runtime identity probe is this mirror's only
-// consumer — there is no execute_cap-style external-caller API). Returns
-// false if the buffer is full, which the caller counts as a channel_closed
-// drop for observability rather than blocking indefinitely while holding
-// sw.mu. In this port's usage (bounded identity-probe response streams)
-// the buffer should never actually fill.
+// channel. Returns false if the buffer is full, which the caller counts as a
+// channel_closed drop for observability rather than blocking indefinitely while
+// holding sw.mu.
 func deliverExternal(ch chan<- Frame, frame Frame) bool {
 	select {
 	case ch <- frame:
@@ -1561,28 +1234,59 @@ func (sw *RelaySwitch) SendToMaster(frame *Frame, preferredCap *string) error {
 // death is handed to the pump, because that hand-off blocks until the pump
 // drains frameRx, and a reattach for this id is legitimate from the instant
 // the connection is gone, not from whenever the pump gets around to it.
-func (sw *RelaySwitch) readMaster(idx int, socketReader *FrameReader) {
-	detach := func() {
-		sw.mu.Lock()
-		if idx < len(sw.masters) {
-			sw.masters[idx].detached = true
-		}
-		sw.mu.Unlock()
-	}
+//
+// What the host announces, and its answers to the switch's questions, are
+// taken here (takeHostFrame), in the order the host sent them.
+func (sw *RelaySwitch) readMaster(idx int, connection uint64, socketReader *FrameReader) {
 	for {
 		f, err := socketReader.ReadFrame()
+		if err == nil && f == nil {
+			err = fmt.Errorf("EOF")
+		}
 		if err != nil {
-			detach()
-			sw.frameRx <- inbound{master: &MasterFrame{MasterIdx: idx, Frame: nil, Err: err}}
+			sw.mu.Lock()
+			if sw.masters[idx].connection == connection {
+				sw.masters[idx].detached = true
+				sw.forgetHostLocked(idx)
+				sw.rebuildRoutingLocked()
+			}
+			sw.mu.Unlock()
+			sw.frameRx <- inbound{master: &MasterFrame{MasterIdx: idx, Err: err, connection: connection}}
 			return
 		}
-		if f == nil {
-			detach()
-			sw.frameRx <- inbound{master: &MasterFrame{MasterIdx: idx, Frame: nil, Err: fmt.Errorf("EOF")}}
-			return
+		item := &MasterFrame{MasterIdx: idx, Frame: f, connection: connection}
+		if sw.takeHostFrame(item) && item.Frame == nil && item.Err == nil {
+			continue
 		}
-		sw.frameRx <- inbound{master: &MasterFrame{MasterIdx: idx, Frame: f, Err: nil}}
+		sw.frameRx <- inbound{master: item}
 	}
+}
+
+// takeHostFrame applies a frame by which a host speaks for itself: what it
+// announces, which is then handed on for who watches, and its answer to a
+// question, which is nobody else's. It reports whether the frame was one.
+func (sw *RelaySwitch) takeHostFrame(item *MasterFrame) bool {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	if sw.masters[item.MasterIdx].connection != item.connection {
+		return false
+	}
+	if item.Frame.FrameType != FrameTypeRelayNotify && !sw.answersQuestionLocked(item.Frame) {
+		return false
+	}
+	item.Frame, item.Err = sw.handleMasterFrame(item.MasterIdx, item.Frame)
+	item.taken = true
+	return true
+}
+
+// answersQuestionLocked reports whether frame is a host's answer to a question
+// of the switch. Caller holds sw.mu.
+func (sw *RelaySwitch) answersQuestionLocked(frame *Frame) bool {
+	if frame.RoutingId == nil {
+		return false
+	}
+	state := sw.requests.Get(RequestKey{Xid: *frame.RoutingId, Rid: frame.Id})
+	return state != nil && state.hostQuestion != nil
 }
 
 // ReadFromMasters blocks until a frame is available from any master
@@ -1601,22 +1305,22 @@ func (sw *RelaySwitch) ReadFromMasters() (*Frame, error) {
 		}
 		masterFrame := *item.master
 
-		if masterFrame.Err != nil {
-			sw.mu.Lock()
-			sw.handleMasterDeath(masterFrame.MasterIdx)
-			sw.mu.Unlock()
-			continue
-		}
-
-		if masterFrame.Frame == nil {
-			// EOF
-			sw.mu.Lock()
-			sw.handleMasterDeath(masterFrame.MasterIdx)
-			sw.mu.Unlock()
-			continue
+		if masterFrame.taken {
+			return masterFrame.Frame, masterFrame.Err
 		}
 
 		sw.mu.Lock()
+		if sw.masters[masterFrame.MasterIdx].connection != masterFrame.connection {
+			// The host has connected anew since: what its former connection
+			// left was ended then.
+			sw.mu.Unlock()
+			continue
+		}
+		if masterFrame.Err != nil {
+			sw.handleMasterDeath(masterFrame.MasterIdx)
+			sw.mu.Unlock()
+			continue
+		}
 		resultFrame, err := sw.handleMasterFrame(masterFrame.MasterIdx, masterFrame.Frame)
 		sw.mu.Unlock()
 
@@ -1692,11 +1396,20 @@ func admissionKeyFor(masterIdx int, record *InstalledCartridgeRecord) AdmissionK
 	return key
 }
 
-// configureMasterAdmissionLocked refreshes every admission slot this master
-// advertises and marks the rest of its slots unavailable. Caller must hold
-// sw.mu. Mirrors Rust configure_master_admission.
-func (sw *RelaySwitch) configureMasterAdmissionLocked(masterIdx int, cartridges []InstalledCartridgeRecord) error {
-	available := make(map[AdmissionKey]struct{}, len(cartridges))
+// admissionCapacities is the admission slot of one attached cartridge: its key
+// and the capacities of its pools.
+type admissionCapacities struct {
+	key   AdmissionKey
+	pools map[string]uint64
+}
+
+// masterAdmission is the admission slots of the cartridges a master attaches.
+// An error says why its announcement cannot be taken: an attached cartridge
+// without its runtime stats or its pools, or one attached twice. Mirrors Rust
+// configure_master_admission's reading.
+func masterAdmission(masterIdx int, cartridges []InstalledCartridgeRecord) ([]admissionCapacities, error) {
+	var slots []admissionCapacities
+	seen := make(map[AdmissionKey]struct{}, len(cartridges))
 	for i := range cartridges {
 		record := &cartridges[i]
 		// A cartridge its host did not attach is not in the cap table, so
@@ -1705,7 +1418,7 @@ func (sw *RelaySwitch) configureMasterAdmissionLocked(masterIdx int, cartridges 
 			continue
 		}
 		if record.RuntimeStats == nil {
-			return &RelaySwitchError{
+			return nil, &RelaySwitchError{
 				Type: RelaySwitchErrorTypeProtocol,
 				Message: fmt.Sprintf(
 					"cartridge '%s' on master %d is missing mandatory v4 runtime_stats",
@@ -1715,23 +1428,34 @@ func (sw *RelaySwitch) configureMasterAdmissionLocked(masterIdx int, cartridges 
 		key := admissionKeyFor(masterIdx, record)
 		// Two artifacts of one identity on a master are refused by its host
 		// when they attach, so each key here is one cartridge.
-		if _, seen := available[key]; seen {
-			return &RelaySwitchError{
+		if _, twice := seen[key]; twice {
+			return nil, &RelaySwitchError{
 				Type: RelaySwitchErrorTypeProtocol,
 				Message: fmt.Sprintf(
 					"master %d advertises cartridge %s attached twice: a host refuses two artifacts of one identity",
 					masterIdx, CartridgeAddressOf(record)),
 			}
 		}
-		capacities, err := poolCapacities(record.RuntimeStats, record.Id)
+		seen[key] = struct{}{}
+		pools, err := poolCapacities(record.RuntimeStats, record.Id)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		available[key] = struct{}{}
-		sw.admission.ConfigurePools(key, capacities)
+		slots = append(slots, admissionCapacities{key, pools})
+	}
+	return slots, nil
+}
+
+// configureMasterAdmissionLocked refreshes every admission slot this master
+// advertises and marks the rest of its slots unavailable. Caller must hold
+// sw.mu. Mirrors Rust configure_master_admission.
+func (sw *RelaySwitch) configureMasterAdmissionLocked(masterIdx int, slots []admissionCapacities) {
+	available := make(map[AdmissionKey]struct{}, len(slots))
+	for _, slot := range slots {
+		available[slot.key] = struct{}{}
+		sw.admission.ConfigurePools(slot.key, slot.pools)
 	}
 	sw.admission.ReconcileMaster(masterIdx, available)
-	return nil
 }
 
 // poolCapacities converts one record's advertised pool map into the
@@ -2223,6 +1947,11 @@ func (sw *RelaySwitch) handleMasterFrame(sourceIdx int, frame *Frame) (*Frame, e
 				}
 			}
 
+			if state.hostQuestion != nil {
+				sw.questionFrameLocked(state.hostQuestion, frame)
+				return nil, nil
+			}
+
 			if state.Origin == nil {
 				if state.ExternalChannel != nil {
 					// Deliver to the external response channel (keep XID).
@@ -2311,100 +2040,32 @@ func (sw *RelaySwitch) handleMasterFrame(sourceIdx int, frame *Frame) (*Frame, e
 		return nil, nil
 
 	case FrameTypeRelayNotify:
-		// Capability update from host — update our cap table. The manifest
-		// and the limits are both read before anything is changed: a
-		// RelayNotify missing either, or with a limit that is not a positive
-		// integer, ends the master and leaves what it last said.
+		// What the host announces, whole. The manifest and the limits are both
+		// read before anything is changed: a RelayNotify missing either, or
+		// with a limit that is not a positive integer, is refused and leaves
+		// what the host last said.
+		if sourceIdx < 0 || sourceIdx >= len(sw.masters) {
+			return nil, &RelaySwitchError{
+				Type:    RelaySwitchErrorTypeProtocol,
+				Message: fmt.Sprintf("RelayNotify from master %d, which this switch does not have", sourceIdx),
+			}
+		}
+		refused := func(err error) error {
+			return &RelaySwitchError{
+				Type:    RelaySwitchErrorTypeProtocol,
+				Message: fmt.Sprintf("master %d: %v", sourceIdx, err),
+			}
+		}
 		manifest, err := frame.RelayNotifyManifest()
 		if err != nil {
-			return nil, &RelaySwitchError{
-				Type:    RelaySwitchErrorTypeProtocol,
-				Message: fmt.Sprintf("master %d: %v", sourceIdx, err),
-			}
+			return nil, refused(err)
 		}
-		newLimits, err := frame.RelayNotifyLimits()
+		limits, err := frame.RelayNotifyLimits()
 		if err != nil {
-			return nil, &RelaySwitchError{
-				Type:    RelaySwitchErrorTypeProtocol,
-				Message: fmt.Sprintf("master %d: %v", sourceIdx, err),
-			}
+			return nil, refused(err)
 		}
-
-		payload, err := parseRelayNotifyPayload(manifest)
-		if err != nil {
-			// A master whose manifest is malformed (a cap that is no cap
-			// URN, caps without the identity) is routed to no more: it is
-			// unhealthy, and its error says why.
-			if sourceIdx < 0 || sourceIdx >= len(sw.masters) {
-				return nil, notifyRefused(fmt.Sprintf("master %d", sourceIdx), err)
-			}
-			master := sw.masters[sourceIdx]
-			refused := notifyRefused(fmt.Sprintf("master '%s'", master.id), err)
-			reason := refused.Error()
-			master.healthy = false
-			master.lastError = &reason
-			sw.rebuildCapTable()
-			sw.rebuildCapabilities()
-			sw.rebuildInstalledCartridges()
-			sw.rebuildLimits()
-			return nil, refused
-		}
-		if sourceIdx < 0 || sourceIdx >= len(sw.masters) {
-			// No master at this index — the slot's reader will exit on
-			// its own. Forward the frame to the engine (visibility) and
-			// drop the update, matching Rust.
-			return frame, nil
-		}
-
-		// Detect the transition from no attached cartridge to one. The
-		// initial RelayNotify (during construction / AddMaster) skipped
-		// the identity probe while none was attached; if the host now
-		// attaches one we must probe it end-to-end before its caps become
-		// routable. The master is held UNHEALTHY (so the cap_table rebuild
-		// below excludes it) until the probe driver confirms identity.
-		// Mirrors Rust's RelayNotify branch.
-		sw.masters[sourceIdx].failedChecks.mark(payload.InstalledCartridges)
-		newCaps := payload.CapURNs()
-		probeRequired := !hasAttached(sw.masters[sourceIdx].installedCartridges) && hasAttached(payload.InstalledCartridges)
-
-		// Apply the update. installed_cartridges and limits are
-		// observation-only inventory the engine wants immediately; caps
-		// are written too so update lookups stay consistent, but when a
-		// probe is required we mark the master unhealthy below so the
-		// cap_table rebuild excludes its caps.
-		sw.masters[sourceIdx].caps = newCaps
-		sw.masters[sourceIdx].installedCartridges = payload.InstalledCartridges
-		// Refresh admission from the fresh inventory: a cartridge that left it
-		// goes unavailable (starting its grace window), one that returned is
-		// configured again, which releases anything queued on it.
-		if err := sw.configureMasterAdmissionLocked(sourceIdx, payload.InstalledCartridges); err != nil {
+		if err := sw.hostAnnouncedLocked(sourceIdx, manifest, limits); err != nil {
 			return nil, err
-		}
-		sw.masters[sourceIdx].hostProtocolStats = payload.HostProtocolStats
-		sw.masters[sourceIdx].manifest = manifest
-		sw.masters[sourceIdx].limits = newLimits
-		if probeRequired {
-			sw.masters[sourceIdx].healthy = false
-			msg := "runtime identity probe pending — caps held back from routing"
-			sw.masters[sourceIdx].lastError = &msg
-		}
-
-		// Rebuild aggregate cap table, inventory, the wire-byte snapshot,
-		// and limits. cap_table / capabilities are health-filtered so an
-		// unhealthy master's caps don't surface as dispatch targets until
-		// the probe driver flips it healthy; inventory is NOT filtered.
-		sw.rebuildCapTable()
-		sw.rebuildInstalledCartridges()
-		sw.rebuildCapabilities()
-		sw.rebuildLimits()
-
-		if probeRequired {
-			// Hand off to the probe driver without blocking under sw.mu.
-			select {
-			case sw.pendingProbes <- sourceIdx:
-			default:
-				go func(i int) { sw.pendingProbes <- i }(sourceIdx)
-			}
 		}
 
 		// Pass through to the engine for visibility (matches Rust, which
@@ -2416,33 +2077,25 @@ func (sw *RelaySwitch) handleMasterFrame(sourceIdx int, frame *Frame) (*Frame, e
 	}
 }
 
-// handleMasterDeath handles master death: marks the slot unhealthy, terminates
+// handleMasterDeath handles master death: marks the slot detached, terminates
 // every pending request routed to it (MasterDied) with a synthetic ERR
-// delivered to whoever was waiting, and rebuilds the health-filtered tables.
+// delivered to whoever was waiting, and rebuilds what is derived from the hosts.
 func (sw *RelaySwitch) handleMasterDeath(masterIdx int) {
 	// Every slot behind this master goes unavailable. Queued work is NOT
 	// failed here: it rides the admission grace window in case the master
 	// reconnects. Mirrors Rust's admission.disable_master on master death.
 	sw.admission.DisableMaster(masterIdx)
 
-	// The slot is DETACHED from here on, whatever the health flag said:
-	// the connection is declared dead, so the slot is reattachable to
-	// AddMaster / SlotAcceptsAttach. Before the already-handled
-	// short-circuit below — an unhealthy-but-attached slot (probe
-	// pending) whose socket then closes must detach too, or the host
-	// could never reconnect to it.
+	// The slot is DETACHED from here on: the connection is declared dead, so
+	// it is reattachable to AddMaster / SlotAcceptsAttach, no call is routed to
+	// it, and what the host was asked is forgotten.
 	sw.masters[masterIdx].detached = true
+	sw.forgetHostLocked(masterIdx)
 
 	// The requests held for its cartridges have nobody left to answer.
 	if sw.peerProviding != nil {
 		sw.peerProviding.holds.forgetSource(masterIdx)
 	}
-
-	if !sw.masters[masterIdx].healthy {
-		return
-	}
-
-	sw.masters[masterIdx].healthy = false
 
 	// Find all pending requests routed to this master.
 	deadKeys := sw.requests.KeysWhere(func(s *RequestState) bool {
@@ -2474,31 +2127,37 @@ func (sw *RelaySwitch) handleMasterDeath(masterIdx int) {
 			}
 		} else {
 			srcIdx := *state.Origin
-			if srcIdx >= 0 && srcIdx < len(sw.masters) && sw.masters[srcIdx].healthy {
+			if srcIdx >= 0 && srcIdx < len(sw.masters) && !sw.masters[srcIdx].detached {
 				_ = sw.masters[srcIdx].socketWriter.WriteFrame(errFrame)
 			}
 		}
 	}
 
+	sw.rebuildRoutingLocked()
+}
+
+// rebuildRoutingLocked derives what the switch shows and routes by from what
+// its hosts last announced and whether each is ready: the cap table, the
+// inventory, the routable snapshot and the limits. Caller holds sw.mu.
+func (sw *RelaySwitch) rebuildRoutingLocked() {
 	sw.rebuildCapTable()
-	sw.rebuildCapabilities()
 	sw.rebuildInstalledCartridges()
+	sw.rebuildCapabilities()
 	sw.rebuildLimits()
 }
 
-// rebuildCapTable rebuilds the cap table from all healthy masters
+// rebuildCapTable rebuilds the cap table: the caps of exactly what each ready
+// host's last announcement attaches.
 func (sw *RelaySwitch) rebuildCapTable() {
 	sw.capTable = []CapTableEntry{}
 	for idx, master := range sw.masters {
-		if !master.healthy {
-			continue
-		}
+		routed := master.routed()
 		for i := range master.installedCartridges {
 			record := &master.installedCartridges[i]
-			if record.AttachmentError != nil {
+			address := CartridgeAddressOf(record)
+			if _, serves := routed[address.String()]; !serves {
 				continue
 			}
-			address := CartridgeAddressOf(record)
 			// Each cap is the one its definition holds, parsed when the
 			// master's RelayNotify was read: a RelayNotify naming a cap that
 			// is no cap URN is refused whole, so none reaches the table.
@@ -2537,12 +2196,12 @@ func installedIdentityKey(ic InstalledCartridgeRecord) string {
 }
 
 // rebuildInstalledCartridges rebuilds the aggregate installed-cartridge
-// INVENTORY view. This is deliberately NOT health-filtered: it is what is
+// INVENTORY view. This is deliberately NOT filtered by readiness: it is what is
 // physically installed and known to ANY master, regardless of current
 // per-master reachability. Filtering by master health caused the "all
 // cartridges disappeared" symptom on every transient master flap. The
 // reachability story lives in RuntimeStats.Running per cartridge, not in
-// whether the parent master happens to be unhealthy at this tick. Dedup
+// whether its host happens not to be ready at this tick. Dedup
 // is on the full identity tuple. One host may refuse a copy of a cartridge
 // another host serves: both records stay, or the refusal would be said
 // nowhere. The attached ones come first: they serve, and are what a lookup by
@@ -2568,19 +2227,20 @@ func (sw *RelaySwitch) rebuildInstalledCartridges() {
 }
 
 // rebuildCapabilities rebuilds the ROUTABLE capabilities wire bytes — the
-// union of every HEALTHY master's installed cartridges (so a cap only
-// surfaces here once its master is identity-verified and routable). This
+// union of every READY host's installed cartridges (so a cap only
+// surfaces here once its host has answered and it is routable). This
 // is the engine-readiness signal, distinct from the inventory aggregate
-// (which is deliberately NOT health-filtered). On an actual change it
+// (which is deliberately NOT filtered by readiness). On an actual change it
 // publishes the new snapshot to the capabilities watch via send_replace
-// semantics, so a deferred probe completing — which flips a master
-// healthy and adds its caps here — wakes subscribers without a notify
-// storm from unrelated rebuilds.
+// semantics, so a host's answer — which adds its caps here — wakes
+// subscribers without a notify storm from unrelated rebuilds.
 func (sw *RelaySwitch) rebuildCapabilities() {
 	seen := make(map[string]bool)
 	routable := []InstalledCartridgeRecord{}
+	discovered := true
 	for _, master := range sw.masters {
-		if !master.healthy {
+		discovered = discovered && master.discovered
+		if !master.ready() {
 			continue
 		}
 		for _, ic := range master.installedCartridges {
@@ -2591,7 +2251,7 @@ func (sw *RelaySwitch) rebuildCapabilities() {
 			}
 		}
 	}
-	manifest := RelayNotifyCapabilitiesPayload{InstalledCartridges: routable}
+	manifest := RelayNotifyCapabilitiesPayload{Discovered: discovered, InstalledCartridges: routable}
 	data, _ := json.Marshal(manifest)
 
 	if !bytes.Equal(data, sw.capabilities) {
@@ -2608,7 +2268,7 @@ func (sw *RelaySwitch) rebuildLimits() {
 	minInitialCredit := maxInt
 
 	for _, master := range sw.masters {
-		if master.healthy {
+		if master.ready() {
 			if master.limits.MaxFrame < minFrame {
 				minFrame = master.limits.MaxFrame
 			}
@@ -2673,6 +2333,7 @@ func malformedCap(installed json.RawMessage) (string, error, bool) {
 
 // parseRelayNotifyPayload parses caps and installed_cartridges from a RelayNotify manifest payload.
 // The payload JSON must contain:
+//   - "discovered": whether the host has looked at all (required)
 //   - "installed_cartridges": []InstalledCartridgeRecord (required, may be empty)
 //
 // The flat cap-urn list is no longer carried on the wire — callers
@@ -2683,6 +2344,21 @@ func parseRelayNotifyPayload(manifest []byte) (*RelayNotifyCapabilitiesPayload, 
 		return nil, &RelaySwitchError{
 			Type:    RelaySwitchErrorTypeProtocol,
 			Message: fmt.Sprintf("invalid manifest JSON: %v", err),
+		}
+	}
+
+	discoveredRaw, ok := raw["discovered"]
+	if !ok {
+		return nil, &RelaySwitchError{
+			Type:    RelaySwitchErrorTypeProtocol,
+			Message: "manifest missing required discovered: a host says whether it has looked at what is installed",
+		}
+	}
+	var discovered *bool
+	if err := json.Unmarshal(discoveredRaw, &discovered); err != nil || discovered == nil {
+		return nil, &RelaySwitchError{
+			Type:    RelaySwitchErrorTypeProtocol,
+			Message: fmt.Sprintf("invalid discovered field: %s is neither true nor false", discoveredRaw),
 		}
 	}
 
@@ -2713,6 +2389,7 @@ func parseRelayNotifyPayload(manifest []byte) (*RelayNotifyCapabilitiesPayload, 
 	}
 
 	payload := &RelayNotifyCapabilitiesPayload{
+		Discovered:          *discovered,
 		InstalledCartridges: installedCartridges,
 	}
 

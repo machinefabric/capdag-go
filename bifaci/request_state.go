@@ -313,6 +313,9 @@ type RequestState struct {
 	// ExternalChannel is the response delivery channel for externally-registered
 	// requests (nil if this request has none).
 	ExternalChannel chan<- Frame
+	// hostQuestion is the question this request puts to its host, for the
+	// identity requests by which a switch asks a host whether it answers.
+	hostQuestion *hostQuestion
 	// IsPeer: whether this is a cartridge-initiated peer invocation.
 	IsPeer bool
 	// CapUrn is the cap URN of the originating REQ, when known at registration
@@ -358,6 +361,12 @@ func NewRequestState(routing RequestRoutingEntry, origin *int, externalChannel c
 // RequestState::with_admission_permit.
 func (s *RequestState) WithAdmissionPermit(permit *AdmissionPermit) *RequestState {
 	s.admissionPermit = permit
+	return s
+}
+
+// withHostQuestion marks the request as the one that puts question to its host.
+func (s *RequestState) withHostQuestion(question *hostQuestion) *RequestState {
+	s.hostQuestion = question
 	return s
 }
 

@@ -314,7 +314,6 @@ func Test462_attached_cartridge_identity_from_manifest(t *testing.T) {
 	assert.Nil(t, rec.RegistryURL, "dev build → null registry_url")
 	assert.NotEmpty(t, rec.Sha256, "sha256 taken over manifest bytes")
 	// Attached ⇒ HELLO + identity verification already succeeded ⇒ operational.
-	assert.Equal(t, CartridgeLifecycleOperational, rec.Lifecycle)
 
 	// An unparseable manifest yields no record (honestly absent, not a
 	// fabricated id) — the producer must surface the gap, not hide it.

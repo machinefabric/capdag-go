@@ -7,10 +7,12 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	cbor2 "github.com/fxamacker/cbor/v2"
 	"github.com/machinefabric/capdag-go/cap"
 	"github.com/machinefabric/capdag-go/standard"
 	"github.com/machinefabric/capdag-go/urn"
@@ -71,7 +73,7 @@ func testManifestWithCaps(capURNs []string) map[string]interface{} {
 	id := atomic.AddInt64(&testManifestCounter, 1)
 	if len(capURNs) == 0 {
 		return map[string]interface{}{
-			"installed_cartridges": []interface{}{
+			"discovered": true, "installed_cartridges": []interface{}{
 				map[string]interface{}{
 					"registry_url": nil,
 					"channel":      "release",
@@ -100,7 +102,7 @@ func testManifestWithCaps(capURNs []string) map[string]interface{} {
 		})
 	}
 	return map[string]interface{}{
-		"installed_cartridges": []interface{}{
+		"discovered": true, "installed_cartridges": []interface{}{
 			map[string]interface{}{
 				"registry_url": nil,
 				"channel":      "release",
@@ -225,29 +227,63 @@ func serveRelayHandshakeWithLimits(t *testing.T, reader *FrameReader, writer *Fr
 		return false
 	}
 
-	// Echo response: STREAM_START → CHUNK → STREAM_END → END. The
-	// payload is echoed verbatim — VerifyIdentity CBOR-decodes each
-	// chunk back to the nonce, so the slave must return exactly the
-	// bytes it received.
+	// Echo response: STREAM_START → CHUNK → STREAM_END → END, on the routing id
+	// the question came with. The payload is echoed verbatim — the switch
+	// CBOR-decodes each chunk back to the nonce.
 	streamId := "identity-echo"
-	if err := writer.WriteFrame(NewStreamStart(req.Id, streamId, "media:", nil)); err != nil {
-		t.Errorf("serveRelayHandshake: write STREAM_START: %v", err)
-		return false
-	}
-	checksum := ComputeChecksum(payload)
-	if err := writer.WriteFrame(NewChunk(req.Id, streamId, 0, payload, 0, checksum)); err != nil {
-		t.Errorf("serveRelayHandshake: write CHUNK: %v", err)
-		return false
-	}
-	if err := writer.WriteFrame(NewStreamEnd(req.Id, streamId, 1)); err != nil {
-		t.Errorf("serveRelayHandshake: write STREAM_END: %v", err)
-		return false
-	}
-	if err := writer.WriteFrame(NewEnd(req.Id, nil)); err != nil {
-		t.Errorf("serveRelayHandshake: write END: %v", err)
-		return false
+	for _, frame := range []*Frame{
+		NewStreamStart(req.Id, streamId, "media:", nil),
+		NewChunk(req.Id, streamId, 0, payload, 0, ComputeChecksum(payload)),
+		NewStreamEnd(req.Id, streamId, 1),
+		NewEnd(req.Id, nil),
+	} {
+		frame.RoutingId = req.RoutingId
+		if err := writer.WriteFrame(frame); err != nil {
+			t.Errorf("serveRelayHandshake: write %v: %v", frame.FrameType, err)
+			return false
+		}
 	}
 	return true
+}
+
+// joinedSwitch is NewRelaySwitch, waiting until every host it was given is
+// ready: joining itself waits for no host's answer.
+func joinedSwitch(sockets []SocketPair, policy HostPolicy) (*RelaySwitch, error) {
+	sw, err := NewRelaySwitch(sockets, policy)
+	if err != nil {
+		return nil, err
+	}
+	for idx := range sockets {
+		if err := awaitReady(sw, idx); err != nil {
+			return nil, err
+		}
+	}
+	return sw, nil
+}
+
+// joinHost is AddMaster, waiting until the host is ready.
+func joinHost(sw *RelaySwitch, pair SocketPair) (int, error) {
+	idx, err := sw.AddMaster(pair)
+	if err != nil {
+		return idx, err
+	}
+	return idx, awaitReady(sw, idx)
+}
+
+func awaitReady(sw *RelaySwitch, idx int) error {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		sw.mu.Lock()
+		why := sw.masters[idx].waitingReason()
+		sw.mu.Unlock()
+		if why == "" {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("host %d is not ready: %s", idx, why)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // TEST7199: Every RelayNotify carries all four limits as positive integers: a
@@ -290,7 +326,7 @@ func Test7199_relay_notify_limits_required_every_time(t *testing.T) {
 		close(sent)
 		_, _ = io.Copy(io.Discard, takenSlaveRead)
 	}()
-	sw, err := NewRelaySwitch([]SocketPair{{ID: "m0", Read: takenRead, Write: takenWrite}}, HostPolicy{Network: NetworkPolicyFull})
+	sw, err := joinedSwitch([]SocketPair{{ID: "m0", Read: takenRead, Write: takenWrite}}, HostPolicy{Network: NetworkPolicyFull})
 	require.NoError(t, err, "a master announcing every limit is taken")
 	announced := sw.Limits()
 	select {
@@ -361,7 +397,7 @@ func Test7193_peer_request_takes_no_admission_permit(t *testing.T) {
 		_, _ = io.Copy(io.Discard, slaveRead1)
 	}()
 
-	sw, err := NewRelaySwitch([]SocketPair{
+	sw, err := joinedSwitch([]SocketPair{
 		{ID: "server", Read: engineRead0, Write: engineWrite0},
 		{ID: "caller", Read: engineRead1, Write: engineWrite1},
 	}, HostPolicy{Network: NetworkPolicyFull})
@@ -444,7 +480,7 @@ func Test7420_two_cartridges_on_one_master_serve_one_cap_and_each_call_is_addres
 	}
 	firstSha := strings.Repeat("a", 64)
 	roster := map[string]interface{}{
-		"installed_cartridges": []interface{}{
+		"discovered": true, "installed_cartridges": []interface{}{
 			cartridge("stamper-a", firstSha, 1),
 			cartridge("stamper-b", strings.Repeat("b", 64), 8),
 		},
@@ -470,7 +506,7 @@ func Test7420_two_cartridges_on_one_master_serve_one_cap_and_each_call_is_addres
 		}
 	}()
 
-	sw, err := NewRelaySwitch([]SocketPair{{ID: "host", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
+	sw, err := joinedSwitch([]SocketPair{{ID: "host", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
 	require.NoError(t, err)
 
 	require.NoError(t, sw.SendToMaster(NewReq(NewMessageIdRandom(), served, nil, "application/cbor"), nil))
@@ -499,99 +535,56 @@ func Test7420_two_cartridges_on_one_master_serve_one_cap_and_each_call_is_addres
 	}
 }
 
-// TEST7424: whether a host is ready, and which of its cartridges is checked
-// next. The first attached one is, in attach order, past those the host refused
-// (a twin of one identity among them); one that did not pass is not attached,
-// and the next is checked. The host is ready with the first that passes, and
-// with none left to check; it is not when it answered no check.
-func Test7424_a_host_is_checked_by_its_attached_cartridges_in_turn(t *testing.T) {
-	record := func(id, sha string, refused CartridgeAttachmentErrorKind) InstalledCartridgeRecord {
-		record := InstalledCartridgeRecord{Id: id, Channel: "release", Version: "1.0.0", Sha256: sha}
-		if refused != "" {
-			record.AttachmentError = &CartridgeAttachmentError{Kind: refused, Message: id + " is refused"}
-		}
-		return record
-	}
-	twin := record("twin", strings.Repeat("a", 64), CartridgeAttachmentErrorKindDuplicate)
-	first := record("first", strings.Repeat("b", 64), "")
-	second := record("second", strings.Repeat("c", 64), "")
-
-	checks := func(cartridge InstalledCartridgeRecord, cartridges []InstalledCartridgeRecord, checked ...checkOutcome) {
-		t.Helper()
-		readiness, target := hostReadinessOf(cartridges, checked)
-		require.Equal(t, hostCheckNext, readiness)
-		assert.True(t, target.Names(&cartridge), "%s is checked, not %s", cartridge.Id, target)
-	}
-	is := func(expected hostReadiness, cartridges []InstalledCartridgeRecord, checked ...checkOutcome) {
-		t.Helper()
-		readiness, _ := hostReadinessOf(cartridges, checked)
-		assert.Equal(t, expected, readiness)
-	}
-
-	host := []InstalledCartridgeRecord{twin, twin, first, second}
-	checks(first, host)
-	checks(second, []InstalledCartridgeRecord{second, first})
-	is(hostReady, host, checkPassed)
-	is(hostReady, []InstalledCartridgeRecord{twin, twin})
-
-	var failed failedChecks
-	for _, outcome := range []checkOutcome{checkFailed, checkSilent} {
-		failed.add(CartridgeAddressOf(&first), "it answered wrongly")
-		failed.mark(host)
-		checks(second, host, outcome)
-	}
-	assert.Equal(t, "it answered wrongly", host[2].AttachmentError.Message)
-	assert.Equal(t, "twin is refused", host[0].AttachmentError.Message, "the host's own reason stands")
-	failed.add(CartridgeAddressOf(&second), "it answered wrongly too")
-	failed.mark(host)
-	is(hostReady, host, checkSilent, checkFailed)
-	is(hostUnanswered, host, checkSilent, checkSilent)
-
-	again := []InstalledCartridgeRecord{first}
-	failed.mark(again)
-	assert.NotNil(t, again[0].AttachmentError, "it stays failed while its host lists it")
-	back := []InstalledCartridgeRecord{second}
-	failed.mark(back)
-	assert.Nil(t, back[0].AttachmentError, "one that was removed and comes back is checked anew")
-}
-
 func ownCap(id string) string {
 	return fmt.Sprintf(`cap:in="media:void";test-%s;out="media:void"`, id)
 }
 
+// scriptedHost is a connected host a test plays: it announces what it is told
+// and answers a question the way said for its cartridge. askedOf gives the
+// cartridges asked, in order.
+type scriptedHost struct {
+	pair    SocketPair
+	rows    []map[string]interface{}
+	askedOf chan string
+	lock    sync.Mutex
+	writer  *FrameWriter
+}
+
+// How a scripted host answers a question put through one of its cartridges: an
+// echo, silence, or an ERR of that code.
+const (
+	hostEchoes = "echo"
+	hostSilent = "silent"
+)
+
 // hostOf is a connected host holding the cartridges ids, in this attach order,
-// each serving identity and a cap of its own name. It answers an identity probe
-// with an echo for the cartridges of runs and with the ERR of a broken one for
-// the others, and goes on listing every one as attached. It says what it holds
-// as it joins (joinsWith) or right after.
-func hostOf(t *testing.T, slot string, ids []string, runs map[string]bool, joinsWith bool) (SocketPair, chan string) {
+// each serving identity and a cap of its own name. answers says how it answers
+// a question put through each. It attaches every one as it joins (joinsWith),
+// or nothing until announce.
+func hostOf(t *testing.T, slot string, ids []string, answers map[string]string, joinsWith bool) *scriptedHost {
 	t.Helper()
 	engineRead, slaveWrite := createSocketPair(t)
 	slaveRead, engineWrite := createSocketPair(t)
-	asked := make(chan string, len(ids))
-	var rows []interface{}
+	host := &scriptedHost{
+		pair:    SocketPair{ID: slot, Read: engineRead, Write: engineWrite},
+		askedOf: make(chan string, 64),
+		writer:  NewFrameWriter(slaveWrite),
+	}
 	for number, id := range ids {
 		var held map[string]interface{}
 		require.NoError(t, json.Unmarshal(deferredIdentityNotify([]string{testCapIdentity, ownCap(id)}), &held))
 		row := held["installed_cartridges"].([]interface{})[0].(map[string]interface{})
 		row["id"], row["sha256"] = id, fmt.Sprintf("%064x", number)
-		rows = append(rows, row)
+		host.rows = append(host.rows, row)
 	}
-	holds := func(rows []interface{}) []byte {
-		payload, err := json.Marshal(map[string]interface{}{"installed_cartridges": rows})
-		require.NoError(t, err)
-		return payload
-	}
-	first, then := holds(rows), []byte(nil)
+	first := host.rows
 	if !joinsWith {
-		first, then = holds([]interface{}{}), holds(rows)
+		first = nil
 	}
 	go func() {
-		reader, writer := NewFrameReader(slaveRead), NewFrameWriter(slaveWrite)
-		if SendNotify(writer, first, DefaultLimits()) != nil || !expectPolicy(t, reader) {
-			return
-		}
-		if then != nil && SendNotify(writer, then, DefaultLimits()) != nil {
+		host.announce(t, first)
+		reader := NewFrameReader(slaveRead)
+		if !expectPolicy(t, reader) {
 			return
 		}
 		var call *Frame
@@ -609,38 +602,87 @@ func hostOf(t *testing.T, slot string, ids []string, runs map[string]bool, joins
 			case FrameTypeEnd:
 				target, _, err := takeTargetCartridge(call)
 				if err != nil {
-					t.Errorf("a probe names its cartridge: %v", err)
+					t.Errorf("a question names its cartridge: %v", err)
 					return
 				}
-				asked <- target.Id
-				answer := []*Frame{NewErr(call.Id, "BROKEN", AttributionClassEnvironment, target.Id+" is broken", nil)}
-				if runs[target.Id] {
-					answer = []*Frame{
-						NewStreamStart(call.Id, "echo", "media:", nil),
-						NewChunk(call.Id, "echo", 0, nonce, 0, ComputeChecksum(nonce)),
-						NewStreamEnd(call.Id, "echo", 1),
-						NewEnd(call.Id, nil),
-					}
-				}
-				for _, reply := range answer {
-					reply.RoutingId = call.RoutingId
-					if writer.WriteFrame(reply) != nil {
-						return
-					}
-				}
+				host.askedOf <- target.Id
+				host.answer(call, nonce, answers[target.Id], target.Id+" is broken")
 			}
 		}
 	}()
-	return SocketPair{ID: slot, Read: engineRead, Write: engineWrite}, asked
+	return host
 }
 
-// switchWithAHost is a switch made with a host, as one must be; that one runs,
-// and is not what is tested.
-func switchWithAHost(t *testing.T) *RelaySwitch {
+func (h *scriptedHost) send(frames ...*Frame) {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+	for _, frame := range frames {
+		if h.writer.WriteFrame(frame) != nil {
+			return
+		}
+	}
+}
+
+// announce announces rows, and nothing else, as installed.
+func (h *scriptedHost) announce(t *testing.T, rows []map[string]interface{}) {
 	t.Helper()
-	base, _ := hostOf(t, "base", []string{"base"}, map[string]bool{"base": true}, true)
-	sw, err := NewRelaySwitch([]SocketPair{base}, HostPolicy{Network: NetworkPolicyFull})
+	if rows == nil {
+		rows = []map[string]interface{}{}
+	}
+	payload, err := json.Marshal(map[string]interface{}{"discovered": true, "installed_cartridges": rows})
+	if err != nil {
+		t.Errorf("announce: %v", err)
+		return
+	}
+	limits := DefaultLimits()
+	h.send(NewRelayNotify(payload, limits.MaxFrame, limits.MaxChunk, limits.MaxReorderBuffer, limits.InitialCredit))
+}
+
+// refused is the cartridge id as the host announces it once it refuses it.
+func (h *scriptedHost) refused(id, why string) map[string]interface{} {
+	for _, row := range h.rows {
+		if row["id"] == id {
+			changed := map[string]interface{}{"declared_caps": []string{testCapIdentity, ownCap(id)}}
+			for k, v := range row {
+				changed[k] = v
+			}
+			delete(changed, "cap_groups")
+			changed["attachment_error"] = map[string]interface{}{"kind": "identity_rejected", "message": why, "detected_at_unix_seconds": 7}
+			return changed
+		}
+	}
+	panic("the host holds no " + id)
+}
+
+func (h *scriptedHost) answer(call *Frame, nonce []byte, how, why string) {
+	var frames []*Frame
+	switch how {
+	case hostSilent:
+		return
+	case hostEchoes:
+		frames = []*Frame{
+			NewStreamStart(call.Id, "echo", "media:", nil),
+			NewChunk(call.Id, "echo", 0, nonce, 0, ComputeChecksum(nonce)),
+			NewStreamEnd(call.Id, "echo", 1),
+			NewEnd(call.Id, nil),
+		}
+	default:
+		frames = []*Frame{NewErr(call.Id, how, AttributionClassEnvironment, why, nil)}
+	}
+	for _, frame := range frames {
+		frame.RoutingId = call.RoutingId
+	}
+	h.send(frames...)
+}
+
+// switchWithAHost is a switch made with a host, as one must be, asking by clock;
+// that host runs, and is not what is tested.
+func switchWithAHost(t *testing.T, clock hostClock) *RelaySwitch {
+	t.Helper()
+	base := hostOf(t, "base", []string{"base"}, map[string]string{"base": hostEchoes}, true)
+	sw, err := newRelaySwitch([]SocketPair{base.pair}, HostPolicy{Network: NetworkPolicyFull}, clock)
 	require.NoError(t, err)
+	require.NoError(t, awaitReady(sw, 0))
 	return sw
 }
 
@@ -663,49 +705,163 @@ func failureOf(t *testing.T, sw *RelaySwitch, id string) *CartridgeAttachmentErr
 	return nil
 }
 
-// TEST25061: a cartridge that does not pass the check made of a host as it
-// joins does not keep the host's others from running: the next attached one is
-// checked, and the first that passes makes the host ready. Each that did not is
-// listed with its reason and never routed to.
-func Test25061_a_host_is_ready_with_the_first_of_its_cartridges_that_runs(t *testing.T) {
-	pair, asked := hostOf(t, "host", []string{"one", "two", "three", "four"}, map[string]bool{"three": true, "four": true}, true)
-	sw := switchWithAHost(t)
-	host, err := sw.AddMaster(pair)
-	require.NoError(t, err)
-
-	healthy, _ := masterHealthAndError(sw, host)
-	require.True(t, healthy)
-	require.Len(t, asked, 3, "until one passes")
-	for _, id := range []string{"one", "two", "three"} {
-		assert.Equal(t, id, <-asked, "in attach order")
+func recordOf(t *testing.T, sw *RelaySwitch, id string) InstalledCartridgeRecord {
+	t.Helper()
+	for _, row := range sw.InstalledCartridges() {
+		if row.Id == id {
+			return row
+		}
 	}
-	for _, broken := range []string{"one", "two"} {
-		why := failureOf(t, sw, broken)
-		require.NotNil(t, why)
-		assert.Contains(t, why.Message, broken+" is broken")
-		assert.False(t, servesOwnCap(sw, broken))
-	}
-	for _, running := range []string{"three", "four"} {
-		assert.Nil(t, failureOf(t, sw, running))
-		assert.True(t, servesOwnCap(sw, running))
-	}
+	t.Fatalf("the host lists %s", id)
+	return InstalledCartridgeRecord{}
 }
 
-// TEST25062: the same of a host whose cartridges come after it has joined,
-// checked at run time.
-func Test25062_a_running_host_is_ready_with_the_first_of_its_new_cartridges_that_runs(t *testing.T) {
-	pair, _ := hostOf(t, "host", []string{"one", "two"}, map[string]bool{"two": true}, false)
-	sw := switchWithAHost(t)
-	host, err := sw.AddMaster(pair)
-	require.NoError(t, err)
-	require.Equal(t, 1, host, "beside the host the switch was made with")
-	sw.StartBackgroundPump()
+// quick is a clock on which a test sees what takes a person's host seconds.
+var quick = hostClock{askNext: 150 * time.Millisecond, silence: 5 * time.Second}
 
-	require.Eventually(t, func() bool { return servesOwnCap(sw, "two") }, 15*time.Second, 20*time.Millisecond)
-	why := failureOf(t, sw, "one")
-	require.NotNil(t, why)
-	assert.Contains(t, why.Message, "one is broken")
+// TEST25061: a host whose first cartridge it refuses serves the others. The
+// host says what it refuses, and why, before it answers the question; that
+// answer proves the host, and the refused one's record stands as the host gave
+// it: the switch writes nothing of its own.
+func Test25061_a_host_that_refuses_the_cartridge_asked_serves_the_others(t *testing.T) {
+	host := hostOf(t, "host", []string{"one", "two"}, map[string]string{"one": "CARTRIDGE_REFUSED", "two": hostSilent}, false)
+	sw := switchWithAHost(t, standardHostClock)
+	idx, err := sw.AddMaster(host.pair)
+	require.NoError(t, err)
+	host.announce(t, host.rows)
+	require.Equal(t, "one", <-host.askedOf, "the first attached one is asked")
+
+	require.Eventually(t, func() bool { return servesOwnCap(sw, "two") }, 5*time.Second, time.Millisecond, "a refusal of one cartridge is the host's answer")
+	assert.Empty(t, host.askedOf, "one answer is enough")
+	assert.Nil(t, recordOf(t, sw, "one").AttachmentError, "until its host says otherwise, a cartridge is as its host gave it")
+
+	host.announce(t, []map[string]interface{}{host.refused("one", "it is broken"), host.rows[1]})
+	require.Eventually(t, func() bool { return !servesOwnCap(sw, "one") }, 5*time.Second, time.Millisecond)
+	assert.Equal(t, &CartridgeAttachmentError{
+		Kind: CartridgeAttachmentErrorKindIdentityRejected, Message: "it is broken", DetectedAtUnixSeconds: 7,
+	}, recordOf(t, sw, "one").AttachmentError)
+	assert.Len(t, recordOf(t, sw, "one").DeclaredCaps, 2)
+	assert.True(t, servesOwnCap(sw, "two"))
+	ready, _ := hostReadyAndWhy(sw, idx)
+	assert.True(t, ready)
+}
+
+// TEST25062: what a host attaches after it joined with nothing is asked and
+// routed, and its last announcement is what is so: a cartridge it refused once
+// is routed as soon as it attaches it again.
+func Test25062_the_last_announcement_of_a_running_host_is_what_is_routed(t *testing.T) {
+	host := hostOf(t, "host", []string{"one", "two"}, map[string]string{"one": hostEchoes, "two": hostEchoes}, false)
+	sw := switchWithAHost(t, standardHostClock)
+	idx, err := joinHost(sw, host.pair)
+	require.NoError(t, err)
+	require.Equal(t, 1, idx, "beside the host the switch was made with")
+	assert.Empty(t, host.askedOf, "a host with nothing attached is ready and is asked nothing")
+
+	host.announce(t, host.rows)
+	require.Eventually(t, func() bool { return servesOwnCap(sw, "one") && servesOwnCap(sw, "two") }, 5*time.Second, time.Millisecond)
+	host.announce(t, []map[string]interface{}{host.refused("one", "it is broken"), host.rows[1]})
+	require.Eventually(t, func() bool { return !servesOwnCap(sw, "one") }, 5*time.Second, time.Millisecond)
+	assert.True(t, servesOwnCap(sw, "two"))
+	host.announce(t, host.rows)
+	require.Eventually(t, func() bool { return servesOwnCap(sw, "one") }, 5*time.Second, time.Millisecond, "a refusal does not outlast the host's word")
+	assert.Len(t, host.askedOf, 1, "a host that has answered is not asked again")
+}
+
+// TEST7424: a host is asked by its attached cartridges in turn. One that is
+// silent holds nothing up past the interval: the next is asked as well, and
+// what it answers makes the host ready.
+func Test7424_a_host_is_asked_by_its_attached_cartridges_in_turn(t *testing.T) {
+	host := hostOf(t, "host", []string{"hangs", "runs", "last"}, map[string]string{"hangs": hostSilent, "runs": hostEchoes, "last": hostEchoes}, true)
+	sw := switchWithAHost(t, quick)
+	idx, err := sw.AddMaster(host.pair)
+	require.NoError(t, err, "joining waits for no answer")
+	require.Equal(t, "hangs", <-host.askedOf)
+	ready, why := hostReadyAndWhy(sw, idx)
+	assert.False(t, ready)
+	assert.Contains(t, why, "has not answered yet")
+	require.Equal(t, "runs", <-host.askedOf)
+	require.Eventually(t, func() bool { return servesOwnCap(sw, "last") }, 5*time.Second, time.Millisecond)
+	time.Sleep(2 * quick.askNext)
+	assert.Empty(t, host.askedOf, "a host that has answered is asked no more")
+}
+
+// TEST25150: a host whose every cartridge answers with an error that is not its
+// host's refusal of it is not ready, and says why for each; asked again later,
+// it is ready as soon as one answers.
+func Test25150_a_host_that_gives_no_answer_is_not_ready_says_why_and_is_asked_again(t *testing.T) {
+	answers := map[string]string{"one": "PROTOCOL_VIOLATION", "two": "CARTRIDGE_NOT_FOUND"}
+	host := hostOf(t, "host", []string{"one", "two"}, answers, true)
+	sw := switchWithAHost(t, quick)
+	idx, err := sw.AddMaster(host.pair)
+	require.NoError(t, err)
+	require.Equal(t, "one", <-host.askedOf)
+	require.Equal(t, "two", <-host.askedOf, "the next is asked at once when one gave no answer")
+	require.Eventually(t, func() bool {
+		_, why := hostReadyAndWhy(sw, idx)
+		return strings.Contains(why, "[PROTOCOL_VIOLATION] one is broken") && strings.Contains(why, "[CARTRIDGE_NOT_FOUND] two is broken") &&
+			!strings.Contains(why, "has not answered yet")
+	}, 5*time.Second, time.Millisecond, "every reason is said")
 	assert.False(t, servesOwnCap(sw, "one"))
+	assert.Nil(t, recordOf(t, sw, "one").AttachmentError, "the cartridge's record is its host's")
+
+	require.Equal(t, "one", <-host.askedOf, "the questions begin again")
+}
+
+// TEST25151: an answer that comes after the next was asked as well still counts.
+func Test25151_a_late_echo_counts(t *testing.T) {
+	host := hostOf(t, "host", []string{"slow", "hangs"}, map[string]string{"slow": hostSilent, "hangs": hostSilent}, false)
+	sw := switchWithAHost(t, quick)
+	idx, err := sw.AddMaster(host.pair)
+	require.NoError(t, err)
+	host.announce(t, host.rows)
+	require.Equal(t, "slow", <-host.askedOf)
+	sw.mu.Lock()
+	question := sw.masters[idx].host.questions[CartridgeAddressOf(&sw.masters[idx].installedCartridges[0]).String()]
+	sw.mu.Unlock()
+	require.NotNil(t, question)
+	require.Equal(t, "hangs", <-host.askedOf)
+
+	call := NewReq(question.key.Rid, testCapIdentity, nil, "application/cbor")
+	call.RoutingId = &question.key.Xid
+	nonce, err := cbor2.Marshal(identityNonce())
+	require.NoError(t, err)
+	host.answer(call, nonce, hostEchoes, "")
+	require.NoError(t, awaitReady(sw, idx))
+	assert.True(t, servesOwnCap(sw, "hangs"))
+}
+
+// TEST25152: an announcement that cannot be read makes its host not ready, with
+// why, whether it is the first on the connection or a later one, and the next
+// that can be read makes it what it says.
+func Test25152_a_malformed_announcement_holds_until_a_well_formed_one(t *testing.T) {
+	host := hostOf(t, "host", []string{"one"}, map[string]string{"one": hostEchoes}, false)
+	sw := switchWithAHost(t, quick)
+	idx, err := joinHost(sw, host.pair)
+	require.NoError(t, err)
+	host.announce(t, host.rows)
+	require.Eventually(t, func() bool { return servesOwnCap(sw, "one") }, 5*time.Second, time.Millisecond)
+
+	both := host.refused("one", "why")
+	both["cap_groups"] = host.rows[0]["cap_groups"]
+	host.announce(t, []map[string]interface{}{both})
+	require.Eventually(t, func() bool { return !servesOwnCap(sw, "one") }, 5*time.Second, time.Millisecond)
+	_, why := hostReadyAndWhy(sw, idx)
+	assert.Contains(t, why, "carries both `attachment_error` and `cap_groups`")
+	assert.Nil(t, recordOf(t, sw, "one").AttachmentError, "the inventory keeps what was last said")
+	host.announce(t, host.rows)
+	require.Eventually(t, func() bool { return servesOwnCap(sw, "one") }, 5*time.Second, time.Millisecond)
+
+	// The first one on a connection: the host joins, not ready.
+	engineRead, slaveWrite := createSocketPair(t)
+	_, engineWrite := createSocketPair(t)
+	go func() {
+		_ = SendNotify(NewFrameWriter(slaveWrite), []byte(`{"installed_cartridges":[]}`), DefaultLimits())
+	}()
+	idx, err = sw.AddMaster(SocketPair{ID: "unreadable", Read: engineRead, Write: engineWrite})
+	require.NoError(t, err)
+	ready, why := hostReadyAndWhy(sw, idx)
+	assert.False(t, ready)
+	assert.Contains(t, why, "discovered")
 }
 
 // TEST426: Single master REQ/response routing
@@ -736,7 +892,7 @@ func Test426_relay_switch_single_master_req_response(t *testing.T) {
 	}()
 
 	// Create RelaySwitch - this reads the RelayNotify from the goroutine
-	sw, err := NewRelaySwitch([]SocketPair{{ID: "test-master-0", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
+	sw, err := joinedSwitch([]SocketPair{{ID: "test-master-0", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
 		t.Fatalf("Failed to create RelaySwitch: %v", err)
 	}
@@ -819,7 +975,7 @@ func Test427_relay_switch_multi_master_cap_routing(t *testing.T) {
 		}
 	}()
 
-	sw, err := NewRelaySwitch([]SocketPair{
+	sw, err := joinedSwitch([]SocketPair{
 		{ID: "test-master-1", Read: engineRead1, Write: engineWrite1},
 		{ID: "test-master-2", Read: engineRead2, Write: engineWrite2},
 	}, HostPolicy{Network: NetworkPolicyFull})
@@ -875,7 +1031,7 @@ func Test428_relay_switch_unknown_cap_returns_error(t *testing.T) {
 		}
 	}()
 
-	sw, err := NewRelaySwitch([]SocketPair{{ID: "test-master-3", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
+	sw, err := joinedSwitch([]SocketPair{{ID: "test-master-3", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
 		t.Fatalf("Failed to create RelaySwitch: %v", err)
 	}
@@ -930,7 +1086,7 @@ func Test429_relay_switch_find_master_for_cap(t *testing.T) {
 		}
 	}()
 
-	sw, err := NewRelaySwitch([]SocketPair{
+	sw, err := joinedSwitch([]SocketPair{
 		{ID: "test-master-4", Read: engineRead1, Write: engineWrite1},
 		{ID: "test-master-5", Read: engineRead2, Write: engineWrite2},
 	}, HostPolicy{Network: NetworkPolicyFull})
@@ -1034,7 +1190,7 @@ func Test430_relay_switch_tie_breaking(t *testing.T) {
 		}
 	}()
 
-	sw, _ := NewRelaySwitch([]SocketPair{
+	sw, _ := joinedSwitch([]SocketPair{
 		{ID: "test-master-6", Read: engineRead1, Write: engineWrite1},
 		{ID: "test-master-7", Read: engineRead2, Write: engineWrite2},
 	}, HostPolicy{Network: NetworkPolicyFull})
@@ -1104,7 +1260,7 @@ func Test431_relay_switch_continuation_frame_routing(t *testing.T) {
 		writer.WriteFrame(response)
 	}()
 
-	sw, _ := NewRelaySwitch([]SocketPair{{ID: "test-master-8", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
+	sw, _ := joinedSwitch([]SocketPair{{ID: "test-master-8", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
 
 	reqID := NewMessageIdFromUint(1)
 
@@ -1186,7 +1342,7 @@ func Test433_relay_switch_capability_aggregation_deduplicates(t *testing.T) {
 		}
 	}()
 
-	sw, _ := NewRelaySwitch([]SocketPair{
+	sw, _ := joinedSwitch([]SocketPair{
 		{ID: "test-master-9", Read: engineRead1, Write: engineWrite1},
 		{ID: "test-master-10", Read: engineRead2, Write: engineWrite2},
 	}, HostPolicy{Network: NetworkPolicyFull})
@@ -1255,7 +1411,7 @@ func Test434_relay_switch_limits_negotiation_minimum(t *testing.T) {
 		}
 	}()
 
-	sw, err := NewRelaySwitch([]SocketPair{
+	sw, err := joinedSwitch([]SocketPair{
 		{ID: "test-master-11", Read: engineRead1, Write: engineWrite1},
 		{ID: "test-master-12", Read: engineRead2, Write: engineWrite2},
 	}, HostPolicy{Network: NetworkPolicyFull})
@@ -1299,7 +1455,7 @@ func Test435_relay_switch_urn_matching(t *testing.T) {
 		}
 	}()
 
-	sw, _ := NewRelaySwitch([]SocketPair{{ID: "test-master-13", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
+	sw, _ := joinedSwitch([]SocketPair{{ID: "test-master-13", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
 
 	// Exact match should work
 	req1 := NewReq(NewMessageIdFromUint(1), registeredCap, []byte{}, "text/plain")
@@ -1364,7 +1520,7 @@ func Test437_preferred_cap_routes_to_generic(t *testing.T) {
 	// Master 1 has identity + specific cap
 	spawnSlave(slaveRead1, slaveWrite1, []string{testCapIdentity, specificCap})
 
-	sw, err := NewRelaySwitch([]SocketPair{
+	sw, err := joinedSwitch([]SocketPair{
 		{ID: "test-master-14", Read: engineRead0, Write: engineWrite0},
 		{ID: "test-master-15", Read: engineRead1, Write: engineWrite1},
 	}, HostPolicy{Network: NetworkPolicyFull})
@@ -1419,7 +1575,7 @@ func Test7431_the_router_routes_parsed_caps_by_the_proved_choice(t *testing.T) {
 	}
 	spawnSlave(slaveRead0, slaveWrite0)
 	spawnSlave(slaveRead1, slaveWrite1)
-	sw, err := NewRelaySwitch([]SocketPair{
+	sw, err := joinedSwitch([]SocketPair{
 		{ID: "test-master-7431-a", Read: engineRead0, Write: engineWrite0},
 		{ID: "test-master-7431-b", Read: engineRead1, Write: engineWrite1},
 	}, HostPolicy{Network: NetworkPolicyFull})
@@ -1458,9 +1614,8 @@ func Test7431_the_router_routes_parsed_caps_by_the_proved_choice(t *testing.T) {
 	_, err = sw.handleMasterFrame(0, NewRelayNotify(malformed, limits.MaxFrame, limits.MaxChunk, limits.MaxReorderBuffer, limits.InitialCredit))
 	require.Error(t, err, "a RelayNotify naming a cap that is no cap URN is refused")
 	assert.Contains(t, err.Error(), "advertises 'not-a-cap', which is no cap URN")
-	assert.False(t, sw.masters[0].healthy, "the master is unhealthy")
-	require.NotNil(t, sw.masters[0].lastError)
-	assert.Contains(t, *sw.masters[0].lastError, "'not-a-cap'", "its error names the cap")
+	assert.False(t, sw.masters[0].ready(), "the master is unhealthy")
+	assert.Contains(t, sw.masters[0].waitingReason(), "'not-a-cap'", "its error names the cap")
 	idx, err := sw.findMasterForCap(parsedCap(shared), nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, idx, "the malformed master is routed to no more")
@@ -1486,7 +1641,7 @@ func Test438_preferred_cap_falls_back_when_not_comparable(t *testing.T) {
 		}
 	}()
 
-	sw, err := NewRelaySwitch([]SocketPair{{ID: "test-master-16", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
+	sw, err := joinedSwitch([]SocketPair{{ID: "test-master-16", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
 		t.Fatalf("Failed to create RelaySwitch: %v", err)
 	}
@@ -1524,7 +1679,7 @@ func Test439_generic_candidate_can_dispatch_specific_request(t *testing.T) {
 		}
 	}()
 
-	sw, err := NewRelaySwitch([]SocketPair{{ID: "test-master-17", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
+	sw, err := joinedSwitch([]SocketPair{{ID: "test-master-17", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
 		t.Fatalf("Failed to create RelaySwitch: %v", err)
 	}
@@ -1695,7 +1850,7 @@ func Test133_ReattachByIDPreservesSlotIndex(t *testing.T) {
 		_, _ = reader.ReadFrame()
 	}()
 
-	sw, err := NewRelaySwitch([]SocketPair{
+	sw, err := joinedSwitch([]SocketPair{
 		{ID: "xpc-service", Read: engineRead, Write: engineWrite},
 	}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
@@ -1707,7 +1862,7 @@ func Test133_ReattachByIDPreservesSlotIndex(t *testing.T) {
 	if sw.masters[0].id != "xpc-service" {
 		t.Fatalf("master id: got %q, want %q", sw.masters[0].id, "xpc-service")
 	}
-	if !sw.masters[0].healthy {
+	if !sw.masters[0].ready() {
 		t.Fatalf("master should be healthy after construction")
 	}
 
@@ -1718,7 +1873,7 @@ func Test133_ReattachByIDPreservesSlotIndex(t *testing.T) {
 	if got := len(sw.masters); got != 1 {
 		t.Fatalf("handleMasterDeath must NOT remove the slot — reattach depends on it staying in place; got len %d", got)
 	}
-	if sw.masters[0].healthy {
+	if sw.masters[0].ready() {
 		t.Fatalf("master should be unhealthy after handleMasterDeath")
 	}
 
@@ -1738,7 +1893,7 @@ func Test133_ReattachByIDPreservesSlotIndex(t *testing.T) {
 		_, _ = reader.ReadFrame()
 	}()
 
-	newIdx, err := sw.AddMaster(SocketPair{
+	newIdx, err := joinHost(sw, SocketPair{
 		ID:    "xpc-service",
 		Read:  engineRead2,
 		Write: engineWrite2,
@@ -1752,7 +1907,7 @@ func Test133_ReattachByIDPreservesSlotIndex(t *testing.T) {
 	if got := len(sw.masters); got != 1 {
 		t.Fatalf("reattach MUST NOT grow the slot count — that was the zombie-slot bug; got len %d", got)
 	}
-	if !sw.masters[0].healthy {
+	if !sw.masters[0].ready() {
 		t.Fatalf("slot should be healthy after reattach")
 	}
 	if sw.masters[0].id != "xpc-service" {
@@ -1774,13 +1929,13 @@ func Test134_AddMasterWithDuplicateHealthyIDErrors(t *testing.T) {
 		_, _ = reader.ReadFrame()
 	}()
 
-	sw, err := NewRelaySwitch([]SocketPair{
+	sw, err := joinedSwitch([]SocketPair{
 		{ID: "xpc-service", Read: engineRead, Write: engineWrite},
 	}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
 		t.Fatalf("NewRelaySwitch: %v", err)
 	}
-	if !sw.masters[0].healthy {
+	if !sw.masters[0].ready() {
 		t.Fatalf("slot should be healthy after construction")
 	}
 
@@ -1789,7 +1944,7 @@ func Test134_AddMasterWithDuplicateHealthyIDErrors(t *testing.T) {
 	// pipes, so the dummies never have to go through a handshake.
 	dummyRead, _ := net.Pipe()
 	dummyOther, _ := net.Pipe()
-	_, err = sw.AddMaster(SocketPair{
+	_, err = joinHost(sw, SocketPair{
 		ID:    "xpc-service",
 		Read:  dummyRead,
 		Write: dummyOther,
@@ -1797,7 +1952,7 @@ func Test134_AddMasterWithDuplicateHealthyIDErrors(t *testing.T) {
 	if err == nil {
 		t.Fatalf("re-adding a healthy id must error")
 	}
-	if !strings.Contains(err.Error(), "already attached to a healthy slot") {
+	if !strings.Contains(err.Error(), "already attached to a ready slot") {
 		t.Fatalf("error message should name the cardinality violation; got %q", err.Error())
 	}
 	if got := len(sw.masters); got != 1 {
@@ -1827,7 +1982,7 @@ func Test1965_AttachDecidedBySocketLivenessNotHealth(t *testing.T) {
 		_ = slaveRead.Close()
 	}()
 
-	sw, err := NewRelaySwitch([]SocketPair{
+	sw, err := joinedSwitch([]SocketPair{
 		{ID: "xpc-service", Read: engineRead, Write: engineWrite},
 	}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
@@ -1843,22 +1998,22 @@ func Test1965_AttachDecidedBySocketLivenessNotHealth(t *testing.T) {
 	// Unhealthy but attached (the identity-probe-pending state): the
 	// health flag alone must not open the slot.
 	sw.mu.Lock()
-	sw.masters[0].healthy = false
+	sw.masters[0].host.view.Heard = false
 	sw.mu.Unlock()
 	if sw.SlotAcceptsAttach("xpc-service") {
 		t.Fatalf("an unhealthy slot whose socket is still open is still attached")
 	}
 	dummyRead, _ := net.Pipe()
 	dummyOther, _ := net.Pipe()
-	_, err = sw.AddMaster(SocketPair{ID: "xpc-service", Read: dummyRead, Write: dummyOther})
+	_, err = joinHost(sw, SocketPair{ID: "xpc-service", Read: dummyRead, Write: dummyOther})
 	if err == nil {
 		t.Fatalf("attaching over an open socket must be refused")
 	}
-	if !strings.Contains(err.Error(), "attached but unhealthy") {
+	if !strings.Contains(err.Error(), "connected but not ready") {
 		t.Fatalf("the refusal names the real state; got %q", err.Error())
 	}
 	sw.mu.Lock()
-	sw.masters[0].healthy = true
+	sw.masters[0].host.view.Heard = true
 	sw.mu.Unlock()
 
 	// The slave drops its socket: the reader exits, the slot detaches —
@@ -1883,7 +2038,7 @@ func Test1965_AttachDecidedBySocketLivenessNotHealth(t *testing.T) {
 		}
 		_, _ = reader.ReadFrame()
 	}()
-	idx, err := sw.AddMaster(SocketPair{ID: "xpc-service", Read: engineRead2, Write: engineWrite2})
+	idx, err := joinHost(sw, SocketPair{ID: "xpc-service", Read: engineRead2, Write: engineWrite2})
 	if err != nil {
 		t.Fatalf("a detached slot reattaches: %v", err)
 	}
@@ -1938,7 +2093,7 @@ func Test487_relay_switch_identity_verification_succeeds(t *testing.T) {
 		}
 	}()
 
-	sw, err := NewRelaySwitch([]SocketPair{
+	sw, err := joinedSwitch([]SocketPair{
 		{ID: "test-master-0", Read: engineRead, Write: engineWrite},
 	}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
@@ -1959,54 +2114,19 @@ func Test487_relay_switch_identity_verification_succeeds(t *testing.T) {
 	}
 }
 
-// TEST488: a host whose only cartridge fails its identity check joins with
-// nothing attached: the cartridge is listed with why, and its cap is not
-// routed.
+// TEST488: a host that gives no answer but a broken cartridge's own error joins
+// and is not ready: nothing of it is routed, and its record stands as the host
+// gave it.
 func Test488_relay_switch_identity_verification_fails(t *testing.T) {
-	engineRead, slaveWrite := net.Pipe()
-	slaveRead, engineWrite := net.Pipe()
-
-	go func() {
-		reader := NewFrameReader(slaveRead)
-		writer := NewFrameWriter(slaveWrite)
-
-		// Send RelayNotify — an installed cartridge whose single
-		// cap-group declares CAP_IDENTITY so the host clears the
-		// payload-level identity check before the engine probes.
-		manifest := testManifestWithCaps([]string{testCapIdentity})
-		manifestJSON, _ := json.Marshal(manifest)
-		if err := SendNotify(writer, manifestJSON, DefaultLimits()); err != nil {
-			t.Errorf("slave SendNotify: %v", err)
-			return
-		}
-		if !expectPolicy(t, reader) {
-			return
-		}
-
-		// Drain the COMPLETE identity request (REQ + STREAM_START + CHUNK(s) +
-		// STREAM_END + END) before replying, exactly as a real master's reader
-		// loop does — the verifier writes the whole request before reading the
-		// response, so replying mid-request would deadlock the synchronous
-		// transport. Then respond with ERR to model a broken identity handler.
-		req, _ := drainIdentityRequest(t, reader)
-		errFrame := NewErr(req.Id, "BROKEN", AttributionClassInternal, "identity verification broken", nil)
-		_ = writer.WriteFrame(errFrame)
-	}()
-
-	sw, err := NewRelaySwitch([]SocketPair{
-		{ID: "test-master-0", Read: engineRead, Write: engineWrite},
-	}, HostPolicy{Network: NetworkPolicyFull})
-	require.NoError(t, err, "a host joins without its broken cartridge")
-	healthy, _ := masterHealthAndError(sw, 0)
-	assert.True(t, healthy)
-	rows := sw.InstalledCartridges()
-	require.Len(t, rows, 1)
-	require.NotNil(t, rows[0].AttachmentError, "it is not attached")
-	assert.Contains(t, rows[0].AttachmentError.Message, "identity verification broken")
-	sw.mu.Lock()
-	defer sw.mu.Unlock()
-	_, err = sw.findMasterForCap(parsedCap(testCapIdentity), nil)
-	assert.Error(t, err, "its cap is not routed")
+	host := hostOf(t, "test-master-0", []string{"broken"}, map[string]string{"broken": "BROKEN"}, true)
+	sw, err := NewRelaySwitch([]SocketPair{host.pair}, HostPolicy{Network: NetworkPolicyFull})
+	require.NoError(t, err, "a host joins whatever its cartridges answer")
+	require.Eventually(t, func() bool {
+		ready, why := hostReadyAndWhy(sw, 0)
+		return !ready && strings.Contains(why, "[BROKEN] broken is broken")
+	}, 5*time.Second, time.Millisecond)
+	assert.Nil(t, recordOf(t, sw, "broken").AttachmentError)
+	assert.False(t, servesOwnCap(sw, "broken"), "its cap is not routed")
 }
 
 // buildSwitchWithNCaplessMasters builds a switch whose masters connect
@@ -2039,7 +2159,7 @@ func buildSwitchWithNCaplessMasters(t *testing.T, n int) *RelaySwitch {
 			Write: engineWrite,
 		})
 	}
-	sw, err := NewRelaySwitch(sockets, HostPolicy{Network: NetworkPolicyFull})
+	sw, err := joinedSwitch(sockets, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
 		t.Fatalf("buildSwitchWithNCaplessMasters(%d): %v", n, err)
 	}
@@ -2125,7 +2245,7 @@ func Test0132_add_master_dynamic(t *testing.T) {
 	)
 	spA := wireInProcessHost(t, "test-master-0", hostA)
 
-	sw, err := NewRelaySwitch([]SocketPair{spA}, HostPolicy{Network: NetworkPolicyFull})
+	sw, err := joinedSwitch([]SocketPair{spA}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
 		t.Fatalf("NewRelaySwitch: %v", err)
 	}
@@ -2146,7 +2266,7 @@ func Test0132_add_master_dynamic(t *testing.T) {
 	)
 	spB := wireInProcessHost(t, "test-master-1", hostB)
 
-	idx, err := sw.AddMaster(spB)
+	idx, err := joinHost(sw, spB)
 	if err != nil {
 		t.Fatalf("AddMaster: %v", err)
 	}
@@ -2223,7 +2343,7 @@ func Test666_preferred_cap_routing(t *testing.T) {
 	spExact := wireInProcessHost(t, "test-master-0", hostExact)
 	spExtra := wireInProcessHost(t, "test-master-1", hostExtra)
 
-	sw, err := NewRelaySwitch([]SocketPair{spExact, spExtra}, HostPolicy{Network: NetworkPolicyFull})
+	sw, err := joinedSwitch([]SocketPair{spExact, spExtra}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
 		t.Fatalf("NewRelaySwitch: %v", err)
 	}
@@ -2285,7 +2405,7 @@ func deferredIdentityNotify(capURNs []string) []byte {
 		})
 	}
 	manifest := map[string]interface{}{
-		"installed_cartridges": []interface{}{
+		"discovered": true, "installed_cartridges": []interface{}{
 			map[string]interface{}{
 				"registry_url": nil,
 				"channel":      "release",
@@ -2318,7 +2438,7 @@ func deferredIdentityNotify(capURNs []string) []byte {
 // synchronous identity probe and the master joins capless+healthy), then
 // a populated RelayNotify carrying capURNs (the empty→non-empty transition
 // the relay must re-verify), then answers the runtime identity probe: if
-// succeed it echoes the probe nonce back verbatim on the probe's flow
+// succeed it hostEchoes the probe nonce back verbatim on the probe's flow
 // (probe passes → master flips healthy → caps routable); if !succeed it
 // replies ERR (probe fails → master stays unhealthy, caps held back).
 func serveDeferredIdentity(t *testing.T, reader *FrameReader, writer *FrameWriter, capURNs []string, succeed bool) {
@@ -2333,7 +2453,7 @@ func serveDeferredIdentityAfter(t *testing.T, reader *FrameReader, writer *Frame
 	t.Helper()
 
 	// 1. Empty initial RelayNotify — construction skips the probe.
-	empty, _ := json.Marshal(map[string]interface{}{"installed_cartridges": []interface{}{}})
+	empty, _ := json.Marshal(map[string]interface{}{"discovered": true, "installed_cartridges": []interface{}{}})
 	if err := SendNotify(writer, empty, DefaultLimits()); err != nil {
 		t.Errorf("serveDeferredIdentity: empty SendNotify: %v", err)
 		return
@@ -2402,68 +2522,28 @@ func serveDeferredIdentityAfter(t *testing.T, reader *FrameReader, writer *Frame
 	}
 }
 
-// masterHealthAndError reads a slot's (healthy, lastError-present) under
-// the switch lock so tests don't race the probe-driver goroutine.
-func masterHealthAndError(sw *RelaySwitch, idx int) (bool, bool) {
+// hostReadyAndWhy reads whether a host is ready, and if not why, under the
+// switch lock.
+func hostReadyAndWhy(sw *RelaySwitch, idx int) (bool, string) {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
-	if idx < 0 || idx >= len(sw.masters) {
-		return false, false
-	}
-	return sw.masters[idx].healthy, sw.masters[idx].lastError != nil
+	return sw.masters[idx].ready(), sw.masters[idx].waitingReason()
 }
 
-// TEST0131: When a master initially advertises empty caps (so the
-// constructor skips the identity probe) and later sends a RelayNotify
-// update with non-empty caps, the relay must run an end-to-end identity
-// probe before the new caps become routable. A cartridge that fails the
-// runtime probe must end up not attached, saying why, and its caps must
-// NOT appear in the cap_table.
+// TEST0131: a host that joins with nothing attached and then attaches a
+// cartridge is asked before anything of it is routed; one that gives no answer
+// is not ready, and its caps are in no cap table.
 func Test0131_runtime_identity_probe_required_on_empty_to_nonempty_transition(t *testing.T) {
-	engineRead, slaveWrite := createSocketPair(t)
-	slaveRead, engineWrite := createSocketPair(t)
-
-	go func() {
-		reader := NewFrameReader(slaveRead)
-		writer := NewFrameWriter(slaveWrite)
-		serveDeferredIdentity(t, reader, writer, []string{
-			testCapIdentity,
-			`cap:in="media:void";test;out="media:void"`,
-		}, false) // probe fails (ERR)
-	}()
-
-	sw, err := NewRelaySwitch([]SocketPair{
-		{ID: "test-master-0", Read: engineRead, Write: engineWrite},
-	}, HostPolicy{Network: NetworkPolicyFull})
-	if err != nil {
-		t.Fatalf("construction must succeed for empty-cap initial notify: %v", err)
-	}
-	sw.StartBackgroundPump()
-
-	// Poll until the cartridge that failed the runtime probe is not attached.
-	deadline := time.Now().Add(15 * time.Second)
-	var failed *CartridgeAttachmentError
-	for failed == nil && time.Now().Before(deadline) {
-		sw.mu.Lock()
-		if rows := sw.masters[0].installedCartridges; len(rows) > 0 {
-			failed = rows[0].AttachmentError
-		}
-		sw.mu.Unlock()
-		time.Sleep(20 * time.Millisecond)
-	}
-	if failed == nil || !strings.Contains(failed.Message, "[BROKEN] test cartridge") {
-		t.Fatalf("the cartridge that failed the runtime identity probe is not attached, and says why: %+v", failed)
-	}
-
-	// Its caps must NOT be routable: dispatch to the unverified cartridge's
-	// cap must fail. Proven via the
-	// dispatch path, not by string-comparing URNs.
-	sw.mu.Lock()
-	idx, ferr := sw.findMasterForCap(parsedCap(`cap:in="media:void";test;out="media:void"`), nil)
-	sw.mu.Unlock()
-	if ferr == nil {
-		t.Fatalf("an unverified cartridge's cap must NOT be routable, but findMasterForCap returned master %d", idx)
-	}
+	host := hostOf(t, "test-master-0", []string{"late"}, map[string]string{"late": "BROKEN"}, false)
+	sw, err := joinedSwitch([]SocketPair{host.pair}, HostPolicy{Network: NetworkPolicyFull})
+	require.NoError(t, err)
+	host.announce(t, host.rows)
+	require.Equal(t, "late", <-host.askedOf)
+	require.Eventually(t, func() bool {
+		_, why := hostReadyAndWhy(sw, 0)
+		return strings.Contains(why, "[BROKEN] late is broken")
+	}, 5*time.Second, time.Millisecond)
+	assert.False(t, servesOwnCap(sw, "late"))
 }
 
 // TEST0135: the runtime identity probe SUCCESS path — a master that
@@ -2482,7 +2562,7 @@ func Test0135_runtime_identity_probe_success_makes_caps_routable(t *testing.T) {
 		}, true) // probe succeeds
 	}()
 
-	sw, err := NewRelaySwitch([]SocketPair{
+	sw, err := joinedSwitch([]SocketPair{
 		{ID: "test-master-0", Read: engineRead, Write: engineWrite},
 	}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
@@ -2507,8 +2587,8 @@ func Test0135_runtime_identity_probe_success_makes_caps_routable(t *testing.T) {
 	if !routable {
 		t.Fatalf("after a successful runtime identity probe the master's post-init advertised cap must become routable")
 	}
-	if healthy, _ := masterHealthAndError(sw, 0); !healthy {
-		t.Fatalf("master must be marked healthy after a successful runtime identity probe")
+	if ready, why := hostReadyAndWhy(sw, 0); !ready {
+		t.Fatalf("a host that answered is ready, not: %s", why)
 	}
 }
 
@@ -2530,7 +2610,7 @@ func Test1715_an_identity_probe_waits_for_its_cartridge_to_start(t *testing.T) {
 		}, true, starting)
 	}()
 
-	sw, err := NewRelaySwitch([]SocketPair{
+	sw, err := joinedSwitch([]SocketPair{
 		{ID: "test-master-0", Read: engineRead, Write: engineWrite},
 	}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
@@ -2546,13 +2626,8 @@ func Test1715_an_identity_probe_waits_for_its_cartridge_to_start(t *testing.T) {
 		if ferr == nil && idx == 0 {
 			return
 		}
-		if healthy, hasErr := masterHealthAndError(sw, 0); !healthy && hasErr {
-			sw.mu.Lock()
-			lastErr := sw.masters[0].lastError
-			sw.mu.Unlock()
-			if lastErr != nil && !strings.Contains(*lastErr, "pending") {
-				t.Fatalf("the probe gave up on a cartridge that was starting: %s", *lastErr)
-			}
+		if _, why := hostReadyAndWhy(sw, 0); why != "" && !strings.Contains(why, "has not answered yet") {
+			t.Fatalf("the question was given up on a cartridge that was starting: %s", why)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -2577,7 +2652,7 @@ func Test1897_unhealthy_master_inventory_retained_but_not_routable(t *testing.T)
 		}, true, time.Hour) // not answered here: the master stays unhealthy
 	}()
 
-	sw, err := NewRelaySwitch([]SocketPair{
+	sw, err := joinedSwitch([]SocketPair{
 		{ID: "test-master-0", Read: engineRead, Write: engineWrite},
 	}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
@@ -2588,7 +2663,7 @@ func Test1897_unhealthy_master_inventory_retained_but_not_routable(t *testing.T)
 	deadline := time.Now().Add(15 * time.Second)
 	unhealthy := false
 	for time.Now().Before(deadline) {
-		if healthy, hasErr := masterHealthAndError(sw, 0); !healthy && hasErr {
+		if ready, _ := hostReadyAndWhy(sw, 0); !ready {
 			unhealthy = true
 			break
 		}
@@ -2635,11 +2710,11 @@ func Test7502_a_refused_copy_of_a_served_cartridge_stays_in_the_inventory(t *tes
 	for k, v := range record {
 		copied[k] = v
 	}
-	copied["cap_groups"] = []interface{}{}
+	delete(copied, "cap_groups")
 	copied["attachment_error"] = map[string]interface{}{
 		"kind": "duplicate", "message": "there are two of it", "detected_at_unix_seconds": 0,
 	}
-	refused := map[string]interface{}{"installed_cartridges": []interface{}{copied}}
+	refused := map[string]interface{}{"discovered": true, "installed_cartridges": []interface{}{copied}}
 
 	// The host that refuses it is there first.
 	sockets := []SocketPair{}
@@ -2660,7 +2735,7 @@ func Test7502_a_refused_copy_of_a_served_cartridge_stays_in_the_inventory(t *tes
 		}()
 		sockets = append(sockets, SocketPair{ID: fmt.Sprintf("test-master-%d", i), Read: engineRead, Write: engineWrite})
 	}
-	sw, err := NewRelaySwitch(sockets, HostPolicy{Network: NetworkPolicyFull})
+	sw, err := joinedSwitch(sockets, HostPolicy{Network: NetworkPolicyFull})
 	require.NoError(t, err)
 
 	inventory := sw.InstalledCartridges()
@@ -2697,7 +2772,7 @@ func Test1898_subscribe_capabilities_delivers_routable_set(t *testing.T) {
 	}()
 
 	// Capabilities are rebuilt inside NewRelaySwitch — before we subscribe.
-	sw, err := NewRelaySwitch([]SocketPair{
+	sw, err := joinedSwitch([]SocketPair{
 		{ID: "test-master-0", Read: engineRead, Write: engineWrite},
 	}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
@@ -2727,86 +2802,29 @@ func Test1898_subscribe_capabilities_delivers_routable_set(t *testing.T) {
 }
 
 // TEST1901: AddMaster runs an end-to-end identity probe on reattach
-// whenever the host advertises caps (mirrors Rust add_master). When the
-// reattaching host's only cartridge FAILS the probe, the host rejoins with
-// nothing attached: the cartridge stays in the inventory with why, and its
-// caps are held out of the routing table.
+// of one that rejoins with a cartridge that gives no answer: nothing is routed
+// to it, and its cartridge stays in the inventory as the host gave it.
 func Test1901_add_master_reattach_verifies_identity(t *testing.T) {
-	// Initial healthy master.
-	engineRead, slaveWrite := net.Pipe()
-	slaveRead, engineWrite := net.Pipe()
-	testCap := `cap:in="media:void";test;out="media:void"`
-	go func() {
-		reader := NewFrameReader(slaveRead)
-		writer := NewFrameWriter(slaveWrite)
-		if !serveRelayHandshake(t, reader, writer, []string{testCapIdentity, testCap}) {
-			return
-		}
-		_, _ = reader.ReadFrame()
-	}()
-
-	sw, err := NewRelaySwitch([]SocketPair{
-		{ID: "xpc-service", Read: engineRead, Write: engineWrite},
-	}, HostPolicy{Network: NetworkPolicyFull})
-	if err != nil {
-		t.Fatalf("NewRelaySwitch: %v", err)
-	}
-
-	// Kill the slot so reattach takes the in-place branch.
+	first := hostOf(t, "xpc-service", []string{"one"}, map[string]string{"one": hostEchoes}, true)
+	sw, err := joinedSwitch([]SocketPair{first.pair}, HostPolicy{Network: NetworkPolicyFull})
+	require.NoError(t, err)
+	require.True(t, servesOwnCap(sw, "one"))
 	sw.mu.Lock()
 	sw.handleMasterDeath(0)
 	sw.mu.Unlock()
+	assert.False(t, servesOwnCap(sw, "one"), "nothing is routed to a host whose connection is gone")
 
-	// Reconnect under the SAME id with a slave that advertises caps but
-	// FAILS the identity probe (replies ERR).
-	engineRead2, slaveWrite2 := net.Pipe()
-	slaveRead2, engineWrite2 := net.Pipe()
-	go func() {
-		reader := NewFrameReader(slaveRead2)
-		writer := NewFrameWriter(slaveWrite2)
-		manifest := testManifestWithCaps([]string{testCapIdentity, testCap})
-		manifestJSON, _ := json.Marshal(manifest)
-		if err := SendNotify(writer, manifestJSON, DefaultLimits()); err != nil {
-			t.Errorf("slave2 SendNotify: %v", err)
-			return
-		}
-		if !expectPolicy(t, reader) {
-			return
-		}
-		// Answer the probe with ERR after draining the full request.
-		req, _ := drainIdentityRequest(t, reader)
-		errFrame := NewErr(req.Id, "BROKEN", AttributionClassInternal, "identity verification broken", nil)
-		errFrame.RoutingId = req.RoutingId
-		_ = writer.WriteFrame(errFrame)
-		_, _ = reader.ReadFrame()
-	}()
-
-	idx, err := sw.AddMaster(SocketPair{ID: "xpc-service", Read: engineRead2, Write: engineWrite2})
-	if err != nil {
-		t.Fatalf("AddMaster reattach must NOT error when a cartridge fails its check: %v", err)
-	}
-	if idx != 0 {
-		t.Fatalf("reattach must return the same slot index 0, got %d", idx)
-	}
-
-	// The cartridge is at fault, not the host.
-	if healthy, hasErr := masterHealthAndError(sw, 0); !healthy || hasErr {
-		t.Fatalf("a host that answers the check of its broken cartridge is healthy (healthy=%v, hasErr=%v)", healthy, hasErr)
-	}
-
-	// ROUTING: its caps are NOT routable.
-	sw.mu.Lock()
-	_, ferr := sw.findMasterForCap(parsedCap(testCap), nil)
-	sw.mu.Unlock()
-	if ferr == nil {
-		t.Fatalf("a cartridge that failed its check must NOT be routable")
-	}
-
-	// INVENTORY: the cartridge remains visible, with why it is not attached.
-	rows := sw.InstalledCartridges()
-	require.Len(t, rows, 1)
-	require.NotNil(t, rows[0].AttachmentError)
-	assert.Contains(t, rows[0].AttachmentError.Message, "identity verification broken")
+	again := hostOf(t, "xpc-service", []string{"one"}, map[string]string{"one": "BROKEN"}, true)
+	idx, err := sw.AddMaster(again.pair)
+	require.NoError(t, err)
+	require.Equal(t, 0, idx, "the same slot")
+	require.Equal(t, "one", <-again.askedOf, "what it answered on its former connection does not count")
+	require.Eventually(t, func() bool {
+		_, why := hostReadyAndWhy(sw, 0)
+		return strings.Contains(why, "[BROKEN] one is broken")
+	}, 5*time.Second, time.Millisecond)
+	assert.False(t, servesOwnCap(sw, "one"))
+	assert.Nil(t, recordOf(t, sw, "one").AttachmentError)
 }
 
 // =============================================================================
@@ -2830,7 +2848,7 @@ func Test7085_relay_notify_carries_host_protocol_stats(t *testing.T) {
 		RoutingGcRunsTotal:    2,
 		RoutingGcEvictedTotal: 7,
 	}
-	payload := RelayNotifyCapabilitiesPayload{InstalledCartridges: []InstalledCartridgeRecord{}}.
+	payload := RelayNotifyCapabilitiesPayload{Discovered: true, InstalledCartridges: []InstalledCartridgeRecord{}}.
 		WithHostProtocolStats(stats)
 	wireBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -2860,7 +2878,7 @@ func Test7085_relay_notify_carries_host_protocol_stats(t *testing.T) {
 
 	// A payload WITHOUT stats (initial capability advertisement) still
 	// parses — the field is a per-republish refresh, not a requirement.
-	bare := RelayNotifyCapabilitiesPayload{InstalledCartridges: []InstalledCartridgeRecord{}}
+	bare := RelayNotifyCapabilitiesPayload{Discovered: true, InstalledCartridges: []InstalledCartridgeRecord{}}
 	bareBytes, err := json.Marshal(bare)
 	if err != nil {
 		t.Fatalf("marshal bare payload: %v", err)
@@ -2942,7 +2960,7 @@ func Test7093_dead_consumer_cancels_upstream(t *testing.T) {
 		}
 	}()
 
-	sw, err := NewRelaySwitch([]SocketPair{{ID: "test-master-0", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
+	sw, err := joinedSwitch([]SocketPair{{ID: "test-master-0", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
 		t.Fatalf("NewRelaySwitch: %v", err)
 	}
@@ -3015,6 +3033,7 @@ func Test7091_switch_retains_host_protocol_stats_from_relay_notify(t *testing.T)
 	engineRead, slaveWrite := net.Pipe()
 	slaveRead, engineWrite := net.Pipe()
 
+	republish := make(chan struct{})
 	go func() {
 		reader := NewFrameReader(slaveRead)
 		writer := NewFrameWriter(slaveWrite)
@@ -3022,6 +3041,7 @@ func Test7091_switch_retains_host_protocol_stats_from_relay_notify(t *testing.T)
 			return
 		}
 
+		<-republish
 		// Republish the SAME inventory (no cap change → no re-verify),
 		// now carrying host protocol stats — the periodic refresh path.
 		manifest := testManifestWithCaps([]string{testCapIdentity})
@@ -3062,7 +3082,7 @@ func Test7091_switch_retains_host_protocol_stats_from_relay_notify(t *testing.T)
 		}
 	}()
 
-	sw, err := NewRelaySwitch([]SocketPair{{ID: "test-master-0", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
+	sw, err := joinedSwitch([]SocketPair{{ID: "test-master-0", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
 		t.Fatalf("NewRelaySwitch: %v", err)
 	}
@@ -3072,6 +3092,7 @@ func Test7091_switch_retains_host_protocol_stats_from_relay_notify(t *testing.T)
 		t.Fatalf("no host stats before a RelayNotify carries them, got %+v", hosts)
 	}
 
+	close(republish)
 	sw.StartBackgroundPump()
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -3329,6 +3350,8 @@ func Test8118_send_to_master_records_outbound_flow_and_window(t *testing.T) {
 
 func Test7035_end_terminates_and_releases_all_state(t *testing.T) {
 	sw := buildSwitchWithNCaplessMasters(t, 1)
+	// The question its host answered as it joined ended too.
+	before := sw.ProtocolStats().Requests.TerminatedByKind["end"]
 
 	xid := NewMessageIdFromUint(11)
 	rid := NewMessageIdRandom()
@@ -3380,7 +3403,7 @@ func Test7035_end_terminates_and_releases_all_state(t *testing.T) {
 	if len(stats.Requests.Active) != 0 {
 		t.Fatalf("no live entry after END, got %+v", stats.Requests.Active)
 	}
-	if got := stats.Requests.TerminatedByKind["end"]; got != 1 {
+	if got := stats.Requests.TerminatedByKind["end"] - before; got != 1 {
 		t.Fatalf("expected 1 end termination, got %d", got)
 	}
 	if len(stats.Requests.RecentTerminated) == 0 {
@@ -3495,7 +3518,7 @@ func Test7037_cancel_cascades_to_children_and_cleans_all_state(t *testing.T) {
 		cancelsCh <- cancels
 	}()
 
-	sw, err := NewRelaySwitch([]SocketPair{{ID: "test-master-0", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
+	sw, err := joinedSwitch([]SocketPair{{ID: "test-master-0", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
 		t.Fatalf("switch with one master must construct: %v", err)
 	}
@@ -3600,7 +3623,7 @@ func Test7038_master_death_terminates_pending_requests(t *testing.T) {
 		}
 	}()
 
-	sw, err := NewRelaySwitch([]SocketPair{{ID: "test-master-0", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
+	sw, err := joinedSwitch([]SocketPair{{ID: "test-master-0", Read: engineRead, Write: engineWrite}}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
 		t.Fatalf("switch with one master must construct: %v", err)
 	}

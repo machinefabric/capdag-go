@@ -83,7 +83,7 @@ func registryCartridgeJSON(url, channel string, fmv uint32) string {
 // TEST90: Absent scan root yields empty roster
 func Test0090_absent_scan_root_yields_empty_roster(t *testing.T) {
 	root := t.TempDir()
-	out, err := DiscoverCartridges(filepath.Join(root, "does-not-exist"), nightlyDevIdentity())
+	out, err := DiscoverCartridges(filepath.Join(root, "does-not-exist"), nightlyDevIdentity(), OpenPolicy{}, NewGreetings())
 	require.NoError(t, err)
 	assert.Empty(t, out, "no install tree must be an empty roster, not an error")
 }
@@ -92,7 +92,7 @@ func Test0090_absent_scan_root_yields_empty_roster(t *testing.T) {
 func Test0091_missing_cartridge_json_is_manifest_invalid(t *testing.T) {
 	root := t.TempDir()
 	installFixture(t, root, "dev", "nightly", "cart", "1.0.0", nil, "cart")
-	out, err := DiscoverCartridges(root, nightlyDevIdentity())
+	out, err := DiscoverCartridges(root, nightlyDevIdentity(), OpenPolicy{}, NewGreetings())
 	require.NoError(t, err)
 	expectIncompatible(t, out, CartridgeAttachmentErrorKindManifestInvalid)
 }
@@ -103,7 +103,7 @@ func Test0092_channel_mismatch_is_misplaced(t *testing.T) {
 	// Declares release but lives under nightly/ — host is nightly.
 	json := devCartridgeJSON("release", 1)
 	installFixture(t, root, "dev", "nightly", "cart", "1.0.0", &json, "cart")
-	out, err := DiscoverCartridges(root, nightlyDevIdentity())
+	out, err := DiscoverCartridges(root, nightlyDevIdentity(), OpenPolicy{}, NewGreetings())
 	require.NoError(t, err)
 	expectIncompatible(t, out, CartridgeAttachmentErrorKindMisplaced)
 }
@@ -113,7 +113,7 @@ func Test0094_fabric_manifest_mismatch_is_flagged(t *testing.T) {
 	root := t.TempDir()
 	json := devCartridgeJSON("nightly", 999)
 	installFixture(t, root, "dev", "nightly", "cart", "1.0.0", &json, "cart")
-	out, err := DiscoverCartridges(root, nightlyDevIdentity())
+	out, err := DiscoverCartridges(root, nightlyDevIdentity(), OpenPolicy{}, NewGreetings())
 	require.NoError(t, err)
 	expectIncompatible(t, out, CartridgeAttachmentErrorKindFabricManifestVersionMismatch)
 }
@@ -139,7 +139,7 @@ func Test1907_the_newest_version_is_chosen_by_number_not_text(t *testing.T) {
 			strconv.FormatUint(uint64(installed.manifest), 10) + `}`
 		installFixture(t, root, "dev", "nightly", "cart", installed.version, &json, "cart")
 	}
-	out, err := DiscoverCartridges(root, nightlyDevIdentity())
+	out, err := DiscoverCartridges(root, nightlyDevIdentity(), OpenPolicy{}, NewGreetings())
 	require.NoError(t, err)
 	// 1.174.414 is the one shown, and it is stamped for another manifest, so
 	// the cartridge is refused rather than 1.99.0 being probed.
@@ -160,7 +160,7 @@ func Test7501_a_host_takes_the_newest_version_of_its_own_manifest(t *testing.T) 
 				`"version":"1.0.0"`, `"version":"`+version+`"`, 1)
 			installFixture(t, root, testCartridgesSlug, "nightly", "cart", version, &json, "cart")
 		}
-		out, err := DiscoverCartridges(root, nightlyDevIdentity())
+		out, err := DiscoverCartridges(root, nightlyDevIdentity(), OpenPolicy{}, NewGreetings())
 		require.NoError(t, err)
 		require.Len(t, out, 1)
 		return out[0]
@@ -233,7 +233,7 @@ func Test0120_registry_url_under_dev_slug_is_rejected(t *testing.T) {
 	// context (Misplaced), surfaced + logged, never hosted.
 	json := `{"name":"cart","version":"1.0.0","channel":"nightly","registry_url":"https://registry.example/cartridges","entry":"cart","installed_at":"2024-01-01T00:00:00Z","fabric_manifest_version":1}`
 	installFixture(t, root, "dev", "nightly", "cart", "1.0.0", &json, "cart")
-	out, err := DiscoverCartridges(root, nightlyDevIdentity())
+	out, err := DiscoverCartridges(root, nightlyDevIdentity(), OpenPolicy{}, NewGreetings())
 	require.NoError(t, err)
 	expectIncompatible(t, out, CartridgeAttachmentErrorKindMisplaced)
 }
@@ -260,7 +260,7 @@ func Test1875_scan_all_reaches_both_dev_and_registry_slugs(t *testing.T) {
 	regJSON := registryCartridgeJSON(url, "nightly", 1)
 	installFixture(t, root, rslug, "nightly", "regcart", "1.0.0", &regJSON, "cart")
 
-	out, err := DiscoverCartridges(root, host)
+	out, err := DiscoverCartridges(root, host, OpenPolicy{}, NewGreetings())
 	require.NoError(t, err)
 	require.Len(t, out, 2, "both slugs must be scanned, got: %+v", out)
 	for _, c := range out {
@@ -280,7 +280,7 @@ func Test1876_other_channel_subtree_is_skipped(t *testing.T) {
 	regJSON := registryCartridgeJSON(url, "release", 1)
 	installFixture(t, root, rslug, "release", "regcart", "1.0.0", &regJSON, "cart")
 
-	out, err := DiscoverCartridges(root, nightlyDevIdentity())
+	out, err := DiscoverCartridges(root, nightlyDevIdentity(), OpenPolicy{}, NewGreetings())
 	require.NoError(t, err)
 	assert.Empty(t, out, "a release-only slug must be invisible to a nightly host, got: %+v", out)
 }
@@ -294,7 +294,7 @@ func Test1877_registry_cartridge_under_wrong_slug_is_bad_install(t *testing.T) {
 	json := registryCartridgeJSON("https://somewhere-else.example/cartridges", "nightly", 1)
 	installFixture(t, root, testCartridgesSlug, "nightly", "cart", "1.0.0", &json, "cart")
 
-	out, err := DiscoverCartridges(root, nightlyDevIdentity())
+	out, err := DiscoverCartridges(root, nightlyDevIdentity(), OpenPolicy{}, NewGreetings())
 	require.NoError(t, err)
 	expectIncompatible(t, out, CartridgeAttachmentErrorKindMisplaced)
 }
@@ -309,7 +309,7 @@ func Test12923_a_registry_folder_is_proven_by_its_charter_not_its_name(t *testin
 	// A folder named for the registry, holding no charter.
 	unchartered := t.TempDir()
 	installFixture(t, unchartered, testCartridgesSlug, "nightly", "cart", "1.0.0", &json, "cart")
-	out, err := DiscoverCartridges(unchartered, nightlyDevIdentity())
+	out, err := DiscoverCartridges(unchartered, nightlyDevIdentity(), OpenPolicy{}, NewGreetings())
 	require.NoError(t, err)
 	expectIncompatible(t, out, CartridgeAttachmentErrorKindMisplaced)
 	assert.Contains(t, out[0].Error.Message, "no charter that reads")
@@ -318,7 +318,7 @@ func Test12923_a_registry_folder_is_proven_by_its_charter_not_its_name(t *testin
 	renamed := t.TempDir()
 	storeTestCharter(t, renamed, "cartridges.example.com", cartridgesCharter(testCartridgesAnchor, testCartridgesSlug))
 	installFixture(t, renamed, "cartridges.example.com", "nightly", "cart", "1.0.0", &json, "cart")
-	out, err = DiscoverCartridges(renamed, nightlyDevIdentity())
+	out, err = DiscoverCartridges(renamed, nightlyDevIdentity(), OpenPolicy{}, NewGreetings())
 	require.NoError(t, err)
 	expectIncompatible(t, out, CartridgeAttachmentErrorKindMisplaced)
 
@@ -327,7 +327,7 @@ func Test12923_a_registry_folder_is_proven_by_its_charter_not_its_name(t *testin
 	placed := t.TempDir()
 	storeTestCharter(t, placed, testCartridgesSlug, cartridgesCharter(testCartridgesAnchor, testCartridgesSlug))
 	installFixture(t, placed, testCartridgesSlug, "nightly", "cart", "1.0.0", &json, "cart")
-	out, err = DiscoverCartridges(placed, nightlyDevIdentity())
+	out, err = DiscoverCartridges(placed, nightlyDevIdentity(), OpenPolicy{}, NewGreetings())
 	require.NoError(t, err)
 	expectIncompatible(t, out, CartridgeAttachmentErrorKindHandshakeFailed)
 }
@@ -351,7 +351,7 @@ func Test1878_a_bundled_cartridge_is_refused_where_nothing_proves_it(t *testing.
 	json := bundledCartridgeJSON()
 	installFixture(t, root, "dev", "nightly", "cart", "1.0.0", &json, "cart")
 
-	out, err := DiscoverCartridges(root, nightlyDevIdentity())
+	out, err := DiscoverCartridges(root, nightlyDevIdentity(), OpenPolicy{}, NewGreetings())
 	require.NoError(t, err)
 	expectIncompatible(t, out, CartridgeAttachmentErrorKindMisplaced)
 	require.NotNil(t, out[0].Error)
@@ -408,7 +408,7 @@ func Test1928_a_bundled_cartridge_passes_exactly_when_the_manifest_records_it(t 
 	root := t.TempDir()
 	installUnstartableBundled(t, root)
 
-	out, err := DiscoverCartridges(root, bundledIdentity(recordedManifest(strings.Repeat("a", 64), 1, recordedCapGroups(t))))
+	out, err := DiscoverCartridges(root, bundledIdentity(recordedManifest(strings.Repeat("a", 64), 1, recordedCapGroups(t))), OpenPolicy{}, NewGreetings())
 	require.NoError(t, err)
 	require.Len(t, out, 1)
 	assert.Equal(t, DiscoveredCartridgeDirectory, out[0].Kind,
@@ -418,7 +418,7 @@ func Test1928_a_bundled_cartridge_passes_exactly_when_the_manifest_records_it(t 
 	// record.
 	other := recordedManifest(strings.Repeat("a", 64), 1, recordedCapGroups(t))
 	other.Cartridges[0].Name = "other"
-	out, err = DiscoverCartridges(root, bundledIdentity(other))
+	out, err = DiscoverCartridges(root, bundledIdentity(other), OpenPolicy{}, NewGreetings())
 	require.NoError(t, err)
 	expectIncompatible(t, out, CartridgeAttachmentErrorKindMisplaced)
 	assert.Contains(t, out[0].Error.Message, "bundled cartridge integrity",
@@ -437,14 +437,14 @@ func Test1931_bundled_discovery_reads_the_manifest_and_starts_nothing(t *testing
 	dir := installUnstartableBundled(t, root)
 	recorded := recordedCapGroups(t)
 
-	out, err := DiscoverCartridges(root, bundledIdentity(recordedManifest(strings.Repeat("f", 64), 1, recorded)))
+	out, err := DiscoverCartridges(root, bundledIdentity(recordedManifest(strings.Repeat("f", 64), 1, recorded)), OpenPolicy{}, NewGreetings())
 	require.NoError(t, err)
 	require.Len(t, out, 1)
 	require.Equal(t, DiscoveredCartridgeDirectory, out[0].Kind,
 		"expected the bundled cartridge admitted from its manifest, got %+v", out[0])
 	assert.Equal(t, recorded, out[0].CapGroups, "the caps must be the recorded ones")
-	require.NotNil(t, out[0].BundleSHA256, "a bundled cartridge carries the hash its build recorded")
-	assert.Equal(t, strings.Repeat("f", 64), *out[0].BundleSHA256)
+	assert.True(t, out[0].Bundled)
+	assert.Equal(t, strings.Repeat("f", 64), out[0].Sha256, "a bundled cartridge carries the hash its build recorded")
 	assert.Equal(t, dir, out[0].VersionDir)
 	assert.Equal(t, filepath.Join(dir, "cart"), out[0].EntryPoint)
 	assert.Nil(t, out[0].Error)
@@ -460,7 +460,7 @@ func Test1932_a_bundled_cartridge_built_for_another_fabric_is_refused_unstarted(
 	root := t.TempDir()
 	installUnstartableBundled(t, root)
 
-	out, err := DiscoverCartridges(root, bundledIdentity(recordedManifest(strings.Repeat("a", 64), 2, recordedCapGroups(t))))
+	out, err := DiscoverCartridges(root, bundledIdentity(recordedManifest(strings.Repeat("a", 64), 2, recordedCapGroups(t))), OpenPolicy{}, NewGreetings())
 	require.NoError(t, err)
 	expectIncompatible(t, out, CartridgeAttachmentErrorKindFabricManifestVersionMismatch)
 	assert.Contains(t, out[0].Error.Message, "was built for fabric manifest 2, as its build's signed bundle manifest records", out[0].Error.Message)
@@ -488,7 +488,7 @@ func Test25063_cartridges_that_never_greet_do_not_hold_discovery_up(t *testing.T
 
 	limit := 2 * time.Second
 	began := time.Now()
-	found, err := discoverWithin(root, nightlyDevIdentity(), limit)
+	found, err := discoverWithin(root, nightlyDevIdentity(), OpenPolicy{}, NewGreetings(), limit)
 	require.NoError(t, err)
 	assert.Less(t, time.Since(began), 3*limit, "waited for together")
 	require.Len(t, found, 5)

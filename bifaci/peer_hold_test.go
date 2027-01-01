@@ -227,7 +227,7 @@ func (p *testPeerProvider) Provision(capURN string) (*PeerProvision, *PeerRefusa
 	return &PeerProvision{
 		Ready: func() *PeerRefusal {
 			time.Sleep(p.delay)
-			if _, err := p.sw.AddMaster(startUpper(p.t, "provided-host", p.urn, &p.served)); err != nil {
+			if _, err := joinHost(p.sw, startUpper(p.t, "provided-host", p.urn, &p.served)); err != nil {
 				return &PeerRefusal{Code: "TEST_ATTACH_FAILED", Class: AttributionClassInternal, Message: err.Error()}
 			}
 			return nil
@@ -241,7 +241,7 @@ func (p *testPeerProvider) Provision(capURN string) (*PeerProvision, *PeerRefusa
 func peerSwitch(t *testing.T, provider *testPeerProvider, bound PeerHoldBound) (*RelaySwitch, *peerCaller) {
 	t.Helper()
 	caller, pair := startPeerCaller(t)
-	sw, err := NewRelaySwitch([]SocketPair{pair}, HostPolicy{Network: NetworkPolicyFull})
+	sw, err := joinedSwitch([]SocketPair{pair}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
 		t.Fatalf("a switch with the caller must construct: %v", err)
 	}

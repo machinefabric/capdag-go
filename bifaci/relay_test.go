@@ -745,7 +745,7 @@ func Test414_relay_slave_forwards_host_relay_notify(t *testing.T) {
 
 	slave := NewRelaySlave(slaveLocal, slaveLocal)
 	limits := DefaultLimits()
-	initial := []byte(`{"installed_cartridges":[]}`)
+	initial := []byte(`{"discovered": true, "installed_cartridges": []}`)
 
 	go func() {
 		_ = slave.Run(slaveSock, slaveSock, &RelayNotifyParams{Manifest: initial, Limits: limits})
