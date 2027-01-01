@@ -50,7 +50,9 @@ type RosterHost interface {
 
 // NewInstalledCartridges keeps the cartridges installed under root decided for
 // host. It hands over nothing before the first Look. A cartridge that did not
-// greet when the host last ran is tried again.
+// greet when the host last ran is tried again. policy is asked whenever a cartridge
+// is decided, also as a greeting ends beside everything else: it must bear that
+// while its owner changes what it says.
 func NewInstalledCartridges(root string, identity *DiscoveryIdentity, policy DiscoveryPolicy, greetings *Greetings, host RosterHost) *InstalledCartridges {
 	greetings.ForgetFailures()
 	return installedWithin(root, identity, policy, greetings, host, CartridgeStartTimeout)
@@ -69,27 +71,42 @@ func installedWithin(root string, identity *DiscoveryIdentity, policy DiscoveryP
 func (c *InstalledCartridges) Look() error {
 	c.looking.Lock()
 	defer c.looking.Unlock()
-	c.mu.Lock()
-	closed := c.closed
-	c.endedMeanwhile = nil
-	c.mu.Unlock()
-	if closed {
-		return nil
-	}
-	look, err := lookAtCartridges(c.root, c.identity)
+	look, err := c.read()
 	if err != nil {
 		return err
 	}
+	c.handOver(look)
+	return nil
+}
+
+// read reads the folder. Greetings may end while it does. It waits for the disk
+// alone, and no lock but looking is held.
+func (c *InstalledCartridges) read() (*cartridgeLook, error) {
+	c.mu.Lock()
+	c.endedMeanwhile = nil
+	c.mu.Unlock()
+	look, err := lookAtCartridges(c.root, c.identity)
+	if err != nil {
+		return nil, err
+	}
 	look.readOthers(c.greetings)
+	return look, nil
+}
+
+// handOver has what was read stand, in one step with what the greetings came to
+// that ended since the reading began.
+func (c *InstalledCartridges) handOver(look *cartridgeLook) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
 	c.look = look
 	for _, end := range c.endedMeanwhile {
 		look.greeted(end)
 	}
 	look.retainGreetings(c.greetings)
 	c.settleLocked()
-	return nil
 }
 
 // Refresh is a person asking anew: a cartridge that did not greet is tried again,

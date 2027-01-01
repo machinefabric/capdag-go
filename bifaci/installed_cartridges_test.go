@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -103,12 +104,32 @@ func (h *installedHost) serves(target CartridgeAddress) {
 	require.Equal(h.t, FrameTypeEnd, end.FrameType, end.ErrorMessage())
 }
 
+// changingPolicy is a policy whose owner disables and enables a cartridge while the
+// host runs.
+type changingPolicy struct {
+	OpenPolicy
+	mu       sync.Mutex
+	disabled string
+}
+
+func (p *changingPolicy) disable(id string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.disabled = id
+}
+
+func (p *changingPolicy) Disabled(cartridge *FoundCartridge) *string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return namedPolicy{disabled: p.disabled}.Disabled(cartridge)
+}
+
 // TEST25256: a cartridge that never greets holds back itself alone. The sound ones
 // are attached as soon as they have greeted, at the first look and at a later one;
 // it is held back and then refused, and no later look starts it. A person's Refresh
 // does, and it stays refused meanwhile; so does enabling it.
 func Test25256_a_cartridge_that_never_greets_holds_back_itself_alone(t *testing.T) {
-	policy := &namedPolicy{}
+	policy := &changingPolicy{}
 	h := hostOfInstalled(t, t.TempDir(), policy, NewGreetings(), 1500*time.Millisecond)
 	assert.False(t, h.host.Announcement().Discovered)
 	silent := h.place("silent", "1.0.0", "hang")
@@ -143,10 +164,10 @@ func Test25256_a_cartridge_that_never_greets_holds_back_itself_alone(t *testing.
 	broken := h.place("broken", "1.0.0", "exit 3")
 	h.looks(h.installed.Look)
 	require.Eventually(t, func() bool { return h.stands()["broken"] == "1.0.0 handshake_failed" }, 5*pace*time.Second, time.Millisecond)
-	policy.disabled = "broken"
+	policy.disable("broken")
 	h.looks(func() error { h.installed.PolicyChanged(); return nil })
 	require.Eventually(t, func() bool { return h.stands()["broken"] == "1.0.0 disabled" }, 5*pace*time.Second, time.Millisecond)
-	policy.disabled = ""
+	policy.disable("")
 	h.looks(func() error { h.installed.PolicyChanged(); return nil })
 	require.Eventually(t, func() bool { return timesStarted(broken) == 2 }, 5*pace*time.Second, time.Millisecond, "one that is enabled is tried again")
 }
@@ -369,10 +390,20 @@ func Test25310_a_cartridge_that_writes_as_it_greets_is_started_once(t *testing.T
 				assert.Equal(t, 1, h.underWay(), "one place")
 			}
 			assert.Equal(t, 1, timesStarted(dir))
+
+			// One more look reads the folder now, and hands over what it read only
+			// when the greeting has ended.
+			// Something is kept that is not installed, so that it looks what to drop.
+			h.installed.greetings.keep(greetingKey{"gone", "cart", ""}, keptGreeting{})
+			early, err := h.installed.read()
+			require.NoError(t, err)
+			require.Eventually(t, func() bool { return h.underWay() == 0 }, 8*pace*time.Second, time.Millisecond)
+			h.installed.handOver(early)
 			h.comesTo(6*time.Second, map[string]string{"writes": c.comesTo, "sound": "1.0.0 attached"})
 			h.looks(h.installed.Look)
 			h.comesTo(time.Second, map[string]string{"writes": c.comesTo, "sound": "1.0.0 attached"})
 			assert.Equal(t, 1, timesStarted(dir), "one process")
+			assert.Nil(t, h.installed.greetings.of(greetingKey{"gone", "cart", ""}))
 			assert.Zero(t, h.underWay())
 		})
 	}
