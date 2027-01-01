@@ -2938,10 +2938,10 @@ func Test25124_the_calls_of_a_host_no_longer_ready_end_with_its_connection(t *te
 	}
 }
 
-// TEST25170: what a switch writes to a host is numbered, each request's frames
+// TEST25165: what a switch writes to a host is numbered, each request's frames
 // from 0 on, as a relay checks: the question it puts to the host, and a call of
 // the engine, whatever numbers the engine gave. A new connection begins anew.
-func Test25170_a_switch_numbers_what_it_writes_to_a_host(t *testing.T) {
+func Test25165_a_switch_numbers_what_it_writes_to_a_host(t *testing.T) {
 	sw := switchWithAHost(t, standardHostClock)
 	rid, xid := NewMessageIdRandom(), NewMessageIdFromUint(7)
 	for range 2 {
