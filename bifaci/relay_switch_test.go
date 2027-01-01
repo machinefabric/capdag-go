@@ -2642,7 +2642,8 @@ func Test1715_an_identity_probe_waits_for_its_cartridge_to_start(t *testing.T) {
 		}, true, starting)
 	}()
 
-	sw, err := joinedSwitch([]SocketPair{
+	// Joined without waiting for its answer, which this test's host holds back.
+	sw, err := NewRelaySwitch([]SocketPair{
 		{ID: "test-master-0", Read: engineRead, Write: engineWrite},
 	}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
@@ -2684,7 +2685,8 @@ func Test1897_unhealthy_master_inventory_retained_but_not_routable(t *testing.T)
 		}, true, time.Hour) // not answered here: the master stays unhealthy
 	}()
 
-	sw, err := joinedSwitch([]SocketPair{
+	// Joined without waiting for its answer, which this test's host holds back.
+	sw, err := NewRelaySwitch([]SocketPair{
 		{ID: "test-master-0", Read: engineRead, Write: engineWrite},
 	}, HostPolicy{Network: NetworkPolicyFull})
 	if err != nil {
