@@ -3,7 +3,6 @@ package bifaci
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -499,19 +498,4 @@ func Test25063_cartridges_that_never_greet_do_not_hold_discovery_up(t *testing.T
 		stopped := strings.Contains(cartridge.Error.Message, "did not greet its host within 2 s, so it was stopped")
 		assert.Equal(t, silent[cartridge.Id], stopped, "%s: %s", cartridge.Id, cartridge.Error.Message)
 	}
-}
-
-// escapes starts a program outside the process group it is called in, where the
-// system has the command for it.
-const escapes = "$(command -v setsid)"
-
-// requireEnded waits until the process whose id a file holds has ended.
-func requireEnded(t *testing.T, file string) {
-	t.Helper()
-	said, err := os.ReadFile(file)
-	require.NoError(t, err)
-	child := strings.TrimSpace(string(said))
-	require.Eventually(t, func() bool {
-		return exec.Command("sh", "-c", "kill -0 "+child+" 2>/dev/null && ! ps -o stat= -p "+child+" | grep -q Z").Run() != nil
-	}, 5*time.Second, 20*time.Millisecond, "what a cartridge left in its group ends with it")
 }

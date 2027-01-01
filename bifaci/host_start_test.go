@@ -19,82 +19,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// standInEnv makes this test binary a cartridge: "serves" answers every call
-// with an END, "garbles" greets and then echoes something else than it is sent,
-// "mute" greets and answers nothing.
-const standInEnv = "CAPDAG_TEST_STAND_IN"
-
-const standInManifest = `{"name":"standin","version":"1.0.0","channel":"release","registry_url":null,"description":"Stands in","cap_groups":[{"name":"default","caps":[{"urn":"cap:effect=none","title":"Identity","aliases":["identity"],"args":[{"media_urn":"media:","name":"input","required":true,"sources":[{"stdin":"media:"}]}],"outputs":[{"media_urn":"media:","name":"output","output_description":"The input data, unchanged"}]}]}]}`
-
-func playStandIn(how string) int {
-	reader, writer := NewFrameReader(os.Stdin), NewFrameWriter(os.Stdout)
-	pools := PoolStates{standard.CapIdentity: PoolState{}, PoolAll: PoolState{}}
-	limits, err := HandshakeAccept(reader, writer, []byte(standInManifest), pools)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "the handshake:", err)
-		return 2
-	}
-	reader.SetLimits(limits)
-	writer.SetLimits(limits)
-	var call *Frame
-	var body []byte
-	for {
-		frame, err := reader.ReadFrame()
-		if err != nil {
-			return 0
-		}
-		switch frame.FrameType {
-		case FrameTypeReq:
-			call, body = frame, nil
-		case FrameTypeChunk:
-			body = append(body, frame.Payload...)
-		case FrameTypeEnd:
-			if how == "mute" {
-				continue
-			}
-			if how == "garbles" {
-				body = []byte{0x43, 'n', 'o', 't'}
-			}
-			for _, answer := range []*Frame{
-				NewStreamStart(call.Id, "answer", "media:", nil),
-				NewChunk(call.Id, "answer", 0, body, 0, ComputeChecksum(body)),
-				NewStreamEnd(call.Id, "answer", 1),
-				NewEnd(call.Id, nil),
-			} {
-				answer.RoutingId = call.RoutingId
-				if writer.WriteFrame(answer) != nil {
-					return 0
-				}
-			}
-		}
-	}
-}
-
-// placeStandIn writes, in a folder of its own under root, a cartridge that runs
-// before it plays how, and notes each of its starts in the folder's "starts".
-func placeStandIn(t *testing.T, dir, before, how string) string {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("the stand-ins are shell scripts")
-	}
-	binary, err := os.Executable()
-	require.NoError(t, err)
-	require.NoError(t, os.MkdirAll(dir, 0o755))
-	entry := filepath.Join(dir, "cart")
-	script := fmt.Sprintf("#!/bin/sh\necho started >> '%s.starts'\n%s\n%s=%s exec '%s'\n", dir, before, standInEnv, how, binary)
-	require.NoError(t, os.WriteFile(entry, []byte(script), 0o755))
-	return entry
-}
-
-// timesStarted is how many times the cartridge in dir was started.
-func timesStarted(dir string) int {
-	starts, err := os.ReadFile(dir + ".starts")
-	if err != nil {
-		return 0
-	}
-	return strings.Count(string(starts), "started")
-}
-
 func standInSpec(t *testing.T, id, before, how string) RegisteredDirSpec {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), id)
@@ -242,7 +166,7 @@ func Test25158_a_cartridge_disabled_while_it_starts_stays_disabled(t *testing.T)
 // not before.
 func Test25159_a_refused_cartridge_is_tried_again_when_the_host_looks_again(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "mended")
-	spec := standInSpec(t, "mended", fmt.Sprintf("test -e '%s' || exit 3", dir), "serves")
+	spec := standInSpec(t, "mended", fmt.Sprintf("need %s", dir), "serves")
 	host := newTestHost()
 	host.TakeRoster(Roster{Attached: []RegisteredDirSpec{spec}})
 	relay := runHost(t, host)
@@ -414,7 +338,7 @@ func Test25164_discovery_starts_only_what_may_be_used_and_has_not_greeted(t *tes
 	place := func(folder, id string) string {
 		dir := filepath.Join(tree, folder, "1.0.0")
 		placeStandIn(t, dir, "# "+id, "serves")
-		declared := strings.Replace(devCartridgeJSON("nightly", 1), `"name":"cart"`, fmt.Sprintf(`"name":%q`, id), 1)
+		declared := strings.Replace(standInRecord, `"name":"cart"`, fmt.Sprintf(`"name":%q`, id), 1)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "cartridge.json"), []byte(declared), 0o644))
 		return dir
 	}
@@ -472,12 +396,15 @@ func Test25164_discovery_starts_only_what_may_be_used_and_has_not_greeted(t *tes
 func copyCartridge(t *testing.T, from, to string) {
 	t.Helper()
 	require.NoError(t, os.MkdirAll(to, 0o755))
-	for _, file := range []string{"cart", "cartridge.json"} {
+	for _, file := range []string{standInEntry, "steps", "cartridge.json"} {
 		bytes, err := os.ReadFile(filepath.Join(from, file))
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(to, file), bytes, 0o755))
 	}
 }
+
+// standInRecord is the cartridge.json of a stand-in.
+var standInRecord = strings.Replace(devCartridgeJSON("nightly", 1), `"entry":"cart"`, fmt.Sprintf(`"entry":%q`, standInEntry), 1)
 
 // placeVersion puts a cartridge that answers in a folder, its cartridge.json
 // saying id and version whatever the folder is called.
@@ -485,7 +412,7 @@ func placeVersion(t *testing.T, tree, folder, versionFolder, id, version string)
 	t.Helper()
 	dir := filepath.Join(tree, folder, versionFolder)
 	placeStandIn(t, dir, "# "+id+version, "serves")
-	declared := strings.Replace(devCartridgeJSON("nightly", 1), `"name":"cart","version":"1.0.0"`,
+	declared := strings.Replace(standInRecord, `"name":"cart","version":"1.0.0"`,
 		fmt.Sprintf(`"name":%q,"version":%q`, id, version), 1)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "cartridge.json"), []byte(declared), 0o644))
 	return dir
@@ -538,7 +465,7 @@ func Test25139_a_version_being_written_does_not_cost_the_one_that_works(t *testi
 		place := func(version string) {
 			dir := placeVersion(t, tree, "cart", version, "cart", version)
 			if slug != "dev" {
-				declared := strings.Replace(registryCartridgeJSON(testCartridgesAnchor, "nightly", 1), "1.0.0", version, 1)
+				declared := strings.NewReplacer("1.0.0", version, `"entry":"cart"`, fmt.Sprintf(`"entry":%q`, standInEntry)).Replace(registryCartridgeJSON(testCartridgesAnchor, "nightly", 1))
 				require.NoError(t, os.WriteFile(filepath.Join(dir, "cartridge.json"), []byte(declared), 0o644))
 			}
 		}
@@ -578,6 +505,9 @@ func Test25139_a_version_being_written_does_not_cost_the_one_that_works(t *testi
 // the same bytes and another interpreter, it greets again, a process it has goes
 // on, and its next start is under the new one.
 func Test25168_a_cartridge_runs_under_the_interpreter_its_install_recorded(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the interpreters are shell scripts")
+	}
 	root := t.TempDir()
 	dir := filepath.Join(root, "dev", fmt.Sprintf("v%d", CartridgeRegistryVersion), "nightly", "cart", "1.0.0")
 	placeStandIn(t, dir, "", "serves")
@@ -713,54 +643,73 @@ func Test25130_discovery_gives_the_cartridges_in_the_order_of_their_folders(t *t
 // or greets. What it wrote by then is quoted, and what it left in its process group
 // ends with it.
 func Test25132_what_a_cartridge_leaves_running_holds_nothing_up(t *testing.T) {
-	limit := time.Second
-	child := filepath.Join(t.TempDir(), "child")
-	inGroup := func(holds string) string { return "sleep 30 " + holds + "</dev/null &\necho $! > '" + child + "'\n" }
+	limit := pace * time.Second
+	inGroup, away := filepath.Join(t.TempDir(), "in group"), filepath.Join(t.TempDir(), "away")
 	for _, c := range []struct {
+		// holds is what the process it leaves away from its group holds; the one in
+		// its group holds the same, where the cartridge hangs.
+		holds   string
 		does    string
 		hangs   bool
 		greeted bool
 	}{
-		{does: "trap '' TERM INT HUP\nwhile :; do sleep 1; done", hangs: true},
-		{does: escapes + " sleep 30 </dev/null &\nexec sleep 30", hangs: true},
-		{does: escapes + " sleep 30 >/dev/null </dev/null &\nexec sleep 30", hangs: true},
-		{does: escapes + " sleep 30 2>/dev/null </dev/null &\nexec sleep 30", hangs: true},
-		{does: escapes + " sleep 30 >/dev/null </dev/null &\nexit 3"},
-		{does: escapes + " sleep 30 >/dev/null </dev/null &", greeted: true},
+		{holds: "none", does: "stubborn", hangs: true},
+		{holds: "both", does: "hang", hangs: true},
+		{holds: "err", does: "hang", hangs: true},
+		{holds: "out", does: "hang", hangs: true},
+		{holds: "err", does: "exit 3"},
+		{holds: "err", greeted: true},
 	} {
-		// What is left in the group holds its output too, where it hangs.
-		before := inGroup(">/dev/null ") + c.does
+		steps := []string{"leave group none " + inGroup, "leave away " + c.holds + " " + away, c.does}
 		if c.hangs {
-			before = inGroup("") + c.does
+			steps[0] = "leave group both " + inGroup
 		}
 		if !c.greeted {
-			before = "echo it is broken >&2\n" + before
+			steps = append([]string{"say it is broken"}, steps...)
 		}
-		entry := standInSpec(t, "leaving", before, "serves").EntryPoint
+		entry := standInSpec(t, "leaving", strings.Join(steps, "\n"), "serves").EntryPoint
 
 		began := time.Now()
 		capGroups, err := probeWithin(entry, "", limit)
-		assert.Less(t, time.Since(began), 5*limit, "a greeting: %s", c.does)
-		requireEnded(t, child)
+		assert.Less(t, time.Since(began), 5*limit, "a greeting: %+v", c)
+		requireEnded(t, inGroup)
 		if c.greeted {
 			assert.NoError(t, err)
 			assert.NotEmpty(t, capGroups)
 			continue
 		}
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "it is broken", c.does)
+		assert.Contains(t, err.Error(), "it is broken", "%+v", c)
 		assert.NotContains(t, err.Error(), filepath.Dir(entry), "the same bytes in another folder share the words")
-		assert.Equal(t, c.hangs, strings.Contains(err.Error(), "did not greet its host within 1 s, so it was stopped"), "%s: %v", c.does, err)
+		assert.Equal(t, c.hangs, strings.Contains(err.Error(), fmt.Sprintf("did not greet its host within %d s, so it was stopped", pace)), "%+v: %v", c, err)
 		if !c.hangs {
 			continue
 		}
 
 		began = time.Now()
 		outcome := startWithin(startSpec{path: entry}, &cartridgeStart{}, limit)
-		assert.Less(t, time.Since(began), 15*limit, "a start: %s", c.does)
-		require.NotNil(t, outcome.refused, c.does)
+		assert.Less(t, time.Since(began), 15*limit, "a start: %+v", c)
+		require.NotNil(t, outcome.refused, "%+v", c)
 		assert.Equal(t, CartridgeAttachmentErrorKindHandshakeFailed, outcome.refused.Kind)
-		assert.Contains(t, outcome.refused.Message, "it is broken", c.does)
-		requireEnded(t, child)
+		assert.Contains(t, outcome.refused.Message, "it is broken", "%+v", c)
+		requireEnded(t, inGroup)
 	}
+}
+
+// TEST25266: what a cartridge starts as its first act ends with it too, however
+// long its host takes to keep hold of it: on Windows a cartridge begins only once it
+// is in its job objects.
+func Test25266_what_a_cartridge_starts_first_ends_with_it(t *testing.T) {
+	slowToItsJobs(t)
+	left := filepath.Join(t.TempDir(), "left")
+	spec := standInSpec(t, "first", "leave group none "+left, "serves")
+	_, err := probeWithin(spec.EntryPoint, "", 10*pace*time.Second)
+	require.NoError(t, err)
+	requireEnded(t, left)
+
+	require.NoError(t, os.Remove(left))
+	outcome := startWithin(startSpec{path: spec.EntryPoint}, &cartridgeStart{}, 10*pace*time.Second)
+	require.Nil(t, outcome.refused)
+	outcome.process.discard()
+	requireEnded(t, left)
 }

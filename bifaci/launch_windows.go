@@ -24,6 +24,10 @@ var (
 	procCreateJobObjectW         = jobKernel32.NewProc("CreateJobObjectW")
 	procSetInformationJobObject  = jobKernel32.NewProc("SetInformationJobObject")
 	procAssignProcessToJobObject = jobKernel32.NewProc("AssignProcessToJobObject")
+	procThread32First            = jobKernel32.NewProc("Thread32First")
+	procThread32Next             = jobKernel32.NewProc("Thread32Next")
+	procOpenThread               = jobKernel32.NewProc("OpenThread")
+	procResumeThread             = jobKernel32.NewProc("ResumeThread")
 )
 
 const (
@@ -31,6 +35,8 @@ const (
 	jobObjectExtendedLimitInformation = 9
 	processSetQuota                   = 0x0100
 	processTerminate                  = 0x0001
+	createSuspended                   = 0x00000004
+	threadSuspendResume               = 0x0002
 )
 
 type jobBasicLimits struct {
@@ -104,19 +110,73 @@ var (
 	ownJobs = make(map[int]syscall.Handle)
 )
 
+// putInJobs is assignToJobs; a test has it take long.
+var putInJobs = assignToJobs
+
 // startCartridge starts cmd and puts its process in the host's job object, and in
-// one of its own nested in it; a cartridge that cannot be put there is stopped, and
-// the start fails.
+// one of its own nested in it. The process is made suspended, and begins only then:
+// what it starts as its first act is in them too. A cartridge that cannot be put
+// there is stopped, and the start fails.
 func startCartridge(cmd *exec.Cmd) error {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CreationFlags |= createSuspended
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	if err := assignToJobs(cmd.Process.Pid); err != nil {
+	err := putInJobs(cmd.Process.Pid)
+	if err == nil {
+		err = resume(cmd.Process.Pid)
+	}
+	if err != nil {
+		endGroup(cmd.Process.Pid)
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return err
 	}
 	return nil
+}
+
+type threadEntry struct {
+	Size           uint32
+	Usage          uint32
+	ThreadID       uint32
+	OwnerProcessID uint32
+	BasePriority   int32
+	DeltaPriority  int32
+	Flags          uint32
+}
+
+// resume has a process that was made suspended begin. It has one thread, which
+// neither os/exec nor syscall gives out: it is found among the system's.
+func resume(pid int) error {
+	cannot := func(what string, err error) error {
+		return fmt.Errorf("the cartridge (pid %d), made suspended, cannot begin: %s: %w", pid, what, err)
+	}
+	threads, err := syscall.CreateToolhelp32Snapshot(syscall.TH32CS_SNAPTHREAD, 0)
+	if err != nil {
+		return cannot("the threads cannot be listed", err)
+	}
+	defer syscall.CloseHandle(threads)
+	entry := threadEntry{}
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	found, _, err := procThread32First.Call(uintptr(threads), uintptr(unsafe.Pointer(&entry)))
+	for ; found != 0; found, _, err = procThread32Next.Call(uintptr(threads), uintptr(unsafe.Pointer(&entry))) {
+		if entry.OwnerProcessID != uint32(pid) {
+			continue
+		}
+		thread, _, err := procOpenThread.Call(threadSuspendResume, 0, uintptr(entry.ThreadID))
+		if thread == 0 {
+			return cannot("its thread cannot be opened", err)
+		}
+		defer syscall.CloseHandle(syscall.Handle(thread))
+		if before, _, err := procResumeThread.Call(thread); uint32(before) == ^uint32(0) {
+			return cannot("its thread cannot be resumed", err)
+		}
+		return nil
+	}
+	return cannot("it has no thread", err)
 }
 
 func assignToJobs(pid int) error {

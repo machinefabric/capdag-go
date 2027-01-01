@@ -31,7 +31,7 @@ func hostOfInstalled(t *testing.T, root string, policy DiscoveryPolicy, greeting
 	host := NewAwaitingCartridgeHost()
 	host.SetPolicy(HostPolicy{Network: NetworkPolicyFull})
 	relayed := runHost(t, host)
-	installed := installedWithin(root, nightlyDevIdentity(), policy, greetings, relayed.handle, limit)
+	installed := installedWithin(root, nightlyDevIdentity(), policy, greetings, relayed.handle, pace*limit)
 	t.Cleanup(installed.Close)
 	return &installedHost{
 		relayedHost: relayed, t: t, host: host, installed: installed,
@@ -39,11 +39,11 @@ func hostOfInstalled(t *testing.T, root string, policy DiscoveryPolicy, greeting
 	}
 }
 
-// place installs version of the cartridge id, which runs before and then serves.
-func (h *installedHost) place(id, version, before string) string {
+// place installs version of the cartridge id, which takes steps and then serves.
+func (h *installedHost) place(id, version, steps string) string {
 	h.t.Helper()
 	dir := placeVersion(h.t, h.tree, id, version, id, version)
-	placeStandIn(h.t, dir, before, "serves")
+	placeStandIn(h.t, dir, steps, "serves")
 	return dir
 }
 
@@ -52,7 +52,7 @@ func (h *installedHost) looks(look func() error) {
 	h.t.Helper()
 	began := time.Now()
 	require.NoError(h.t, look())
-	assert.Less(h.t, time.Since(began), time.Second, "a look waits for no cartridge")
+	assert.Less(h.t, time.Since(began), pace*time.Second, "a look waits for no cartridge")
 }
 
 // stands is what the host announces of each cartridge: its version, and the kind of
@@ -74,7 +74,7 @@ func (h *installedHost) stands() map[string]string {
 
 func (h *installedHost) comesTo(within time.Duration, want map[string]string) {
 	h.t.Helper()
-	deadline := time.Now().Add(within)
+	deadline := time.Now().Add(pace * within)
 	for !assert.ObjectsAreEqual(want, h.stands()) {
 		if time.Now().After(deadline) {
 			require.Equal(h.t, want, h.stands())
@@ -91,7 +91,7 @@ func addressIn(dir string) CartridgeAddress {
 func (h *installedHost) answers(target CartridgeAddress) *Frame {
 	h.t.Helper()
 	called := h.call(h.t, target)
-	end := h.ends(h.t, 10*time.Second)
+	end := h.ends(h.t, 10*pace*time.Second)
 	require.True(h.t, end.Id.Equals(called))
 	return end
 }
@@ -110,7 +110,7 @@ func Test25256_a_cartridge_that_never_greets_holds_back_itself_alone(t *testing.
 	policy := &namedPolicy{}
 	h := hostOfInstalled(t, t.TempDir(), policy, NewGreetings(), 1500*time.Millisecond)
 	assert.False(t, h.host.Announcement().Discovered)
-	silent := h.place("silent", "1.0.0", "exec sleep 30")
+	silent := h.place("silent", "1.0.0", "hang")
 	h.place("sound", "1.0.0", "")
 	h.looks(h.installed.Look)
 	h.comesTo(time.Second, map[string]string{"sound": "1.0.0 attached", "silent": "1.0.0 awaits_greeting"})
@@ -132,7 +132,7 @@ func Test25256_a_cartridge_that_never_greets_holds_back_itself_alone(t *testing.
 	assert.Equal(t, 1, timesStarted(silent), "no later look starts it")
 
 	h.looks(h.installed.Refresh)
-	require.Eventually(t, func() bool { return timesStarted(silent) == 2 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return timesStarted(silent) == 2 }, 5*pace*time.Second, time.Millisecond)
 	assert.Equal(t, refused, h.stands(), "it stays refused while it is tried again")
 
 	h.place("silent", "1.0.0", "") // other bytes
@@ -141,13 +141,13 @@ func Test25256_a_cartridge_that_never_greets_holds_back_itself_alone(t *testing.
 
 	broken := h.place("broken", "1.0.0", "exit 3")
 	h.looks(h.installed.Look)
-	require.Eventually(t, func() bool { return h.stands()["broken"] == "1.0.0 handshake_failed" }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return h.stands()["broken"] == "1.0.0 handshake_failed" }, 5*pace*time.Second, time.Millisecond)
 	policy.disabled = "broken"
 	h.looks(func() error { h.installed.PolicyChanged(); return nil })
-	require.Eventually(t, func() bool { return h.stands()["broken"] == "1.0.0 disabled" }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return h.stands()["broken"] == "1.0.0 disabled" }, 5*pace*time.Second, time.Millisecond)
 	policy.disabled = ""
 	h.looks(func() error { h.installed.PolicyChanged(); return nil })
-	require.Eventually(t, func() bool { return timesStarted(broken) == 2 }, 5*time.Second, time.Millisecond, "one that is enabled is tried again")
+	require.Eventually(t, func() bool { return timesStarted(broken) == 2 }, 5*pace*time.Second, time.Millisecond, "one that is enabled is tried again")
 }
 
 // TEST25257: an update that is slow to greet, or never does, takes nothing away:
@@ -165,7 +165,7 @@ func Test25257_the_version_before_is_called_until_its_update_is_decided(t *testi
 	h.comesTo(5*time.Second, map[string]string{"cart": "2.0.0 attached"})
 	h.serves(second)
 
-	h.place("cart", "3.0.0", "exec sleep 30")
+	h.place("cart", "3.0.0", "hang")
 	h.looks(h.installed.Look)
 	h.serves(second)
 	assert.Equal(t, map[string]string{"cart": "2.0.0 attached"}, h.stands())
@@ -178,10 +178,10 @@ func Test25257_the_version_before_is_called_until_its_update_is_decided(t *testi
 // no process to begin with, the update is held back at once.
 func Test25258_nothing_is_started_from_a_folder_that_holds_other_files(t *testing.T) {
 	for name, update := range map[string]func(h *installedHost, former string) (updated string){
-		"other bytes": func(h *installedHost, former string) string { return h.place("cart", "1.0.0", "exec sleep 30") },
+		"other bytes": func(h *installedHost, former string) string { return h.place("cart", "1.0.0", "hang") },
 		"gone": func(h *installedHost, former string) string {
 			require.NoError(h.t, os.RemoveAll(former))
-			return h.place("cart", "2.0.0", "exec sleep 30")
+			return h.place("cart", "2.0.0", "hang")
 		},
 	} {
 		for _, runs := range []bool{true, false} {
@@ -207,7 +207,7 @@ func Test25258_nothing_is_started_from_a_folder_that_holds_other_files(t *testin
 				h.host.mu.Lock()
 				endCartridge(h.host.cartridges[0].process.cmd.Process)
 				h.host.mu.Unlock()
-				require.Eventually(t, func() bool { return !h.handle.Runs(former) }, 5*time.Second, time.Millisecond)
+				require.Eventually(t, func() bool { return !h.handle.Runs(former) }, 5*pace*time.Second, time.Millisecond)
 				told := h.answers(former)
 				assert.Equal(t, "CARTRIDGE_UNAVAILABLE", told.ErrorCode())
 				class, unnamed := told.AttributionClass()
@@ -316,7 +316,7 @@ func Test25255_a_file_of_greetings_that_cannot_be_read_is_begun_anew(t *testing.
 func Test25265_a_cartridge_that_writes_in_its_folder_greets_once(t *testing.T) {
 	h := hostOfInstalled(t, t.TempDir(), OpenPolicy{}, NewGreetings(), 10*time.Second)
 	writes := func(id, then string) string {
-		return h.place(id, "1.0.0", "date +%N >> '"+filepath.Join(h.tree, id, "1.0.0", "log")+"'\n"+then)
+		return h.place(id, "1.0.0", "log "+filepath.Join(h.tree, id, "1.0.0", "log")+"\n"+then)
 	}
 	sound, broken := writes("sound", ""), writes("broken", "exit 3")
 	h.looks(h.installed.Look)
@@ -335,12 +335,12 @@ func Test25265_a_cartridge_that_writes_in_its_folder_greets_once(t *testing.T) {
 
 	updated := h.place("updated", "1.0.0", "sleep 1")
 	h.looks(h.installed.Look)
-	require.Eventually(t, func() bool { return timesStarted(updated) == 1 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return timesStarted(updated) == 1 }, 5*pace*time.Second, time.Millisecond)
 	before := hashOf(updated)
 	h.place("updated", "1.0.0", "") // nobody tells the host
 	want["updated"] = "1.0.0 attached"
 	h.comesTo(5*time.Second, want)
 	h.serves(addressIn(updated))
-	assert.Nil(t, h.installed.greetings.of(greetingKey{before, "cart", ""}))
+	assert.Nil(t, h.installed.greetings.of(greetingKey{before, standInEntry, ""}))
 	assert.Equal(t, 3, timesStarted(updated), "two greetings and a call")
 }
