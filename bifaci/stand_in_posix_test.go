@@ -34,11 +34,11 @@ func unwritable(t *testing.T, folder string) func() {
 	return writable
 }
 
-// TEST25267: what a cartridge leaves in its process group is ended before the
+// TEST25326: what a cartridge leaves in its process group is ended before the
 // cartridge itself is collected, and never after, when the id of both may be
 // another's: where it fails to start, where it is probed, where its host lets it go,
 // and where it ends by itself.
-func Test25267_a_process_group_is_ended_before_its_leader_is_collected(t *testing.T) {
+func Test25326_a_process_group_is_ended_before_its_leader_is_collected(t *testing.T) {
 	kill := killGroup
 	hold := func(with func(int)) {
 		ownGroupsMu.Lock()
