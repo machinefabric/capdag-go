@@ -18,5 +18,9 @@ func ownProcessGroup(cmd *exec.Cmd) {
 // startCartridge starts cmd. This system has no parent-death signal: the
 // cartridge's runtime watches its host (HostPidEnv).
 func startCartridge(cmd *exec.Cmd) error {
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	holdGroup(cmd.Process.Pid)
+	return nil
 }

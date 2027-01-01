@@ -272,7 +272,7 @@ func startWithin(spec startSpec, start *cartridgeStart, within time.Duration) st
 	deadline := time.NewTimer(within)
 	defer deadline.Stop()
 	var refusal *Refusal
-	late := false
+	late, collected := false, false
 	select {
 	case refusal = <-greeted:
 	case <-deadline.C:
@@ -302,6 +302,7 @@ func startWithin(spec startSpec, start *cartridgeStart, within time.Duration) st
 	} else if refusal.Kind == CartridgeAttachmentErrorKindHandshakeFailed {
 		// It said nothing that is a greeting: how it ended says more.
 		ended := "did not start"
+		collected = true
 		switch end := awaitExit(cmd.Process, exitWaitLimit); end.kind {
 		case processExited:
 			ended = fmt.Sprintf("ended while starting (%s)", describeExit(end.state))
@@ -312,8 +313,10 @@ func startWithin(spec startSpec, start *cartridgeStart, within time.Duration) st
 	} else {
 		refusal.Message = fmt.Sprintf("Cartridge '%s' %s", spec.path, refusal.Message)
 	}
-	process.kill()
-	awaitExit(cmd.Process, exitWaitLimit)
+	if !collected {
+		process.kill()
+		awaitExit(cmd.Process, exitWaitLimit)
+	}
 	refusal.Message += stderrSaid(process.lastStderr())
 	process.closePipes()
 	return startOutcome{start: start, refused: refusal}

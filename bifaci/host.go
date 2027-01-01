@@ -787,9 +787,17 @@ type Roster struct {
 	// Attached are the cartridges the host attaches, started when they are
 	// called.
 	Attached []RegisteredDirSpec
-	// Refused is the record of each one refused or held back, with its
-	// AttachmentError: never started, and announced with why.
-	Refused []InstalledCartridgeRecord
+	// Refused is each one refused or held back: never started, and announced with
+	// why.
+	Refused []RefusedCartridge
+}
+
+// RefusedCartridge is an installed cartridge that is refused or held back.
+type RefusedCartridge struct {
+	// Record is what is announced of it, with its AttachmentError.
+	Record InstalledCartridgeRecord
+	// VersionDir is its folder, which tells it from a copy: both have one address.
+	VersionDir string
 }
 
 // RosterOf is the roster of what a discovery found.
@@ -812,7 +820,7 @@ func RosterOf(discovered []DiscoveredCartridge) Roster {
 			})
 			continue
 		}
-		roster.Refused = append(roster.Refused, InstalledCartridgeRecord{
+		roster.Refused = append(roster.Refused, RefusedCartridge{VersionDir: found.VersionDir, Record: InstalledCartridgeRecord{
 			RegistryURL:     found.RegistryURL,
 			Channel:         string(found.Channel),
 			Id:              found.Id,
@@ -820,7 +828,7 @@ func RosterOf(discovered []DiscoveredCartridge) Roster {
 			Sha256:          found.Sha256,
 			AttachmentError: found.Error,
 			DeclaredCaps:    found.DeclaredCaps,
-		})
+		}})
 	}
 	return roster
 }
@@ -1366,17 +1374,17 @@ func (h *CartridgeHost) syncRoster(roster Roster, out *relayOutbound) {
 		spec := &roster.Attached[i]
 		usable[rosterKey{spec.Address().String(), spec.VersionDir}] = spec
 	}
-	refused := make(map[string]*InstalledCartridgeRecord, len(roster.Refused))
+	refused := make(map[rosterKey]*InstalledCartridgeRecord, len(roster.Refused))
 	for i := range roster.Refused {
-		record := &roster.Refused[i]
+		record := &roster.Refused[i].Record
 		if record.AttachmentError == nil {
 			panic(fmt.Sprintf("BUG: cartridge %s is refused in the roster without why", CartridgeAddressOf(record)))
 		}
-		refused[CartridgeAddressOf(record).String()] = record
+		refused[rosterKey{CartridgeAddressOf(record).String(), roster.Refused[i].VersionDir}] = record
 	}
 
 	held := make(map[rosterKey]struct{})
-	shown := make(map[string]struct{})
+	shown := make(map[rosterKey]struct{})
 	for idx, cartridge := range h.cartridges {
 		if cartridge.installedIdentity == nil || cartridge.cartridgeDir == "" {
 			continue
@@ -1399,8 +1407,8 @@ func (h *CartridgeHost) syncRoster(roster Roster, out *relayOutbound) {
 			}
 			continue
 		}
-		if record, ok := refused[key.identity]; ok {
-			shown[key.identity] = struct{}{}
+		if record, ok := refused[key]; ok {
+			shown[key] = struct{}{}
 			cartridge.twin = false
 			cartridge.refusedFor(record.AttachmentError)
 			h.hostedOnLocked(idx, model.HostedEventRefuse{
@@ -1419,9 +1427,9 @@ func (h *CartridgeHost) syncRoster(roster Roster, out *relayOutbound) {
 		}
 	}
 	h.refused = nil
-	for _, record := range roster.Refused {
-		if _, ok := shown[CartridgeAddressOf(&record).String()]; !ok {
-			h.refused = append(h.refused, record)
+	for _, each := range roster.Refused {
+		if _, ok := shown[rosterKey{CartridgeAddressOf(&each.Record).String(), each.VersionDir}]; !ok {
+			h.refused = append(h.refused, each.Record)
 		}
 	}
 	h.discovered = true

@@ -344,7 +344,7 @@ func (s *hostedScript) does(t *testing.T, op string, atOnce bool) string {
 		if atOnce {
 			kind = CartridgeAttachmentErrorKindDisabled
 		}
-		s.host.syncRoster(Roster{Refused: []InstalledCartridgeRecord{refusedAs(s.spec, kind)}}, s.out)
+		s.host.syncRoster(Roster{Refused: []RefusedCartridge{refusedAs(s.spec, kind)}}, s.out)
 		return stopped()
 	case "retire":
 		s.host.syncRoster(Roster{}, s.out)
@@ -390,7 +390,7 @@ func Test25154_the_host_follows_the_model_of_a_cartridge(t *testing.T) {
 		close(s.host.ended)
 		s.host.TakeRoster(Roster{Attached: []RegisteredDirSpec{s.spec}})
 		if !r.Attached {
-			s.host.TakeRoster(Roster{Refused: []InstalledCartridgeRecord{refusedAs(s.spec, CartridgeAttachmentErrorKindNotListed)}})
+			s.host.TakeRoster(Roster{Refused: []RefusedCartridge{refusedAs(s.spec, CartridgeAttachmentErrorKindNotListed)}})
 		}
 		for i, op := range r.Ops {
 			act := s.does(t, op.Op, op.AtOnce)

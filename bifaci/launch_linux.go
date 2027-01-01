@@ -39,7 +39,11 @@ func startCartridge(cmd *exec.Cmd) error {
 	spawnerOnce.Do(func() { go spawnCartridges() })
 	started := make(chan error, 1)
 	spawnRequests <- spawnRequest{cmd: cmd, started: started}
-	return <-started
+	if err := <-started; err != nil {
+		return err
+	}
+	holdGroup(cmd.Process.Pid)
+	return nil
 }
 
 // spawnCartridges starts every cartridge, on an OS thread it holds for the

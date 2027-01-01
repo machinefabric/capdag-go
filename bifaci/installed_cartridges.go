@@ -128,7 +128,8 @@ func (c *InstalledCartridges) PolicyChanged() {
 	}
 }
 
-// Close ends the handing over. A greeting that goes on ends by itself.
+// Close ends the handing over. A greeting that goes on ends by itself, and none is
+// begun.
 func (c *InstalledCartridges) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -147,14 +148,40 @@ func (c *InstalledCartridges) settleLocked() {
 	}
 	c.picture = besideFormer(c.picture, now, c.look.stillCallable(c.host))
 	c.host.SyncRoster(RosterOf(c.picture))
-	c.greeter.greet(c.look.awaitGreeting(c.policy, c.greetings), c.greeted)
+	c.greetLocked(c.look.awaitGreeting(c.policy, c.greetings))
+}
+
+func (c *InstalledCartridges) greetLocked(awaiting []scannedCartridge) {
+	c.greeter.greet(awaiting, c.awaited, c.greeted)
+}
+
+// awaited reports whether a cartridge waits for its greeting still, now that there is
+// a place for it: it may be disabled, refused or gone since. One that does not is let
+// go in the same step, so that whoever has it wait again later has it greeted, and so
+// that another folder with the same bytes, which waited for this one, has its turn.
+func (c *InstalledCartridges) awaited(cartridge *scannedCartridge) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var awaiting []scannedCartridge
+	if !c.closed {
+		awaiting = c.look.awaitGreeting(c.policy, c.greetings)
+	}
+	for at := range awaiting {
+		if awaiting[at].found.VersionDir == cartridge.found.VersionDir &&
+			(awaiting[at].installation.is(cartridge.installation) || awaiting[at].greetsAs() == cartridge.greetsAs()) {
+			return true
+		}
+	}
+	c.greeter.release(cartridge.installation)
+	c.greetLocked(awaiting)
+	return false
 }
 
 // greeted is the greeting of a cartridge having ended: it is decided. Where another
 // installation has landed in its folder meanwhile, the host looks again.
 func (c *InstalledCartridges) greeted(end greetingEnd) {
 	c.mu.Lock()
-	c.greeter.release(end)
+	c.greeter.release(end.installation)
 	if !end.replaced {
 		c.look.greeted(end)
 		c.endedMeanwhile = append(c.endedMeanwhile, end)

@@ -636,8 +636,10 @@ func discoverWithin(cartridgesRoot string, identity *DiscoveryIdentity, policy D
 		look.retainGreetings(nil, greetings)
 		awaiting := look.awaitGreeting(policy, greetings)
 		ended := make(chan greetingEnd, len(awaiting))
-		greeter.greet(awaiting, func(end greetingEnd) {
-			greeter.release(end)
+		// This is one answer, by what the policy says as it begins.
+		all := func(*scannedCartridge) bool { return true }
+		greeter.greet(awaiting, all, func(end greetingEnd) {
+			greeter.release(end.installation)
 			ended <- end
 		})
 		replaced, over := false, false
@@ -702,8 +704,9 @@ func newGreeter(greetings *Greetings, limit time.Duration) *greeter {
 
 // greet has each of these cartridges greeted that is not under way already, and
 // calls ended as each greeting has ended and is kept, which is to release it. It
-// waits for none.
-func (g *greeter) greet(awaiting []scannedCartridge, ended func(greetingEnd)) {
+// waits for none. One is asked about again when a place is free for it: where
+// awaited says that it waits no more, and has released it, it is not started.
+func (g *greeter) greet(awaiting []scannedCartridge, awaited func(*scannedCartridge) bool, ended func(greetingEnd)) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, cartridge := range awaiting {
@@ -713,6 +716,10 @@ func (g *greeter) greet(awaiting []scannedCartridge, ended func(greetingEnd)) {
 		g.underWay = append(g.underWay, greetingUnderWay{cartridge.installation, cartridge.greetsAs()})
 		go func() {
 			g.places <- struct{}{}
+			if !awaited(&cartridge) {
+				<-g.places
+				return
+			}
 			end := greetCartridge(&cartridge, g.greetings, g.limit)
 			<-g.places
 			ended(end)
@@ -732,14 +739,14 @@ func (g *greeter) goesOnLocked(cartridge *scannedCartridge) bool {
 	return false
 }
 
-// release ends the greeting of an installation: it may be greeted again. Whoever
-// decides by its end releases it in the same step, so that nobody finds it neither
+// release ends the greeting of an installation, or its wait for one: it may be
+// greeted again. Whoever decides by its end releases it in the same step, so that nobody finds it neither
 // under way nor decided.
-func (g *greeter) release(end greetingEnd) {
+func (g *greeter) release(ended installation) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for at, each := range g.underWay {
-		if each.is(end.installation) {
+		if each.is(ended) {
 			g.underWay = append(g.underWay[:at], g.underWay[at+1:]...)
 			return
 		}

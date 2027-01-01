@@ -230,11 +230,11 @@ func lastAnnounced(t *testing.T, out *relayOutbound) (*RelayNotifyCapabilitiesPa
 }
 
 // refusedAs is spec's record in a roster that refuses it as kind.
-func refusedAs(spec RegisteredDirSpec, kind CartridgeAttachmentErrorKind) InstalledCartridgeRecord {
-	return InstalledCartridgeRecord{
+func refusedAs(spec RegisteredDirSpec, kind CartridgeAttachmentErrorKind) RefusedCartridge {
+	return RefusedCartridge{VersionDir: spec.VersionDir, Record: InstalledCartridgeRecord{
 		RegistryURL: spec.RegistryURL, Id: spec.Id, Channel: string(spec.Channel), Version: spec.Version, Sha256: spec.Sha256,
 		AttachmentError: (&Refusal{Kind: kind, Message: "refused as " + string(kind)}).At(0),
-	}
+	}}
 }
 
 // TEST1945: a roster that no longer holds a busy cartridge lets it finish: it

@@ -3,9 +3,13 @@
 package bifaci
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // leaveGroup does nothing: no process leaves a job object here.
@@ -19,4 +23,14 @@ func slowToItsJobs(t *testing.T) {
 		return put(pid)
 	}
 	t.Cleanup(func() { putInJobs = put })
+}
+
+// unwritable has the file of greetings in a folder replaced by none until what it
+// returns is called: it is held open.
+func unwritable(t *testing.T, folder string) func() {
+	t.Helper()
+	held, err := os.Open(filepath.Join(folder, GreetingsFile))
+	require.NoError(t, err)
+	t.Cleanup(func() { held.Close() })
+	return func() { require.NoError(t, held.Close()) }
 }

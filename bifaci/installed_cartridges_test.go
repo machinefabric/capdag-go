@@ -525,3 +525,131 @@ func Test25316_a_cartridge_that_writes_beside_itself_later_is_the_one_it_was(t *
 		return true
 	}, 5*pace*time.Second, time.Millisecond, "and is another")
 }
+
+// TEST25317: what is kept while the file of greetings cannot be written is held, each
+// beside the others, and what is dropped is gone; once the file can be written it is
+// all in it.
+func Test25317_greetings_are_held_while_their_file_cannot_be_written(t *testing.T) {
+	data := t.TempDir()
+	key := func(sha256 string) greetingKey { return greetingKey{sha256, "cart", ""} }
+	said := keptGreeting{capGroups: capGroupsFromUrns(t, []string{standard.CapIdentity})}
+	greetings := GreetingsKeptIn(data)
+	greetings.keep(key("a"), said)
+	before, err := os.ReadFile(filepath.Join(data, GreetingsFile))
+	require.NoError(t, err)
+
+	writable := unwritable(t, data)
+	for _, each := range []string{"b", "c", "d"} {
+		greetings.keep(key(each), said)
+	}
+	greetings.forget(key("b"))
+	after, err := os.ReadFile(filepath.Join(data, GreetingsFile))
+	require.NoError(t, err)
+	require.Equal(t, string(before), string(after), "it cannot be written")
+	for each, held := range map[string]bool{"a": true, "b": false, "c": true, "d": true} {
+		assert.Equal(t, held, greetings.of(key(each)) != nil, each)
+	}
+
+	writable()
+	greetings.keep(key("e"), said)
+	next := GreetingsKeptIn(data)
+	assert.Len(t, next.kept, 4)
+	for _, each := range []string{"a", "c", "d", "e"} {
+		assert.NotNil(t, next.of(key(each)), each)
+	}
+}
+
+// TEST25318: a cartridge that is disabled, or gone, while it waits for its turn to be
+// greeted is not started when its turn comes, and those that wait with it are. It is
+// greeted once it is enabled again. A host that has closed starts none that waits.
+func Test25318_a_cartridge_that_waits_no_more_for_its_greeting_is_not_started(t *testing.T) {
+	policy := &changingPolicy{}
+	h := hostOfInstalled(t, t.TempDir(), policy, NewGreetings(), 3*time.Second)
+	stands := make(map[string]string)
+	// fills has every place taken by a cartridge that says nothing.
+	fills := func(name string) {
+		t.Helper()
+		var silent []string
+		for at := range discoveredTogether {
+			id := fmt.Sprintf("%s%d", name, at)
+			silent = append(silent, h.place(id, "1.0.0", "hang"))
+			stands[id] = "1.0.0 handshake_failed"
+		}
+		h.looks(h.installed.Look)
+		for _, dir := range silent {
+			require.Eventually(t, func() bool { return timesStarted(dir) == 1 }, 2*pace*time.Second, time.Millisecond)
+		}
+	}
+	fills("silent")
+	disabled, former := h.place("disabled", "1.0.0", ""), h.place("updated", "1.0.0", "")
+	h.place("waits", "1.0.0", "")
+	h.looks(h.installed.Look)
+	policy.disable("disabled")
+	h.installed.PolicyChanged()
+	h.place("updated", "2.0.0", "")
+	h.looks(h.installed.Look)
+	require.Equal(t, discoveredTogether+4, h.underWay(), "the places are taken still")
+	stands["disabled"], stands["updated"], stands["waits"] = "1.0.0 disabled", "2.0.0 attached", "1.0.0 attached"
+	h.comesTo(10*time.Second, stands)
+	require.Eventually(t, func() bool { return h.underWay() == 0 }, 5*pace*time.Second, time.Millisecond)
+	assert.Equal(t, 0, timesStarted(disabled), "disabled")
+	assert.Equal(t, 0, timesStarted(former), "another version is taken")
+
+	policy.disable("")
+	h.installed.PolicyChanged()
+	stands["disabled"] = "1.0.0 attached"
+	h.comesTo(5*time.Second, stands)
+
+	fills("more")
+	closed := h.place("closed", "1.0.0", "")
+	h.looks(h.installed.Look)
+	h.installed.Close()
+	require.Eventually(t, func() bool { return h.underWay() == 0 }, 10*pace*time.Second, time.Millisecond)
+	assert.Equal(t, 0, timesStarted(closed), "its host has closed")
+}
+
+// TEST25324: a copy of a cartridge in a folder of another name has its address, and
+// takes nothing of it: a cartridge that is disabled while it serves a call is stopped
+// at once and says that it is disabled, its copy says that it is one, and both are
+// announced, whichever folder comes first.
+func Test25324_a_cartridge_and_its_copy_are_each_refused_for_their_own_reason(t *testing.T) {
+	for _, copied := range []string{"a-copy", "z-copy"} {
+		t.Run(copied, func(t *testing.T) {
+			policy := &changingPolicy{}
+			h := hostOfInstalled(t, t.TempDir(), policy, NewGreetings(), 10*time.Second)
+			dir := h.place("cart", "1.0.0", "")
+			copyCartridge(t, dir, filepath.Join(h.tree, copied, "1.0.0"))
+			said := func() []string {
+				var said []string
+				for _, record := range h.host.Announcement().InstalledCartridges {
+					kind := "attached"
+					if record.AttachmentError != nil {
+						kind = string(record.AttachmentError.Kind)
+					}
+					said = append(said, record.Id+" "+kind)
+				}
+				return said
+			}
+			h.looks(h.installed.Look)
+			require.Eventually(t, func() bool {
+				return assert.ObjectsAreEqual([]string{"cart attached", "cart duplicate"}, said())
+			}, 5*pace*time.Second, time.Millisecond, "%v", said())
+			address := addressIn(dir)
+			h.serves(address)
+
+			begun := identityProbeFrames(NewMessageIdRandom(), NewMessageIdFromUint(7))[0]
+			address.Stamp(begun)
+			require.NoError(t, h.writer.WriteFrame(begun))
+			require.Eventually(t, func() bool {
+				h.host.mu.Lock()
+				defer h.host.mu.Unlock()
+				return len(h.host.incomingRxids) == 1
+			}, 5*pace*time.Second, time.Millisecond, "it serves a call")
+			policy.disable("cart")
+			h.installed.PolicyChanged()
+			assert.True(t, h.ends(t, 5*pace*time.Second).Id.Equals(begun.Id), "stopped at once")
+			assert.False(t, h.handle.Runs(address))
+			assert.ElementsMatch(t, []string{"cart disabled", "cart duplicate"}, said())
+		})
+	}
+}

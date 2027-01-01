@@ -21,6 +21,8 @@ type Greetings struct {
 	// file is where they are kept; empty for memory alone.
 	file string
 	kept map[greetingKey]keptGreeting
+	// unwritten is that the file could not be written: what is held has more than it.
+	unwritten bool
 }
 
 // greetingKey is what a greeting is kept under: the SHA-256 of the cartridge's
@@ -131,17 +133,22 @@ func greetingsFrom(said []byte) (map[greetingKey]keptGreeting, error) {
 
 // changeLocked makes a change, and lays it over what the file holds by now: another
 // process may keep greetings in it too. Two that write in the same moment can lose
-// one, which the next start gives again. Caller holds g.mu.
+// one, which the next start gives again. While the file cannot be written, a change is
+// laid over what is held. Caller holds g.mu.
 func (g *Greetings) changeLocked(change func(kept map[greetingKey]keptGreeting)) {
 	if g.file == "" {
 		change(g.kept)
 		return
 	}
-	if kept := g.read(); kept != nil {
-		g.kept = kept
+	if !g.unwritten {
+		if kept := g.read(); kept != nil {
+			g.kept = kept
+		}
 	}
 	change(g.kept)
-	if err := g.write(); err != nil {
+	err := g.write()
+	g.unwritten = err != nil
+	if err != nil {
 		slog.Error("the greetings of the installed cartridges cannot be kept: after a restart they are greeted again", "file", g.file, "error", err)
 	}
 }

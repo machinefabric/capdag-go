@@ -67,7 +67,8 @@ type processEnd struct {
 
 // awaitExit waits up to limit for a cartridge's process to exit and collects it.
 // A process still running then is killed, and collected. What it left in its
-// group is ended either way.
+// group is ended either way, and before it is collected: until then no other process,
+// and no other group, can have its id. It is asked once of a process.
 func awaitExit(process *os.Process, limit time.Duration) processEnd {
 	type waited struct {
 		state *os.ProcessState
@@ -75,14 +76,22 @@ func awaitExit(process *os.Process, limit time.Duration) processEnd {
 	}
 	done := make(chan waited, 1)
 	go func() {
+		unasked := exitOf(process.Pid)
+		if unasked != nil {
+			_ = endCartridge(process)
+		} else {
+			endGroup(process.Pid)
+		}
 		state, err := process.Wait()
+		if err == nil {
+			err = unasked
+		}
 		done <- waited{state, err}
 	}()
 	timer := time.NewTimer(limit)
 	defer timer.Stop()
 	select {
 	case w := <-done:
-		endGroup(process.Pid)
 		if w.err != nil {
 			return processEnd{kind: processUnknown, err: w.err.Error()}
 		}

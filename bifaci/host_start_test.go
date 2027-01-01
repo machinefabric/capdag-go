@@ -150,7 +150,7 @@ func Test25158_a_cartridge_disabled_while_it_starts_stays_disabled(t *testing.T)
 	relay := runHost(t, host)
 	called := relay.call(t, spec.Address())
 	require.Eventually(t, func() bool { return timesStarted(spec.VersionDir) == 1 }, 5*time.Second, 5*time.Millisecond)
-	relay.handle.SyncRoster(Roster{Refused: []InstalledCartridgeRecord{refusedAs(spec, CartridgeAttachmentErrorKindDisabled)}})
+	relay.handle.SyncRoster(Roster{Refused: []RefusedCartridge{refusedAs(spec, CartridgeAttachmentErrorKindDisabled)}})
 
 	told := relay.ends(t, 10*time.Second)
 	assert.True(t, told.Id.Equals(called))
@@ -213,7 +213,7 @@ func Test25161_the_frames_of_a_refused_call_are_not_counted_as_lost(t *testing.T
 	host, spec, out := rosterFixture(t)
 	never := spec
 	never.Id, never.VersionDir = "never", "/never"
-	host.syncRoster(Roster{Refused: []InstalledCartridgeRecord{
+	host.syncRoster(Roster{Refused: []RefusedCartridge{
 		refusedAs(spec, CartridgeAttachmentErrorKindNotListed), refusedAs(never, CartridgeAttachmentErrorKindManifestInvalid),
 	}}, out)
 	for _, target := range []CartridgeAddress{spec.Address(), never.Address(), {Id: "nobody", Channel: CartridgeChannelRelease, Version: "1.0.0", Sha256: "aa"}} {
@@ -556,7 +556,7 @@ func Test25168_a_cartridge_runs_under_the_interpreter_its_install_recorded(t *te
 	answers()
 	assert.Equal(t, [2]int{2, 1}, started(), "the process it has goes on")
 
-	for _, next := range []Roster{{Refused: []InstalledCartridgeRecord{refusedAs(spec, CartridgeAttachmentErrorKindDisabled)}}, again} {
+	for _, next := range []Roster{{Refused: []RefusedCartridge{refusedAs(spec, CartridgeAttachmentErrorKindDisabled)}}, again} {
 		relay.handle.SyncRoster(next)
 		require.Eventually(t, func() bool {
 			return (host.Announcement().InstalledCartridges[0].AttachmentError == nil) == (len(next.Refused) == 0)
@@ -573,10 +573,10 @@ func Test25168_a_cartridge_runs_under_the_interpreter_its_install_recorded(t *te
 func Test25169_the_calls_of_a_cartridge_its_host_stops_end_as_retired(t *testing.T) {
 	for why, next := range map[string]func(spec RegisteredDirSpec) Roster{
 		"refused as disabled": func(spec RegisteredDirSpec) Roster {
-			return Roster{Refused: []InstalledCartridgeRecord{refusedAs(spec, CartridgeAttachmentErrorKindDisabled)}}
+			return Roster{Refused: []RefusedCartridge{refusedAs(spec, CartridgeAttachmentErrorKindDisabled)}}
 		},
 		"refused as not_listed": func(spec RegisteredDirSpec) Roster {
-			return Roster{Refused: []InstalledCartridgeRecord{refusedAs(spec, CartridgeAttachmentErrorKindNotListed)}}
+			return Roster{Refused: []RefusedCartridge{refusedAs(spec, CartridgeAttachmentErrorKindNotListed)}}
 		},
 		"no longer in the host's desired roster": func(RegisteredDirSpec) Roster { return Roster{} },
 	} {

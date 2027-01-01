@@ -1434,7 +1434,7 @@ func Test7425_two_artifacts_of_one_identity_on_a_host_are_both_left_unattached(t
 	sound.VersionDir = "/sound"
 	driven.syncRoster(Roster{
 		Attached: []RegisteredDirSpec{sound},
-		Refused:  []InstalledCartridgeRecord{refusedAs(copied, CartridgeAttachmentErrorKindDuplicate)},
+		Refused:  []RefusedCartridge{refusedAs(copied, CartridgeAttachmentErrorKindDuplicate)},
 	}, out)
 	drainFrames(out)
 	callTo(t, driven, 1, out)

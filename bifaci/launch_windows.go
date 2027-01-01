@@ -217,3 +217,17 @@ func endGroup(pid int) {
 		_ = syscall.CloseHandle(own)
 	}
 }
+
+// exitOf waits until a process this one started has exited, and leaves it to be
+// collected.
+func exitOf(pid int) error {
+	process, err := syscall.OpenProcess(syscall.SYNCHRONIZE, false, uint32(pid))
+	if err != nil {
+		return err
+	}
+	defer syscall.CloseHandle(process)
+	if _, err := syscall.WaitForSingleObject(process, syscall.INFINITE); err != nil {
+		return err
+	}
+	return nil
+}
