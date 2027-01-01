@@ -7354,6 +7354,17 @@ func HostTick(v_ HostView) (result HostStep, err error) {
 	return lungo.DecodeValue(program(), status, out, HostStepType())
 }
 
+// HostTimed is Lean's CapDAG.Bifaci.Announce.HostView.hostTimed : CapDAG.Bifaci.Announce.HostView → Bool
+func HostTimed(v_ HostView) (result bool, err error) {
+	w := lungo.NewCall(program())
+	defer w.Release()
+	if err = HostViewType().Encode(w, v_); err != nil {
+		return
+	}
+	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dBifaci_dAnnounce_dHostView_dhostTimed), w.Bytes())
+	return lungo.DecodeValue(program(), status, out, lungo.BoolType)
+}
+
 // ProvesHost is Lean's CapDAG.Bifaci.Announce.provesHost : String → Bool
 func ProvesHost(code string) (result bool, err error) {
 	w := lungo.NewCall(program())
