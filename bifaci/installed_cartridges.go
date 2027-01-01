@@ -33,7 +33,10 @@ type InstalledCartridges struct {
 	mu      sync.Mutex
 	look    *cartridgeLook
 	picture []DiscoveredCartridge
-	closed  bool
+	// endedMeanwhile are the greetings that have ended since the last look began:
+	// what it read of their folders may be older.
+	endedMeanwhile []greetingEnd
+	closed         bool
 }
 
 // RosterHost is the host InstalledCartridges decides for: a running host's
@@ -68,6 +71,7 @@ func (c *InstalledCartridges) Look() error {
 	defer c.looking.Unlock()
 	c.mu.Lock()
 	closed := c.closed
+	c.endedMeanwhile = nil
 	c.mu.Unlock()
 	if closed {
 		return nil
@@ -76,10 +80,14 @@ func (c *InstalledCartridges) Look() error {
 	if err != nil {
 		return err
 	}
-	look.retainGreetings(c.greetings)
+	look.readOthers(c.greetings)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.look = look
+	for _, end := range c.endedMeanwhile {
+		look.greeted(end)
+	}
+	look.retainGreetings(c.greetings)
 	c.settleLocked()
 	return nil
 }
@@ -127,16 +135,19 @@ func (c *InstalledCartridges) settleLocked() {
 // greeted is the greeting of a cartridge having ended: it is decided. Where another
 // installation has landed in its folder meanwhile, the host looks again.
 func (c *InstalledCartridges) greeted(end greetingEnd) {
+	c.mu.Lock()
+	c.greeter.release(end)
+	if !end.replaced {
+		c.look.greeted(end)
+		c.endedMeanwhile = append(c.endedMeanwhile, end)
+		c.settleLocked()
+	}
+	c.mu.Unlock()
 	if end.replaced {
 		if err := c.Look(); err != nil {
 			slog.Error("the installed cartridges cannot be looked at again after one was replaced while it was being started", "error", err)
 		}
-		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.look.greeted(end)
-	c.settleLocked()
 }
 
 // stillCallable says of a cartridge that stood before whether it can still be

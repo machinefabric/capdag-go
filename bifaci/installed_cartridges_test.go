@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -343,4 +344,65 @@ func Test25265_a_cartridge_that_writes_in_its_folder_greets_once(t *testing.T) {
 	h.serves(addressIn(updated))
 	assert.Nil(t, h.installed.greetings.of(greetingKey{before, standInEntry, ""}))
 	assert.Equal(t, 3, timesStarted(updated), "two greetings and a call")
+}
+
+// TEST25310: a cartridge that writes a new file in its folder as it starts, and takes
+// longer to greet than several looks, and writes again, is started once: it is the installation that is
+// under way, whatever bytes a look finds there meanwhile. A sound one installed
+// meanwhile is used at once. So it is with one that never greets.
+func Test25310_a_cartridge_that_writes_as_it_greets_is_started_once(t *testing.T) {
+	for name, c := range map[string]struct{ then, comesTo string }{
+		"slow":  {"sleep 1.5\nlog %s", "1.0.0 attached"},
+		"never": {"hang", "1.0.0 handshake_failed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := hostOfInstalled(t, t.TempDir(), OpenPolicy{}, NewGreetings(), 3*time.Second)
+			dir := h.place("writes", "1.0.0", "")
+			h.place("writes", "1.0.0", "log "+filepath.Join(dir, "new")+"\n"+strings.Replace(c.then, "%s", filepath.Join(dir, "late"), 1))
+			before := hashOf(dir)
+			h.looks(h.installed.Look)
+			require.Eventually(t, func() bool { return hashOf(dir) != before }, 5*pace*time.Second, time.Millisecond)
+			h.place("sound", "1.0.0", "")
+			for range 4 {
+				h.looks(h.installed.Look)
+				h.comesTo(time.Second, map[string]string{"writes": "1.0.0 awaits_greeting", "sound": "1.0.0 attached"})
+				assert.Equal(t, 1, h.underWay(), "one place")
+			}
+			assert.Equal(t, 1, timesStarted(dir))
+			h.comesTo(6*time.Second, map[string]string{"writes": c.comesTo, "sound": "1.0.0 attached"})
+			h.looks(h.installed.Look)
+			h.comesTo(time.Second, map[string]string{"writes": c.comesTo, "sound": "1.0.0 attached"})
+			assert.Equal(t, 1, timesStarted(dir), "one process")
+			assert.Zero(t, h.underWay())
+		})
+	}
+}
+
+// TEST25311: an installation that lands in the folder while the one before it is
+// being greeted is another: it is started at once and used, and the end of the other
+// decides nothing of it and keeps nothing.
+func Test25311_an_installation_that_lands_while_another_greets_waits_for_nothing(t *testing.T) {
+	h := hostOfInstalled(t, t.TempDir(), OpenPolicy{}, NewGreetings(), 2*time.Second)
+	hangs := filepath.Join(t.TempDir(), "hangs")
+	dir := h.place("cart", "1.0.0", "log "+hangs+"\nhang")
+	h.looks(h.installed.Look)
+	require.Eventually(t, func() bool { _, err := os.Stat(hangs); return err == nil }, 5*pace*time.Second, time.Millisecond)
+	before := hashOf(dir)
+	h.place("cart", "1.0.0", "")
+	h.looks(h.installed.Look)
+	h.comesTo(time.Second, map[string]string{"cart": "1.0.0 attached"})
+	assert.Equal(t, 1, h.underWay(), "the one before it is still being greeted")
+
+	require.Eventually(t, func() bool { return h.underWay() == 0 }, 5*pace*time.Second, time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
+	assert.Equal(t, map[string]string{"cart": "1.0.0 attached"}, h.stands())
+	assert.Nil(t, h.installed.greetings.of(greetingKey{before, standInEntry, ""}))
+	assert.Equal(t, 2, timesStarted(dir))
+}
+
+// underWay is how many greetings go on.
+func (h *installedHost) underWay() int {
+	h.installed.greeter.mu.Lock()
+	defer h.installed.greeter.mu.Unlock()
+	return len(h.installed.greeter.underWay)
 }

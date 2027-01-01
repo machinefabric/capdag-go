@@ -553,6 +553,26 @@ type scannedCartridge struct {
 	record os.FileInfo
 }
 
+// installation is one installation of a cartridge: its version folder, and the file
+// its cartridge.json is there, as it was left. An installation that lands in the
+// folder writes another, and is another; what a cartridge writes beside itself
+// changes its bytes, and not which installation it is.
+type installation struct {
+	dir    string
+	record os.FileInfo
+}
+
+func (s *scannedCartridge) installation() installation {
+	return installation{s.found.VersionDir, s.record}
+}
+
+// is reports whether both are the one installation: the same file, untouched, in
+// the same folder.
+func (i installation) is(other installation) bool {
+	return i.dir == other.dir && i.record != nil && other.record != nil && os.SameFile(i.record, other.record) &&
+		i.record.Size() == other.record.Size() && i.record.ModTime().Equal(other.record.ModTime())
+}
+
 // recordIn is the file a version folder's cartridge.json is; nil when there is
 // none.
 func recordIn(versionDir string) os.FileInfo {
@@ -560,15 +580,9 @@ func recordIn(versionDir string) os.FileInfo {
 	if err != nil {
 		return nil
 	}
+	// On Windows which file it is is read when it is first compared: that is now.
+	os.SameFile(record, record)
 	return record
-}
-
-// sameRecord reports whether the folder holds the cartridge.json it held when it
-// was read: the same file, untouched. An installation writes another.
-func (s *scannedCartridge) sameRecord() bool {
-	now := recordIn(s.found.VersionDir)
-	return now != nil && s.record != nil && os.SameFile(now, s.record) &&
-		now.Size() == s.record.Size() && now.ModTime().Equal(s.record.ModTime())
 }
 
 func (f *FoundCartridge) address() CartridgeAddress {
@@ -605,10 +619,14 @@ func discoverWithin(cartridgesRoot string, identity *DiscoveryIdentity, policy D
 		if err != nil {
 			return nil, err
 		}
+		look.readOthers(greetings)
 		look.retainGreetings(greetings)
 		awaiting := look.awaitGreeting(policy, greetings)
 		ended := make(chan greetingEnd, len(awaiting))
-		greeter.greet(awaiting, func(end greetingEnd) { ended <- end })
+		greeter.greet(awaiting, func(end greetingEnd) {
+			greeter.release(end)
+			ended <- end
+		})
 		replaced, over := false, false
 		for waiting := len(awaiting); waiting > 0 && !over; waiting-- {
 			select {
@@ -627,62 +645,91 @@ func discoverWithin(cartridgesRoot string, identity *DiscoveryIdentity, policy D
 
 // greetingEnd is what the end of a cartridge's greeting came to for its folder.
 type greetingEnd struct {
-	dir string
-	// before is the hash the folder had when the cartridge was started, and now
-	// the one it has: a cartridge may write beside itself as it greets.
-	before, now string
-	// replaced is that the folder holds another installation by now, of which the
-	// greeting says nothing.
+	installation
+	// now is the hash the folder has: a cartridge may write beside itself as it
+	// greets.
+	now string
+	// replaced is that another installation has landed in the folder by now, of
+	// which the greeting says nothing.
 	replaced bool
 }
 
-// greeted has the look know the folder of a cartridge that has greeted by the hash
-// it has now.
+// greeted has the look know an installation that has greeted by the hash its folder
+// has now, whatever bytes the look read there.
 func (l *cartridgeLook) greeted(end greetingEnd) {
 	if end.replaced {
 		return
 	}
 	for at := range l.scanned {
-		if found := &l.scanned[at].found; found.VersionDir == end.dir && found.Sha256 == end.before {
-			found.Sha256 = end.now
+		if l.scanned[at].installation().is(end.installation) {
+			l.scanned[at].found.Sha256 = end.now
 		}
 	}
 }
 
 // greeter greets cartridges beside everything else, discoveredTogether at most at
-// a time, and never the same bytes, started the same way, twice at once.
+// a time: no installation twice at once, whatever bytes it has by then, and the same
+// bytes in two folders, started the same way, once.
 type greeter struct {
 	greetings *Greetings
 	limit     time.Duration
 	places    chan struct{}
 	mu        sync.Mutex
-	underWay  map[greetingKey]struct{}
+	underWay  []greetingUnderWay
+}
+
+type greetingUnderWay struct {
+	installation
+	as greetingKey
 }
 
 func newGreeter(greetings *Greetings, limit time.Duration) *greeter {
-	return &greeter{greetings: greetings, limit: limit, places: make(chan struct{}, discoveredTogether), underWay: make(map[greetingKey]struct{})}
+	return &greeter{greetings: greetings, limit: limit, places: make(chan struct{}, discoveredTogether)}
 }
 
 // greet has each of these cartridges greeted that is not under way already, and
-// calls ended as each greeting has ended and is kept. It waits for none.
+// calls ended as each greeting has ended and is kept, which is to release it. It
+// waits for none.
 func (g *greeter) greet(awaiting []scannedCartridge, ended func(greetingEnd)) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, cartridge := range awaiting {
-		key := cartridge.greetsAs()
-		if _, goesOn := g.underWay[key]; goesOn {
+		if g.goesOnLocked(&cartridge) {
 			continue
 		}
-		g.underWay[key] = struct{}{}
+		g.underWay = append(g.underWay, greetingUnderWay{cartridge.installation(), cartridge.greetsAs()})
 		go func() {
 			g.places <- struct{}{}
 			end := greetCartridge(&cartridge, g.greetings, g.limit)
 			<-g.places
-			g.mu.Lock()
-			delete(g.underWay, key)
-			g.mu.Unlock()
 			ended(end)
 		}()
+	}
+}
+
+// goesOnLocked reports whether the installation is being greeted, or another folder
+// with the same bytes is. An installation that landed in the folder of one that is
+// being greeted waits for nothing. Caller holds g.mu.
+func (g *greeter) goesOnLocked(cartridge *scannedCartridge) bool {
+	for _, each := range g.underWay {
+		if each.is(cartridge.installation()) || (each.dir != cartridge.found.VersionDir && each.as == cartridge.greetsAs()) {
+			return true
+		}
+	}
+	return false
+}
+
+// release ends the greeting of an installation: it may be greeted again. Whoever
+// decides by its end releases it in the same step, so that nobody finds it neither
+// under way nor decided.
+func (g *greeter) release(end greetingEnd) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for at, each := range g.underWay {
+		if each.is(end.installation) {
+			g.underWay = append(g.underWay[:at], g.underWay[at+1:]...)
+			return
+		}
 	}
 }
 
@@ -696,29 +743,48 @@ type cartridgeLook struct {
 	// others are the version folders a host takes no cartridge from, another
 	// version of theirs being taken.
 	others []string
+	// otherHashes are theirs; nil when readOthers needed none.
+	otherHashes []string
 	// read are the hashes of the folders holds has read, by folder.
 	read map[string]string
 }
 
-// retainGreetings drops the greetings of bytes that no installed version has. The
-// versions that are not taken are read only when one of them may be meant.
+// readOthers reads the versions that are not taken, when a greeting is kept that may
+// be of one of them. Folders are read here, so no lock is held.
+func (l *cartridgeLook) readOthers(greetings *Greetings) {
+	if greetings.within(l.installed()) {
+		return
+	}
+	l.otherHashes = make([]string, len(l.others))
+	together(len(l.others), func(at int) {
+		// One that cannot be read has no greeting to keep.
+		l.otherHashes[at], _ = HashCartridgeDirectory(l.others[at])
+	})
+}
+
+// retainGreetings drops the greetings of bytes that no installed version has, once
+// readOthers has found that there may be some, and the look knows what has greeted
+// since it read the folders.
 func (l *cartridgeLook) retainGreetings(greetings *Greetings) {
+	if l.otherHashes == nil {
+		return
+	}
+	installed := l.installed()
+	for _, hash := range l.otherHashes {
+		installed[hash] = struct{}{}
+	}
+	if !greetings.within(installed) {
+		greetings.Retain(installed)
+	}
+}
+
+// installed is the hashes of the versions that are taken.
+func (l *cartridgeLook) installed() map[string]struct{} {
 	installed := make(map[string]struct{})
 	for at := range l.scanned {
 		installed[l.scanned[at].found.Sha256] = struct{}{}
 	}
-	if greetings.within(installed) {
-		return
-	}
-	hashes := make([]string, len(l.others))
-	together(len(l.others), func(at int) {
-		// One that cannot be read has no greeting to keep.
-		hashes[at], _ = HashCartridgeDirectory(l.others[at])
-	})
-	for _, hash := range hashes {
-		installed[hash] = struct{}{}
-	}
-	greetings.Retain(installed)
+	return installed
 }
 
 // lookAtCartridges looks at the folder, starting no cartridge.
@@ -1146,7 +1212,7 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 			}
 			fmt.Fprintf(os.Stderr, "cartridge.json invalid or mis-placed in the registry folder %q (%s) — surfacing as incompatible: %v\n", folder.Slug(), versionDir, err)
 			look.scanned = append(look.scanned, scannedCartridge{
-				found: FoundCartridge{VersionDir: versionDir, Id: pathDerivedName, Channel: identity.Channel, RegistryURL: identity.RegistryURL, Version: pathDerivedVersion},
+				found: FoundCartridge{VersionDir: versionDir, Id: pathDerivedName, Channel: identity.Channel, RegistryURL: folder.Anchor(), Version: pathDerivedVersion},
 				fault: attachmentErrorNow(kind, message),
 			})
 			continue
@@ -1190,11 +1256,11 @@ func greetCartridge(scanned *scannedCartridge, greetings *Greetings, limit time.
 		fmt.Fprintf(os.Stderr, "Failed to probe cartridge entry point — surfacing as incompatible: %s: %v\n", found.VersionDir, err)
 		said = keptGreeting{failed: attachmentErrorNow(CartridgeAttachmentErrorKindHandshakeFailed, err.Error())}
 	}
-	end := greetingEnd{dir: found.VersionDir, before: found.Sha256}
+	end := greetingEnd{installation: scanned.installation()}
 	// The record is looked at after the bytes, so that an installation that lands
 	// while they are read is seen.
 	end.now, err = HashCartridgeDirectory(found.VersionDir)
-	if err != nil || !scanned.sameRecord() {
+	if err != nil || !end.is(installation{found.VersionDir, recordIn(found.VersionDir)}) {
 		end.replaced = true
 		return end
 	}

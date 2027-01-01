@@ -332,6 +332,32 @@ func Test12923_a_registry_folder_is_proven_by_its_charter_not_its_name(t *testin
 	expectIncompatible(t, out, CartridgeAttachmentErrorKindHandshakeFailed)
 }
 
+// TEST25303: a cartridge whose record cannot be read is of the folder it lies in:
+// of the registry that folder's charter names, and of none in dev or where no
+// charter opens. It is never taken for one of the host's own registry.
+func Test25303_an_unreadable_cartridge_is_of_the_registry_of_its_folder(t *testing.T) {
+	another := "https://another.example.com/cartridges"
+	host := nightlyDevIdentity()
+	host.RegistryURL = &another
+	anchor := testCartridgesAnchor
+	root, unreadable := t.TempDir(), "{"
+	storeTestCharter(t, root, testCartridgesSlug, cartridgesCharter(testCartridgesAnchor, testCartridgesSlug))
+	of := map[string]*string{testCartridgesSlug: &anchor, "dev": nil, "unchartered.example.com": nil}
+	for slug := range of {
+		installFixture(t, root, slug, "nightly", "cart", "1.0.0", &unreadable, "cart")
+	}
+	found, err := DiscoverCartridges(root, host, OpenPolicy{}, NewGreetings())
+	require.NoError(t, err)
+	require.Len(t, found, len(of))
+	for _, cartridge := range found {
+		registry, err := filepath.Rel(root, cartridge.VersionDir)
+		require.NoError(t, err)
+		slug := strings.Split(filepath.ToSlash(registry), "/")[0]
+		require.NotNil(t, cartridge.Error, slug)
+		assert.Equal(t, of[slug], cartridge.RegistryURL, slug)
+	}
+}
+
 // bundledCartridgeJSON is the cartridge.json of a bundled cartridge in the dev
 // slot: placement is self-consistent (null registry → dev slug), so it passes
 // every earlier check and reaches the bundled-integrity gate.
