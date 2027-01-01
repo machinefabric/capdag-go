@@ -1,6 +1,8 @@
 package bifaci
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -259,4 +261,34 @@ func Test1246_read_from_dir_rejects_path_escape(t *testing.T) {
 		require.ErrorAs(t, err, &refused, entry)
 		assert.Equal(t, CartridgeJsonErrorEntryPathEscape, refused.Kind, "%s: %v", entry, err)
 	}
+}
+
+// TEST25327: hashing a cartridge's folder never holds a file of it in memory,
+// however large it is: a file of 64 MiB is read for less than a quarter of it,
+// and the hash covers all of it.
+func Test25327_hashing_a_cartridge_never_holds_a_file_in_memory(t *testing.T) {
+	const size = 64 * 1024 * 1024
+	dir := t.TempDir()
+	piece := make([]byte, 1024*1024)
+	for i := range piece {
+		piece[i] = byte(i % 251)
+	}
+	file, err := os.Create(filepath.Join(dir, "binary"))
+	require.NoError(t, err)
+	expected := sha256.New()
+	expected.Write([]byte("binary"))
+	for written := 0; written < size; written += len(piece) {
+		_, err = file.Write(piece)
+		require.NoError(t, err)
+		expected.Write(piece)
+	}
+	require.NoError(t, file.Close())
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	hash, err := HashCartridgeDirectory(dir)
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	assert.Equal(t, hex.EncodeToString(expected.Sum(nil)), hash)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(size/4), "memory taken to hash a file of %d bytes", size)
 }

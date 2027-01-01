@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -472,12 +473,22 @@ func HashCartridgeDirectory(dir string) (string, error) {
 	h := sha256.New()
 	for _, f := range files {
 		h.Write([]byte(f.relPath))
-		contents, err := os.ReadFile(f.absPath)
-		if err != nil {
+		if err := hashFile(h, f.absPath); err != nil {
 			return "", err
 		}
-		h.Write(contents)
 	}
 
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// hashFile feeds a file to h in pieces: none is held in memory whole, however
+// large.
+func hashFile(h io.Writer, path string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	_, err = io.Copy(h, file)
+	return err
 }
