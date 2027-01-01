@@ -678,3 +678,31 @@ func Test25169_the_calls_of_a_cartridge_its_host_stops_end_as_retired(t *testing
 		assert.Equal(t, map[string]string{served.Id.ToString(): "CARTRIDGE_RETIRED", made.Id.ToString(): "CARTRIDGE_RETIRED"}, ended, why)
 	}
 }
+
+// TEST25130: discovery gives the cartridges in the order of their folders,
+// whatever order they were installed in and whichever greets first: a host
+// attaches them in this order, and is asked through the first.
+func Test25130_discovery_gives_the_cartridges_in_the_order_of_their_folders(t *testing.T) {
+	root := t.TempDir()
+	tree := filepath.Join(root, "dev", fmt.Sprintf("v%d", CartridgeRegistryVersion), "nightly")
+	for _, id := range []string{"delta", "bravo", "echo", "alpha", "charlie"} {
+		dir := placeVersion(t, tree, id, "1.0.0", id, "1.0.0")
+		if id == "alpha" {
+			placeStandIn(t, dir, "sleep 0.5", "serves")
+		}
+		if id == "bravo" {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "cartridge.json"), []byte("{"), 0o644))
+		}
+	}
+	found, err := DiscoverCartridges(root, nightlyDevIdentity(), OpenPolicy{}, NewGreetings())
+	require.NoError(t, err)
+	var order, attached []string
+	for _, cartridge := range found {
+		order = append(order, cartridge.Id)
+	}
+	for _, spec := range RosterOf(found).Attached {
+		attached = append(attached, spec.Id)
+	}
+	assert.Equal(t, []string{"alpha", "bravo", "charlie", "delta", "echo"}, order)
+	assert.Equal(t, []string{"alpha", "charlie", "delta", "echo"}, attached)
+}

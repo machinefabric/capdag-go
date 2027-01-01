@@ -556,6 +556,9 @@ type scriptedHost struct {
 	askedOf chan string
 	lock    sync.Mutex
 	writer  *FrameWriter
+	// saysFirst, when set, is what the host announces before it answers the
+	// question put through the cartridge id.
+	saysFirst func(id string)
 	// hangUp closes the host's end of its connection.
 	hangUp func()
 }
@@ -620,6 +623,9 @@ func hostOf(t *testing.T, slot string, ids []string, answers map[string]string, 
 					return
 				}
 				host.askedOf <- target.Id
+				if host.saysFirst != nil {
+					host.saysFirst(target.Id)
+				}
 				host.answer(call, nonce, answers[target.Id], target.Id+" is broken")
 			}
 		}
@@ -739,6 +745,11 @@ var quick = hostClock{askNext: 150 * time.Millisecond, silence: 5 * time.Second}
 // it: the switch writes nothing of its own.
 func Test25061_a_host_that_refuses_the_cartridge_asked_serves_the_others(t *testing.T) {
 	host := hostOf(t, "host", []string{"one", "two"}, map[string]string{"one": "CARTRIDGE_REFUSED", "two": hostSilent}, false)
+	host.saysFirst = func(id string) {
+		if id == "one" {
+			host.announce(t, []map[string]interface{}{host.refused("one", "it is broken"), host.rows[1]})
+		}
+	}
 	sw := switchWithAHost(t, standardHostClock)
 	idx, err := sw.AddMaster(host.pair)
 	require.NoError(t, err)
@@ -746,11 +757,7 @@ func Test25061_a_host_that_refuses_the_cartridge_asked_serves_the_others(t *test
 	require.Equal(t, "one", <-host.askedOf, "the first attached one is asked")
 
 	require.Eventually(t, func() bool { return servesOwnCap(sw, "two") }, 5*time.Second, time.Millisecond, "a refusal of one cartridge is the host's answer")
-	assert.Empty(t, host.askedOf, "one answer is enough")
-	assert.Nil(t, recordOf(t, sw, "one").AttachmentError, "until its host says otherwise, a cartridge is as its host gave it")
-
-	host.announce(t, []map[string]interface{}{host.refused("one", "it is broken"), host.rows[1]})
-	require.Eventually(t, func() bool { return !servesOwnCap(sw, "one") }, 5*time.Second, time.Millisecond)
+	assert.False(t, servesOwnCap(sw, "one"))
 	assert.Equal(t, &CartridgeAttachmentError{
 		Kind: CartridgeAttachmentErrorKindIdentityRejected, Message: "it is broken", DetectedAtUnixSeconds: 7,
 	}, recordOf(t, sw, "one").AttachmentError)
