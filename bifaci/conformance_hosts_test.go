@@ -169,7 +169,12 @@ func Test25153_the_switch_follows_the_model_of_what_a_host_announces(t *testing.
 				}
 				w.answers(t, op.Cartridge, code)
 			case "tick":
-				w.sw.hostTickLocked(0)
+				// Time passes for a host as long as its clock runs.
+				if master.host.tick != nil {
+					master.host.tick.Stop()
+					master.host.tick = nil
+					w.sw.hostTickLocked(0)
+				}
 			default:
 				t.Fatalf("the script has an operation '%s'", op.Op)
 			}

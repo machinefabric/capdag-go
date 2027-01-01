@@ -241,11 +241,12 @@ func (h *hostState) noAnswer(cartridge, why string) {
 }
 
 // setHostTickLocked keeps the clock of a host that is still to be heard: it
-// runs while there is one to ask, and begins anew when one was just asked, or
-// when the last of them gave no answer. Caller holds sw.mu.
+// runs while there is one to ask, also, where the host attaches nothing for now,
+// until what it was asked before is cleared; and begins anew when one was just
+// asked, or when the last of them gave no answer. Caller holds sw.mu.
 func (sw *RelaySwitch) setHostTickLocked(masterIdx int, anew bool) {
 	master := sw.masters[masterIdx]
-	waits := !master.detached && !master.host.view.Unreadable && !master.ready()
+	waits := !master.detached && !master.host.view.Unreadable && (!master.ready() || len(master.host.view.Asked) > 0)
 	if master.host.tick != nil && (anew || !waits) {
 		master.host.tick.Stop()
 		master.host.tick = nil
