@@ -1462,7 +1462,7 @@ func (t hostedDescriptor) Decode(r *lungo.Reader) (Hosted, error) {
 	return v, nil
 }
 
-// HostedEvent is Lean's CapDAG.Bifaci.Hosted.HostedEvent: one of HostedEventCall, HostedEventEnded, HostedEventStarted, HostedEventStartFailed, HostedEventDied, HostedEventAttach, HostedEventRefuse, HostedEventRetire, HostedEventExpired.
+// HostedEvent is Lean's CapDAG.Bifaci.Hosted.HostedEvent: one of HostedEventCall, HostedEventEnded, HostedEventKeptCancelled, HostedEventStarted, HostedEventStartFailed, HostedEventDied, HostedEventAttach, HostedEventRefuse, HostedEventRetire, HostedEventExpired.
 type HostedEvent interface{ isHostedEvent() }
 
 // HostedEventCall is Lean's CapDAG.Bifaci.Hosted.HostedEvent.call.
@@ -1474,6 +1474,11 @@ func (HostedEventCall) isHostedEvent() {}
 type HostedEventEnded struct{}
 
 func (HostedEventEnded) isHostedEvent() {}
+
+// HostedEventKeptCancelled is Lean's CapDAG.Bifaci.Hosted.HostedEvent.keptCancelled.
+type HostedEventKeptCancelled struct{}
+
+func (HostedEventKeptCancelled) isHostedEvent() {}
 
 // HostedEventStarted is Lean's CapDAG.Bifaci.Hosted.HostedEvent.started.
 type HostedEventStarted struct {
@@ -1515,7 +1520,7 @@ type HostedEventExpired struct{}
 func (HostedEventExpired) isHostedEvent() {}
 
 // HostedEventFingerprint is the layout fingerprint of Lean's CapDAG.Bifaci.Hosted.HostedEvent: a package using HostedEvent from this one checks it.
-const HostedEventFingerprint = "031a2e008f46df00c4a94785534eafabe27aff7e22f9f6bd1f17cd722131005c"
+const HostedEventFingerprint = "30a60eaae2974e76e14c55711d00e00960b092204ee8b81e7890827c9b70957a"
 
 type hostedEventDescriptor struct{}
 
@@ -1544,8 +1549,16 @@ func (t hostedEventDescriptor) Encode(w *lungo.Writer, v HostedEvent) error {
 			return lungo.Malformed("a nil *HostedEventEnded")
 		}
 		return t.Encode(w, *x)
-	case HostedEventStarted:
+	case HostedEventKeptCancelled:
 		w.U32(2)
+		return nil
+	case *HostedEventKeptCancelled:
+		if x == nil {
+			return lungo.Malformed("a nil *HostedEventKeptCancelled")
+		}
+		return t.Encode(w, *x)
+	case HostedEventStarted:
+		w.U32(3)
 		if err := lungo.NatType.Encode(w, x.Kept); err != nil {
 			return err
 		}
@@ -1556,7 +1569,7 @@ func (t hostedEventDescriptor) Encode(w *lungo.Writer, v HostedEvent) error {
 		}
 		return t.Encode(w, *x)
 	case HostedEventStartFailed:
-		w.U32(3)
+		w.U32(4)
 		return nil
 	case *HostedEventStartFailed:
 		if x == nil {
@@ -1564,7 +1577,7 @@ func (t hostedEventDescriptor) Encode(w *lungo.Writer, v HostedEvent) error {
 		}
 		return t.Encode(w, *x)
 	case HostedEventDied:
-		w.U32(4)
+		w.U32(5)
 		return nil
 	case *HostedEventDied:
 		if x == nil {
@@ -1572,7 +1585,7 @@ func (t hostedEventDescriptor) Encode(w *lungo.Writer, v HostedEvent) error {
 		}
 		return t.Encode(w, *x)
 	case HostedEventAttach:
-		w.U32(5)
+		w.U32(6)
 		return nil
 	case *HostedEventAttach:
 		if x == nil {
@@ -1580,7 +1593,7 @@ func (t hostedEventDescriptor) Encode(w *lungo.Writer, v HostedEvent) error {
 		}
 		return t.Encode(w, *x)
 	case HostedEventRefuse:
-		w.U32(6)
+		w.U32(7)
 		if err := lungo.BoolType.Encode(w, x.AtOnce); err != nil {
 			return err
 		}
@@ -1591,7 +1604,7 @@ func (t hostedEventDescriptor) Encode(w *lungo.Writer, v HostedEvent) error {
 		}
 		return t.Encode(w, *x)
 	case HostedEventRetire:
-		w.U32(7)
+		w.U32(8)
 		return nil
 	case *HostedEventRetire:
 		if x == nil {
@@ -1599,7 +1612,7 @@ func (t hostedEventDescriptor) Encode(w *lungo.Writer, v HostedEvent) error {
 		}
 		return t.Encode(w, *x)
 	case HostedEventExpired:
-		w.U32(8)
+		w.U32(9)
 		return nil
 	case *HostedEventExpired:
 		if x == nil {
@@ -1623,6 +1636,9 @@ func (t hostedEventDescriptor) Decode(r *lungo.Reader) (HostedEvent, error) {
 		var v HostedEventEnded
 		return v, nil
 	case 2:
+		var v HostedEventKeptCancelled
+		return v, nil
+	case 3:
 		var v HostedEventStarted
 		f0, err := lungo.NatType.Decode(r)
 		if err != nil {
@@ -1630,16 +1646,16 @@ func (t hostedEventDescriptor) Decode(r *lungo.Reader) (HostedEvent, error) {
 		}
 		v.Kept = f0
 		return v, nil
-	case 3:
+	case 4:
 		var v HostedEventStartFailed
 		return v, nil
-	case 4:
+	case 5:
 		var v HostedEventDied
 		return v, nil
-	case 5:
+	case 6:
 		var v HostedEventAttach
 		return v, nil
-	case 6:
+	case 7:
 		var v HostedEventRefuse
 		f0, err := lungo.BoolType.Decode(r)
 		if err != nil {
@@ -1647,10 +1663,10 @@ func (t hostedEventDescriptor) Decode(r *lungo.Reader) (HostedEvent, error) {
 		}
 		v.AtOnce = f0
 		return v, nil
-	case 7:
+	case 8:
 		var v HostedEventRetire
 		return v, nil
-	case 8:
+	case 9:
 		var v HostedEventExpired
 		return v, nil
 	}
@@ -1664,7 +1680,7 @@ type HostedTurn struct {
 }
 
 // HostedTurnFingerprint is the layout fingerprint of Lean's CapDAG.Bifaci.Hosted.HostedTurn: a package using HostedTurn from this one checks it.
-const HostedTurnFingerprint = "26b3f2b181fb5440656e25fda490eea98f094a66a0921ed6fbf80937304e0b12"
+const HostedTurnFingerprint = "b445321e33c63f262f4dcaf0d328e16797947c9c36ac1f196c54473848c9f185"
 
 type hostedTurnDescriptor struct{}
 
@@ -5953,7 +5969,7 @@ func (t hostedProcessDescriptor) Decode(r *lungo.Reader) (HostedProcess, error) 
 	return nil, lungo.Malformed("constructor index %d of CapDAG.Bifaci.Hosted.HostedProcess", c)
 }
 
-// HostedAct is Lean's CapDAG.Bifaci.Hosted.HostedAct: one of HostedActNothing, HostedActDeliver, HostedActStart, HostedActKeep, HostedActRefuseCall, HostedActDeliverKept, HostedActRefuseKept, HostedActStopAndRefuseKept, HostedActStop, HostedActDrain.
+// HostedAct is Lean's CapDAG.Bifaci.Hosted.HostedAct: one of HostedActNothing, HostedActDeliver, HostedActStart, HostedActKeep, HostedActRefuseCall, HostedActDeliverKept, HostedActEndKept, HostedActRefuseKept, HostedActStopAndRefuseKept, HostedActStop, HostedActDrain.
 type HostedAct interface{ isHostedAct() }
 
 // HostedActNothing is Lean's CapDAG.Bifaci.Hosted.HostedAct.nothing.
@@ -5986,6 +6002,11 @@ type HostedActDeliverKept struct{}
 
 func (HostedActDeliverKept) isHostedAct() {}
 
+// HostedActEndKept is Lean's CapDAG.Bifaci.Hosted.HostedAct.endKept.
+type HostedActEndKept struct{}
+
+func (HostedActEndKept) isHostedAct() {}
+
 // HostedActRefuseKept is Lean's CapDAG.Bifaci.Hosted.HostedAct.refuseKept.
 type HostedActRefuseKept struct{}
 
@@ -6007,7 +6028,7 @@ type HostedActDrain struct{}
 func (HostedActDrain) isHostedAct() {}
 
 // HostedActFingerprint is the layout fingerprint of Lean's CapDAG.Bifaci.Hosted.HostedAct: a package using HostedAct from this one checks it.
-const HostedActFingerprint = "971f1cc8ca46e17a58cde8316c8945053bec22a37d9356bbc5e2db36777a09e1"
+const HostedActFingerprint = "6541057506d52347d3ebb9f35f09ac201072a5ce877b67147119723e45d4227b"
 
 type hostedActDescriptor struct{}
 
@@ -6068,8 +6089,16 @@ func (t hostedActDescriptor) Encode(w *lungo.Writer, v HostedAct) error {
 			return lungo.Malformed("a nil *HostedActDeliverKept")
 		}
 		return t.Encode(w, *x)
-	case HostedActRefuseKept:
+	case HostedActEndKept:
 		w.U32(6)
+		return nil
+	case *HostedActEndKept:
+		if x == nil {
+			return lungo.Malformed("a nil *HostedActEndKept")
+		}
+		return t.Encode(w, *x)
+	case HostedActRefuseKept:
+		w.U32(7)
 		return nil
 	case *HostedActRefuseKept:
 		if x == nil {
@@ -6077,7 +6106,7 @@ func (t hostedActDescriptor) Encode(w *lungo.Writer, v HostedAct) error {
 		}
 		return t.Encode(w, *x)
 	case HostedActStopAndRefuseKept:
-		w.U32(7)
+		w.U32(8)
 		return nil
 	case *HostedActStopAndRefuseKept:
 		if x == nil {
@@ -6085,7 +6114,7 @@ func (t hostedActDescriptor) Encode(w *lungo.Writer, v HostedAct) error {
 		}
 		return t.Encode(w, *x)
 	case HostedActStop:
-		w.U32(8)
+		w.U32(9)
 		return nil
 	case *HostedActStop:
 		if x == nil {
@@ -6093,7 +6122,7 @@ func (t hostedActDescriptor) Encode(w *lungo.Writer, v HostedAct) error {
 		}
 		return t.Encode(w, *x)
 	case HostedActDrain:
-		w.U32(9)
+		w.U32(10)
 		return nil
 	case *HostedActDrain:
 		if x == nil {
@@ -6129,15 +6158,18 @@ func (t hostedActDescriptor) Decode(r *lungo.Reader) (HostedAct, error) {
 		var v HostedActDeliverKept
 		return v, nil
 	case 6:
-		var v HostedActRefuseKept
+		var v HostedActEndKept
 		return v, nil
 	case 7:
-		var v HostedActStopAndRefuseKept
+		var v HostedActRefuseKept
 		return v, nil
 	case 8:
-		var v HostedActStop
+		var v HostedActStopAndRefuseKept
 		return v, nil
 	case 9:
+		var v HostedActStop
+		return v, nil
+	case 10:
 		var v HostedActDrain
 		return v, nil
 	}
