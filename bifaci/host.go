@@ -305,13 +305,13 @@ func (c *ManagedCartridge) installedCartridgeRecord() *InstalledCartridgeRecord 
 }
 
 // refusalSaid is what a call addressed to a cartridge refused for why is told.
-// One that did not greet, or that cannot be started at all, is
+// One that did not greet, or has not yet, or that cannot be started at all, is
 // CARTRIDGE_UNAVAILABLE; one the host refused — a twin of another artifact of
 // its identity, a failed identity check, a disabled, misplaced or changed
 // install — is CARTRIDGE_REFUSED. Either way with the refusal's words.
 func refusalSaid(why *CartridgeAttachmentError) (code, message string) {
 	switch why.Kind {
-	case CartridgeAttachmentErrorKindHandshakeFailed, CartridgeAttachmentErrorKindManifestInvalid,
+	case CartridgeAttachmentErrorKindHandshakeFailed, CartridgeAttachmentErrorKindAwaitsGreeting, CartridgeAttachmentErrorKindManifestInvalid,
 		CartridgeAttachmentErrorKindIncompatible, CartridgeAttachmentErrorKindEntryPointMissing:
 		return "CARTRIDGE_UNAVAILABLE", why.Message
 	}

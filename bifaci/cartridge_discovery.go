@@ -549,6 +549,26 @@ type scannedCartridge struct {
 	fault     *CartridgeAttachmentError
 	cartridge *CartridgeJson
 	recorded  *BundledCartridge
+	// record is the file its cartridge.json was when it was read.
+	record os.FileInfo
+}
+
+// recordIn is the file a version folder's cartridge.json is; nil when there is
+// none.
+func recordIn(versionDir string) os.FileInfo {
+	record, err := os.Stat(filepath.Join(versionDir, "cartridge.json"))
+	if err != nil {
+		return nil
+	}
+	return record
+}
+
+// sameRecord reports whether the folder holds the cartridge.json it held when it
+// was read: the same file, untouched. An installation writes another.
+func (s *scannedCartridge) sameRecord() bool {
+	now := recordIn(s.found.VersionDir)
+	return now != nil && s.record != nil && os.SameFile(now, s.record) &&
+		now.Size() == s.record.Size() && now.ModTime().Equal(s.record.ModTime())
 }
 
 func (f *FoundCartridge) address() CartridgeAddress {
@@ -575,28 +595,58 @@ func together(count int, work func(at int)) {
 // discoverWithin is DiscoverCartridges, waiting limit for the greetings, all of
 // them together.
 func discoverWithin(cartridgesRoot string, identity *DiscoveryIdentity, policy DiscoveryPolicy, greetings *Greetings, limit time.Duration) ([]DiscoveredCartridge, error) {
-	look, err := lookAtCartridges(cartridgesRoot, identity)
-	if err != nil {
-		return nil, err
-	}
-	look.retainGreetings(greetings)
-	awaiting := look.awaitGreeting(policy, greetings)
-	ended := make(chan struct{}, len(awaiting))
 	greeter := newGreeter(greetings, limit)
-	greeter.greet(awaiting, func() { ended <- struct{}{} })
 	// The first of them have all of the limit, and end a moment after it when
 	// they say nothing.
 	waited := time.NewTimer(limit + 2*stderrDrainGrace)
 	defer waited.Stop()
-	for range awaiting {
-		select {
-		case <-ended:
-			continue
-		case <-waited.C:
+	for {
+		look, err := lookAtCartridges(cartridgesRoot, identity)
+		if err != nil {
+			return nil, err
 		}
-		break
+		look.retainGreetings(greetings)
+		awaiting := look.awaitGreeting(policy, greetings)
+		ended := make(chan greetingEnd, len(awaiting))
+		greeter.greet(awaiting, func(end greetingEnd) { ended <- end })
+		replaced, over := false, false
+		for waiting := len(awaiting); waiting > 0 && !over; waiting-- {
+			select {
+			case end := <-ended:
+				replaced = replaced || end.replaced
+				look.greeted(end)
+			case <-waited.C:
+				over = true
+			}
+		}
+		if !replaced || over {
+			return look.stands(policy, greetings), nil
+		}
 	}
-	return look.stands(policy, greetings), nil
+}
+
+// greetingEnd is what the end of a cartridge's greeting came to for its folder.
+type greetingEnd struct {
+	dir string
+	// before is the hash the folder had when the cartridge was started, and now
+	// the one it has: a cartridge may write beside itself as it greets.
+	before, now string
+	// replaced is that the folder holds another installation by now, of which the
+	// greeting says nothing.
+	replaced bool
+}
+
+// greeted has the look know the folder of a cartridge that has greeted by the hash
+// it has now.
+func (l *cartridgeLook) greeted(end greetingEnd) {
+	if end.replaced {
+		return
+	}
+	for at := range l.scanned {
+		if found := &l.scanned[at].found; found.VersionDir == end.dir && found.Sha256 == end.before {
+			found.Sha256 = end.now
+		}
+	}
 }
 
 // greeter greets cartridges beside everything else, discoveredTogether at most at
@@ -615,7 +665,7 @@ func newGreeter(greetings *Greetings, limit time.Duration) *greeter {
 
 // greet has each of these cartridges greeted that is not under way already, and
 // calls ended as each greeting has ended and is kept. It waits for none.
-func (g *greeter) greet(awaiting []scannedCartridge, ended func()) {
+func (g *greeter) greet(awaiting []scannedCartridge, ended func(greetingEnd)) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, cartridge := range awaiting {
@@ -626,12 +676,12 @@ func (g *greeter) greet(awaiting []scannedCartridge, ended func()) {
 		g.underWay[key] = struct{}{}
 		go func() {
 			g.places <- struct{}{}
-			greetCartridge(&cartridge, g.greetings, g.limit)
+			end := greetCartridge(&cartridge, g.greetings, g.limit)
 			<-g.places
 			g.mu.Lock()
 			delete(g.underWay, key)
 			g.mu.Unlock()
-			ended()
+			ended(end)
 		}()
 	}
 }
@@ -1076,6 +1126,7 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 		// folder the cartridge ACTUALLY sits in: its declared registry_url
 		// must be the folder's anchor. A non-null registry_url under dev/, or
 		// another registry's anchor, fails here as misplaced.
+		record := recordIn(versionDir)
 		cj, err := ReadCartridgeJsonFromDir(versionDir, folder)
 		if err != nil {
 			// A folder mismatch is a bad INSTALL CONTEXT, distinct from an
@@ -1113,6 +1164,7 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 			found:     FoundCartridge{VersionDir: versionDir, Id: cj.Name, Channel: CartridgeChannel(cj.Channel), RegistryURL: cj.RegistryURL, Version: cj.Version},
 			cartridge: cj,
 			recorded:  recorded,
+			record:    record,
 		}
 		if refused != nil {
 			fmt.Fprintf(os.Stderr, "cartridge refused — surfacing as incompatible: %s %s: %s\n", cj.Name, cj.Version, refused.Message)
@@ -1124,15 +1176,30 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 	return nil
 }
 
-// greetCartridge starts a cartridge for what it can do, and keeps what it said,
-// or why it did not greet.
-func greetCartridge(scanned *scannedCartridge, greetings *Greetings, limit time.Duration) {
+// greetCartridge starts a cartridge for what it can do, and keeps what it said, or
+// why it did not greet, for the bytes its folder has by then: a cartridge may write
+// beside itself, a cache or a log, and would else be another one at the next look,
+// to be greeted again for ever. Of an installation that landed meanwhile it says
+// nothing, and nothing is kept.
+func greetCartridge(scanned *scannedCartridge, greetings *Greetings, limit time.Duration) greetingEnd {
 	found := &scanned.found
-	capGroups, err := probeWithin(scanned.cartridge.ResolveEntryPoint(found.VersionDir), scanned.cartridge.Interpreter, limit)
+	said := keptGreeting{}
+	var err error
+	said.capGroups, err = probeWithin(scanned.cartridge.ResolveEntryPoint(found.VersionDir), scanned.cartridge.Interpreter, limit)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to probe cartridge entry point — surfacing as incompatible: %s: %v\n", found.VersionDir, err)
-		greetings.keep(scanned.greetsAs(), keptGreeting{failed: attachmentErrorNow(CartridgeAttachmentErrorKindHandshakeFailed, err.Error())})
-		return
+		said = keptGreeting{failed: attachmentErrorNow(CartridgeAttachmentErrorKindHandshakeFailed, err.Error())}
 	}
-	greetings.keep(scanned.greetsAs(), keptGreeting{capGroups: capGroups})
+	end := greetingEnd{dir: found.VersionDir, before: found.Sha256}
+	// The record is looked at after the bytes, so that an installation that lands
+	// while they are read is seen.
+	end.now, err = HashCartridgeDirectory(found.VersionDir)
+	if err != nil || !scanned.sameRecord() {
+		end.replaced = true
+		return end
+	}
+	key := scanned.greetsAs()
+	key.sha256 = end.now
+	greetings.keep(key, said)
+	return end
 }

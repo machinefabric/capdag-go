@@ -70,37 +70,48 @@ var (
 )
 
 // theHostJob is the job object every cartridge of this process is in: made
-// on first use with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, never closed by this
-// process.
+// on first use, and never closed by this process.
 func theHostJob() (syscall.Handle, error) {
-	hostJobOnce.Do(func() {
-		job, _, err := procCreateJobObjectW.Call(0, 0)
-		if job == 0 {
-			hostJobErr = fmt.Errorf("the host's job object, which ends its cartridges with it, could not be made: %v", err)
-			return
-		}
-		var limits jobExtendedLimits
-		limits.BasicLimitInformation.LimitFlags = jobObjectLimitKillOnJobClose
-		set, _, err := procSetInformationJobObject.Call(
-			job, jobObjectExtendedLimitInformation,
-			uintptr(unsafe.Pointer(&limits)), unsafe.Sizeof(limits),
-		)
-		if set == 0 {
-			hostJobErr = fmt.Errorf("the host's job object could not be made to end its cartridges with it: %v", err)
-			return
-		}
-		hostJob = syscall.Handle(job)
-	})
+	hostJobOnce.Do(func() { hostJob, hostJobErr = newJob() })
 	return hostJob, hostJobErr
 }
 
-// startCartridge starts cmd and puts its process in the host's job object;
-// a cartridge that cannot be put there is stopped, and the start fails.
+// newJob is a job object made with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: when its
+// last handle closes, every process in it ends.
+func newJob() (syscall.Handle, error) {
+	job, _, err := procCreateJobObjectW.Call(0, 0)
+	if job == 0 {
+		return 0, fmt.Errorf("a job object, which ends cartridges with their host, could not be made: %v", err)
+	}
+	var limits jobExtendedLimits
+	limits.BasicLimitInformation.LimitFlags = jobObjectLimitKillOnJobClose
+	set, _, err := procSetInformationJobObject.Call(
+		job, jobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&limits)), unsafe.Sizeof(limits),
+	)
+	if set == 0 {
+		_ = syscall.CloseHandle(syscall.Handle(job))
+		return 0, fmt.Errorf("a job object could not be made to end the cartridges in it: %v", err)
+	}
+	return syscall.Handle(job), nil
+}
+
+var (
+	ownJobsMu sync.Mutex
+	// ownJobs is the job object of each cartridge that has not been ended, by its
+	// process id. It is nested in the host's, and holds what the cartridge leaves
+	// running too.
+	ownJobs = make(map[int]syscall.Handle)
+)
+
+// startCartridge starts cmd and puts its process in the host's job object, and in
+// one of its own nested in it; a cartridge that cannot be put there is stopped, and
+// the start fails.
 func startCartridge(cmd *exec.Cmd) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	if err := assignToHostJob(cmd.Process.Pid); err != nil {
+	if err := assignToJobs(cmd.Process.Pid); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return err
@@ -108,24 +119,41 @@ func startCartridge(cmd *exec.Cmd) error {
 	return nil
 }
 
-func assignToHostJob(pid int) error {
-	job, err := theHostJob()
+func assignToJobs(pid int) error {
+	host, err := theHostJob()
 	if err != nil {
 		return err
 	}
 	process, err := syscall.OpenProcess(processSetQuota|processTerminate, false, uint32(pid))
 	if err != nil {
-		return fmt.Errorf("the cartridge (pid %d) could not be opened to put it in the host's job object: %w", pid, err)
+		return fmt.Errorf("the cartridge (pid %d) could not be opened to put it in its job objects: %w", pid, err)
 	}
 	defer syscall.CloseHandle(process)
-	assigned, _, err := procAssignProcessToJobObject.Call(uintptr(job), uintptr(process))
-	if assigned == 0 {
-		return fmt.Errorf("the cartridge could not be put in the host's job object, which ends it with the host: %v", err)
+	own, err := newJob()
+	if err != nil {
+		return err
 	}
+	// The host's first: a job object is nested in the one its process is in.
+	for _, job := range []syscall.Handle{host, own} {
+		if assigned, _, err := procAssignProcessToJobObject.Call(uintptr(job), uintptr(process)); assigned == 0 {
+			_ = syscall.CloseHandle(own)
+			return fmt.Errorf("the cartridge could not be put in a job object, which ends it with its host and what it leaves with it: %v", err)
+		}
+	}
+	ownJobsMu.Lock()
+	defer ownJobsMu.Unlock()
+	ownJobs[pid] = own
 	return nil
 }
 
-// endGroup does nothing here: Windows ends no group of processes by its leader.
-// What a cartridge left is in this host's job object, and ends with this host;
-// until then nothing waits for it.
-func endGroup(int) {}
+// endGroup ends what is left of a cartridge, by the process id it was started
+// with: closing the job object of its own ends every process in it.
+func endGroup(pid int) {
+	ownJobsMu.Lock()
+	own, held := ownJobs[pid]
+	delete(ownJobs, pid)
+	ownJobsMu.Unlock()
+	if held {
+		_ = syscall.CloseHandle(own)
+	}
+}

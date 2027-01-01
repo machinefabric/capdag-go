@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"testing"
@@ -484,6 +486,7 @@ func Test25155_discovery_follows_the_model_of_where_a_cartridge_stands(t *testin
 	listings := map[string]Listing{"nobody": Listed(), "listed": Listed(), "not_listed": NotListed("not listed"), "unanswered": NoAnswer("not asked yet")}
 	groups := capGroupsFromUrns(t, []string{rosteredCap})
 	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "cartridge.json"), []byte("{}"), 0o644))
 	listing := func(name *string) lungo.Option[model.RegistryListing] {
 		switch {
 		case name == nil:
@@ -500,8 +503,9 @@ func Test25155_discovery_follows_the_model_of_where_a_cartridge_stands(t *testin
 		switch r.Kind {
 		case "decide":
 			found := &scannedCartridge{
-				found:     FoundCartridge{VersionDir: dir, Id: "c", Channel: CartridgeChannelRelease, Version: "1.0.0", Sha256: "aa"},
+				found:     FoundCartridge{VersionDir: dir, Id: "c", Channel: CartridgeChannelRelease, Version: "1.0.0", Sha256: hashOf(dir)},
 				cartridge: &CartridgeJson{Entry: "not-there"},
+				record:    recordIn(dir),
 			}
 			if r.Faulty {
 				found.fault = attachmentErrorNow(CartridgeAttachmentErrorKindManifestInvalid, "unreadable")

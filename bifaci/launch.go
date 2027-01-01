@@ -156,9 +156,10 @@ func StartCartridge(cmd *exec.Cmd) error {
 }
 
 // endCartridge ends a cartridge's process at once, one StartCartridge started,
-// and with it every process it left in its group: one of those may hold its
-// output or its stderr open, and would outlive it. One that has left the group
-// goes on, so nothing waits for an end of a pipe without a limit.
+// and with it every process it left in its group (on Windows, in the job object of
+// its own): one of those may hold its output or its stderr open, and would outlive
+// it. On Unix one that has left the group goes on, so nothing waits for an end of a
+// pipe without a limit.
 func endCartridge(process *os.Process) error {
 	endGroup(process.Pid)
 	return process.Kill()

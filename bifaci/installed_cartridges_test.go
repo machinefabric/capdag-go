@@ -115,6 +115,10 @@ func Test25256_a_cartridge_that_never_greets_holds_back_itself_alone(t *testing.
 	h.looks(h.installed.Look)
 	h.comesTo(time.Second, map[string]string{"sound": "1.0.0 attached", "silent": "1.0.0 awaits_greeting"})
 
+	told := h.answers(addressIn(silent))
+	assert.Equal(t, "CARTRIDGE_UNAVAILABLE", told.ErrorCode())
+	assert.Equal(t, "It is being started for the first time, to see what it can do.", told.ErrorMessage())
+
 	h.place("later", "1.0.0", "")
 	h.looks(h.installed.Look)
 	h.comesTo(time.Second, map[string]string{"sound": "1.0.0 attached", "silent": "1.0.0 awaits_greeting", "later": "1.0.0 attached"})
@@ -302,4 +306,41 @@ func Test25255_a_file_of_greetings_that_cannot_be_read_is_begun_anew(t *testing.
 		greetings.keep(greetingKey{"aa", "cart", ""}, keptGreeting{capGroups: capGroupsFromUrns(t, []string{standard.CapIdentity})})
 		assert.Len(t, GreetingsKeptIn(data).kept, 1, unreadable)
 	}
+}
+
+// TEST25265: a cartridge that writes in its own folder as it is started, a cache or a
+// log, is known by the bytes the folder has after its greeting, whether it greeted or
+// not: no look starts it again. Where an update lands in the folder during the
+// greeting, what was said is not taken for the update's: the host looks again by
+// itself.
+func Test25265_a_cartridge_that_writes_in_its_folder_greets_once(t *testing.T) {
+	h := hostOfInstalled(t, t.TempDir(), OpenPolicy{}, NewGreetings(), 10*time.Second)
+	writes := func(id, then string) string {
+		return h.place(id, "1.0.0", "date +%N >> '"+filepath.Join(h.tree, id, "1.0.0", "log")+"'\n"+then)
+	}
+	sound, broken := writes("sound", ""), writes("broken", "exit 3")
+	h.looks(h.installed.Look)
+	want := map[string]string{"sound": "1.0.0 attached", "broken": "1.0.0 handshake_failed"}
+	h.comesTo(5*time.Second, want)
+	for range 2 {
+		h.looks(h.installed.Look)
+		assert.Equal(t, want, h.stands())
+	}
+	h.serves(addressIn(sound)) // by the bytes it has now
+	time.Sleep(200 * time.Millisecond)
+	assert.Equal(t, []int{2, 1}, []int{timesStarted(sound), timesStarted(broken)}, "greeted once; and one call")
+	_, err := DiscoverCartridges(filepath.Dir(filepath.Dir(filepath.Dir(h.tree))), nightlyDevIdentity(), OpenPolicy{}, h.installed.greetings)
+	require.NoError(t, err)
+	assert.Equal(t, 1, timesStarted(broken), "nor does a command")
+
+	updated := h.place("updated", "1.0.0", "sleep 1")
+	h.looks(h.installed.Look)
+	require.Eventually(t, func() bool { return timesStarted(updated) == 1 }, 5*time.Second, time.Millisecond)
+	before := hashOf(updated)
+	h.place("updated", "1.0.0", "") // nobody tells the host
+	want["updated"] = "1.0.0 attached"
+	h.comesTo(5*time.Second, want)
+	h.serves(addressIn(updated))
+	assert.Nil(t, h.installed.greetings.of(greetingKey{before, "cart", ""}))
+	assert.Equal(t, 3, timesStarted(updated), "two greetings and a call")
 }

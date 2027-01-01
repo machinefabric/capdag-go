@@ -1,6 +1,7 @@
 package bifaci
 
 import (
+	"log/slog"
 	"sync"
 	"time"
 
@@ -65,6 +66,12 @@ func installedWithin(root string, identity *DiscoveryIdentity, policy DiscoveryP
 func (c *InstalledCartridges) Look() error {
 	c.looking.Lock()
 	defer c.looking.Unlock()
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return nil
+	}
 	look, err := lookAtCartridges(c.root, c.identity)
 	if err != nil {
 		return err
@@ -114,11 +121,22 @@ func (c *InstalledCartridges) settleLocked() {
 	}
 	c.picture = besideFormer(c.picture, now, c.look.stillCallable(c.host))
 	c.host.SyncRoster(RosterOf(c.picture))
-	c.greeter.greet(c.look.awaitGreeting(c.policy, c.greetings), func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		c.settleLocked()
-	})
+	c.greeter.greet(c.look.awaitGreeting(c.policy, c.greetings), c.greeted)
+}
+
+// greeted is the greeting of a cartridge having ended: it is decided. Where another
+// installation has landed in its folder meanwhile, the host looks again.
+func (c *InstalledCartridges) greeted(end greetingEnd) {
+	if end.replaced {
+		if err := c.Look(); err != nil {
+			slog.Error("the installed cartridges cannot be looked at again after one was replaced while it was being started", "error", err)
+		}
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.look.greeted(end)
+	c.settleLocked()
 }
 
 // stillCallable says of a cartridge that stood before whether it can still be
