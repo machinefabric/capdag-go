@@ -149,11 +149,7 @@ func (sw *RelaySwitch) hostAnnouncedLocked(masterIdx int, manifest []byte, limit
 	master := sw.masters[masterIdx]
 	said, err := sw.readAnnouncement(masterIdx, manifest)
 	if err != nil {
-		refused := notifyRefused(fmt.Sprintf("master '%s'", master.id), err)
-		master.host.malformed = refused.Error()
-		master.host.noAnswers = nil
-		sw.hostViewedLocked(masterIdx, model.HostStep{View: decided(model.HostMalformed(master.host.view))})
-		return refused
+		return sw.hostMalformedLocked(masterIdx, err)
 	}
 	master.installedCartridges = said.payload.InstalledCartridges
 	master.discovered = said.payload.Discovered
@@ -180,6 +176,18 @@ func (sw *RelaySwitch) hostAnnouncedLocked(masterIdx int, manifest []byte, limit
 	master.host.malformed, master.host.noAnswers = "", noAnswers
 	sw.hostViewedLocked(masterIdx, decided(model.HostAnnounced(master.host.view, attached)))
 	return nil
+}
+
+// hostMalformedLocked takes an announcement that could not be read, for why: its
+// host is not ready until it announces again. It gives why, naming the host.
+// Caller holds sw.mu.
+func (sw *RelaySwitch) hostMalformedLocked(masterIdx int, why error) error {
+	master := sw.masters[masterIdx]
+	refused := notifyRefused(fmt.Sprintf("master '%s'", master.id), why)
+	master.host.malformed = refused.Error()
+	master.host.noAnswers = nil
+	sw.hostViewedLocked(masterIdx, model.HostStep{View: decided(model.HostMalformed(master.host.view))})
+	return refused
 }
 
 // hostViewedLocked carries out a step of the model on a host: questions it no

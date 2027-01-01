@@ -315,20 +315,24 @@ func Test7199_relay_notify_limits_required_every_time(t *testing.T) {
 
 	takenRead, takenSlaveWrite := net.Pipe()
 	takenSlaveRead, takenWrite := net.Pipe()
-	sent := make(chan struct{})
+	sent, joined, mended := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() {
 		reader := NewFrameReader(takenSlaveRead)
 		writer := NewFrameWriter(takenSlaveWrite)
 		if !serveRelayHandshake(t, reader, writer, nil) {
 			return
 		}
+		<-joined
 		_ = writer.WriteFrame(notifyWith(func(m map[string]interface{}) { delete(m, "initial_credit") }))
 		close(sent)
+		<-mended
+		_ = writer.WriteFrame(notifyWith(func(map[string]interface{}) {}))
 		_, _ = io.Copy(io.Discard, takenSlaveRead)
 	}()
 	sw, err := joinedSwitch([]SocketPair{{ID: "m0", Read: takenRead, Write: takenWrite}}, HostPolicy{Network: NetworkPolicyFull})
 	require.NoError(t, err, "a master announcing every limit is taken")
 	announced := sw.Limits()
+	close(joined)
 	select {
 	case <-sent:
 	case <-time.After(5 * time.Second):
@@ -338,6 +342,10 @@ func Test7199_relay_notify_limits_required_every_time(t *testing.T) {
 	require.Error(t, err, "a RelayNotify missing initial_credit must be a protocol error")
 	assert.Contains(t, err.Error(), "initial_credit")
 	assert.Equal(t, announced, sw.Limits(), "the limits last announced are kept")
+	_, why := hostReadyAndWhy(sw, 0)
+	assert.Contains(t, why, "initial_credit", "its host is not ready until it announces again")
+	close(mended)
+	require.NoError(t, awaitReady(sw, 0), "the next well-formed one makes it ready")
 	takenRead.Close()
 	takenWrite.Close()
 }
@@ -747,10 +755,10 @@ func Test25061_a_host_that_refuses_the_cartridge_asked_serves_the_others(t *test
 }
 
 // TEST25062: what a host attaches after it joined with nothing is asked and
-// routed, and its last announcement is what is so: a cartridge it refused once
-// is routed as soon as it attaches it again.
+// routed, and its last announcement is what is so: a cartridge it refused once,
+// as it was asked too, is routed as soon as it attaches it again.
 func Test25062_the_last_announcement_of_a_running_host_is_what_is_routed(t *testing.T) {
-	host := hostOf(t, "host", []string{"one", "two"}, map[string]string{"one": hostEchoes, "two": hostEchoes}, false)
+	host := hostOf(t, "host", []string{"one", "two"}, map[string]string{"one": "CARTRIDGE_UNAVAILABLE", "two": hostEchoes}, false)
 	sw := switchWithAHost(t, standardHostClock)
 	idx, err := joinHost(sw, host.pair)
 	require.NoError(t, err)

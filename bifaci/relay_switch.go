@@ -887,11 +887,8 @@ func (sw *RelaySwitch) SubscribeCapabilities() *CapabilitiesReceiver {
 // Hosts carries the per-master HostProtocolStats drawn from each host's
 // latest RelayNotify (RelayNotifyCapabilitiesPayload.HostProtocolStats /
 // MasterConnection.hostProtocolStats), keyed by master id. A master that has
-// not yet advertised host stats is absent — never a zeroed placeholder. Note
-// this mirror's HostProtocolStats (bifaci/host.go) omits the Rust/Swift
-// incoming_to_peer_rids and outgoing_max_seq fields — CartridgeHost's
-// simpler channel-based routing has no honest value for them (see the
-// doc-comment on HostProtocolStats). (matches Rust RelaySwitchProtocolStats)
+// not yet advertised host stats is absent — never a zeroed placeholder.
+// (matches Rust RelaySwitchProtocolStats)
 type RelaySwitchProtocolStats struct {
 	Requests RequestTableSnapshot `json:"requests"`
 	Drops    DropSnapshot         `json:"drops"`
@@ -2042,8 +2039,8 @@ func (sw *RelaySwitch) handleMasterFrame(sourceIdx int, frame *Frame) (*Frame, e
 	case FrameTypeRelayNotify:
 		// What the host announces, whole. The manifest and the limits are both
 		// read before anything is changed: a RelayNotify missing either, or
-		// with a limit that is not a positive integer, is refused and leaves
-		// what the host last said.
+		// with a limit that is not a positive integer, is one that cannot be
+		// read, and leaves what the host last said.
 		if sourceIdx < 0 || sourceIdx >= len(sw.masters) {
 			return nil, &RelaySwitchError{
 				Type:    RelaySwitchErrorTypeProtocol,
@@ -2051,10 +2048,7 @@ func (sw *RelaySwitch) handleMasterFrame(sourceIdx int, frame *Frame) (*Frame, e
 			}
 		}
 		refused := func(err error) error {
-			return &RelaySwitchError{
-				Type:    RelaySwitchErrorTypeProtocol,
-				Message: fmt.Sprintf("master %d: %v", sourceIdx, err),
-			}
+			return sw.hostMalformedLocked(sourceIdx, &RelaySwitchError{Type: RelaySwitchErrorTypeProtocol, Message: err.Error()})
 		}
 		manifest, err := frame.RelayNotifyManifest()
 		if err != nil {

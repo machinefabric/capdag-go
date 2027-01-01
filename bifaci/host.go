@@ -497,6 +497,14 @@ type CartridgeHost struct {
 	// NewAwaitingCartridgeHost, until its first roster.
 	discovered bool
 
+	// incomingToPeerRids is which peer requests a request a cartridge serves
+	// has made: they are cancelled with it. Mirrors Rust incoming_to_peer_rids.
+	incomingToPeerRids map[rxidKey][]MessageId
+	// outgoingMaxSeq is the last sequence number a cartridge sent on each flow
+	// that has not ended: the ERR this host ends a flow with, for a cartridge
+	// that no longer can, is the next. Mirrors Rust outgoing_max_seq.
+	outgoingMaxSeq map[FlowKey]uint64
+
 	// Routing-table GC bookkeeping — mirror of the Rust runtime's
 	// touch-sequence-based garbage collector
 	// (capdag/src/bifaci/host_runtime.rs). The `*Touched` maps stamp
@@ -504,11 +512,13 @@ type CartridgeHost struct {
 	// evict the oldest entries first when a table crosses its soft
 	// watermark, keeping the routing tables bounded under a runaway
 	// producer without dropping fresh (still-streaming) flows.
-	incomingRxidsTouched  map[rxidKey]uint64
-	outgoingRidsTouched   map[string]uint64
-	routingTouchSeq       uint64
-	routingGcRunsTotal    uint64
-	routingGcEvictedTotal uint64
+	incomingRxidsTouched      map[rxidKey]uint64
+	outgoingRidsTouched       map[string]uint64
+	incomingToPeerRidsTouched map[rxidKey]uint64
+	outgoingMaxSeqTouched     map[FlowKey]uint64
+	routingTouchSeq           uint64
+	routingGcRunsTotal        uint64
+	routingGcEvictedTotal     uint64
 
 	capabilities []byte
 	eventCh      chan cartridgeEvent
@@ -543,19 +553,23 @@ func NewAwaitingCartridgeHost() *CartridgeHost {
 // NewCartridgeHost creates a new multi-cartridge host.
 func NewCartridgeHost() *CartridgeHost {
 	return &CartridgeHost{
-		outgoingRids:         make(map[string]outgoingRoute),
-		incomingRxids:        make(map[rxidKey]incomingRoute),
-		incomingRxidsTouched: make(map[rxidKey]uint64),
-		outgoingRidsTouched:  make(map[string]uint64),
-		incomingBodyDone:     make(map[rxidKey]struct{}),
-		incomingResponseDone: make(map[rxidKey]struct{}),
-		drops:                NewDropCounters(),
-		stragglers:           NewStragglerCounters(),
-		eventCh:              make(chan cartridgeEvent, 256),
-		commandCh:            make(chan hostCommand, 16),
-		discovered:           true,
-		ended:                make(chan struct{}),
-		startCartridge:       startHosted,
+		outgoingRids:              make(map[string]outgoingRoute),
+		incomingRxids:             make(map[rxidKey]incomingRoute),
+		incomingRxidsTouched:      make(map[rxidKey]uint64),
+		outgoingRidsTouched:       make(map[string]uint64),
+		incomingToPeerRids:        make(map[rxidKey][]MessageId),
+		incomingToPeerRidsTouched: make(map[rxidKey]uint64),
+		outgoingMaxSeq:            make(map[FlowKey]uint64),
+		outgoingMaxSeqTouched:     make(map[FlowKey]uint64),
+		incomingBodyDone:          make(map[rxidKey]struct{}),
+		incomingResponseDone:      make(map[rxidKey]struct{}),
+		drops:                     NewDropCounters(),
+		stragglers:                NewStragglerCounters(),
+		eventCh:                   make(chan cartridgeEvent, 256),
+		commandCh:                 make(chan hostCommand, 16),
+		discovered:                true,
+		ended:                     make(chan struct{}),
+		startCartridge:            startHosted,
 	}
 }
 
@@ -638,6 +652,27 @@ func (h *CartridgeHost) touchOutgoingRid(rid string) {
 	h.outgoingRidsTouched[rid] = h.routingTouchSeq
 }
 
+// noteSeq records the sequence number a cartridge sent a flow's frame with.
+// Caller must hold h.mu.
+func (h *CartridgeHost) noteSeq(frame *Frame) {
+	flow := FlowKeyFromFrame(frame)
+	h.outgoingMaxSeq[flow] = frame.Seq
+	h.routingTouchSeq++
+	h.outgoingMaxSeqTouched[flow] = h.routingTouchSeq
+}
+
+// endFlow forgets a flow, and gives the sequence number that would have come
+// next on it. Caller must hold h.mu.
+func (h *CartridgeHost) endFlow(flow FlowKey) uint64 {
+	last, sent := h.outgoingMaxSeq[flow]
+	delete(h.outgoingMaxSeq, flow)
+	delete(h.outgoingMaxSeqTouched, flow)
+	if !sent {
+		return 0
+	}
+	return last + 1
+}
+
 // gcRoutingTablesIfNeeded runs the GC if any routing table has crossed its soft
 // watermark. Each table is GC'd independently (their key sets don't overlap so
 // there's no benefit to ganging them). Caller must hold h.mu. Mirrors the Rust
@@ -649,6 +684,12 @@ func (h *CartridgeHost) gcRoutingTablesIfNeeded() {
 	}
 	if len(h.outgoingRids) >= RoutingTableSoftWatermark {
 		gcRoutingTable(h.outgoingRids, h.outgoingRidsTouched, &h.routingGcRunsTotal, &h.routingGcEvictedTotal, func(string) {})
+	}
+	if len(h.incomingToPeerRids) >= RoutingTableSoftWatermark {
+		gcRoutingTable(h.incomingToPeerRids, h.incomingToPeerRidsTouched, &h.routingGcRunsTotal, &h.routingGcEvictedTotal, func(rxidKey) {})
+	}
+	if len(h.outgoingMaxSeq) >= RoutingTableSoftWatermark {
+		gcRoutingTable(h.outgoingMaxSeq, h.outgoingMaxSeqTouched, &h.routingGcRunsTotal, &h.routingGcEvictedTotal, func(FlowKey) {})
 	}
 }
 
@@ -820,13 +861,6 @@ func (h *CartridgeHost) TakeRoster(roster Roster) {
 // (L8): per-reason drop counters and routing-table sizes. Field names are
 // the mirror contract. Mirrors Rust HostProtocolStats / Swift's
 // HostProtocolStats.
-//
-// Go's CartridgeHost does not maintain incoming_to_peer_rids (peer-call
-// cancel-cascade linkage) or outgoing_max_seq (per-flow max-seen-seq
-// bookkeeping) — those routing tables don't exist in this simpler,
-// channel-based routing design, so the two corresponding Rust/Swift fields
-// have no honest value to report here and are omitted rather than
-// fabricated as a permanent zero.
 type HostProtocolStats struct {
 	Drops DropSnapshot `json:"drops"`
 	// Stragglers are benign post-terminal frames — the expected teardown
@@ -835,6 +869,8 @@ type HostProtocolStats struct {
 	Stragglers            StragglerSnapshot `json:"stragglers"`
 	OutgoingRids          int               `json:"outgoing_rids"`
 	IncomingRxids         int               `json:"incoming_rxids"`
+	IncomingToPeerRids    int               `json:"incoming_to_peer_rids"`
+	OutgoingMaxSeq        int               `json:"outgoing_max_seq"`
 	RoutingGcRunsTotal    uint64            `json:"routing_gc_runs_total"`
 	RoutingGcEvictedTotal uint64            `json:"routing_gc_evicted_total"`
 }
@@ -854,6 +890,8 @@ func (h *CartridgeHost) protocolStatsLocked() HostProtocolStats {
 		Stragglers:            h.stragglers.Snapshot(),
 		OutgoingRids:          len(h.outgoingRids),
 		IncomingRxids:         len(h.incomingRxids),
+		IncomingToPeerRids:    len(h.incomingToPeerRids),
+		OutgoingMaxSeq:        len(h.outgoingMaxSeq),
 		RoutingGcRunsTotal:    h.routingGcRunsTotal,
 		RoutingGcEvictedTotal: h.routingGcEvictedTotal,
 	}
@@ -1326,6 +1364,9 @@ func (h *CartridgeHost) syncRoster(roster Roster, out *relayOutbound) {
 		key := rosterKey{CartridgeAddressOf(cartridge.installedIdentity).String(), cartridge.cartridgeDir}
 		if spec, ok := usable[key]; ok {
 			held[key] = struct{}{}
+			// How it is started is in its cartridge.json, which its identity
+			// leaves out: its next start is as it is installed now.
+			cartridge.path, cartridge.interpreter = spec.EntryPoint, spec.Interpreter
 			if !cartridge.running() {
 				cartridge.capGroups = spec.CapGroups
 			}
@@ -1772,6 +1813,18 @@ func (h *CartridgeHost) handleCartridgeFrame(cartridgeIdx int, frame *Frame, rel
 			rid:          frame.Id,
 		}
 		h.touchOutgoingRid(frame.Id.ToString())
+		// It is a child of the call it was made for, and is cancelled with it.
+		if parent, ok := parentRidFromMeta(frame); ok {
+			for key, route := range h.incomingRxids {
+				if key.rid == parent.ToString() && route.cartridgeIdx == cartridgeIdx {
+					h.incomingToPeerRids[key] = append(h.incomingToPeerRids[key], frame.Id)
+					h.routingTouchSeq++
+					h.incomingToPeerRidsTouched[key] = h.routingTouchSeq
+					break
+				}
+			}
+		}
+		h.noteSeq(frame)
 		h.gcRoutingTablesIfNeeded()
 		relayWriter.WriteFrame(frame)
 
@@ -1780,6 +1833,12 @@ func (h *CartridgeHost) handleCartridgeFrame(cartridgeIdx int, frame *Frame, rel
 		// Forward as-is, with whatever XID the cartridge stamped (it
 		// echoes back the XID it received on the inbound REQ).
 		isTerminal := frame.FrameType.IsTerminal()
+		if isTerminal {
+			h.endFlow(FlowKeyFromFrame(frame))
+		} else if frame.IsFlowFrame() {
+			h.noteSeq(frame)
+			h.gcRoutingTablesIfNeeded()
+		}
 		if isTerminal && frame.RoutingId != nil {
 			// The handler's RESPONSE terminal is the request's true end
 			// at this host (v4): once the body has completed too,

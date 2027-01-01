@@ -255,9 +255,9 @@ func Test1875_scan_all_reaches_both_dev_and_registry_slugs(t *testing.T) {
 	// Host baked for a DIFFERENT registry than the on-disk registry cartridge.
 	host := nightlyDevIdentity()
 	host.RegistryURL = &other
-	devJSON := devCartridgeJSON("nightly", 1)
+	devJSON := strings.Replace(devCartridgeJSON("nightly", 1), `"name":"cart"`, `"name":"devcart"`, 1)
 	installFixture(t, root, "dev", "nightly", "devcart", "1.0.0", &devJSON, "cart")
-	regJSON := registryCartridgeJSON(url, "nightly", 1)
+	regJSON := strings.Replace(registryCartridgeJSON(url, "nightly", 1), `"name":"cart"`, `"name":"regcart"`, 1)
 	installFixture(t, root, rslug, "nightly", "regcart", "1.0.0", &regJSON, "cart")
 
 	out, err := DiscoverCartridges(root, host, OpenPolicy{}, NewGreetings())

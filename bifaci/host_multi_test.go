@@ -1879,7 +1879,8 @@ func Test662_rebuild_capabilities_includes_non_running_cartridges(t *testing.T) 
 	assert.True(t, anyContains(advertised, "ocr"), "OCR cap must be advertised, got %v", advertised)
 }
 
-// TEST663: Cartridge with hello_failed is permanently removed from capabilities
+// TEST663: a cartridge that could not be started has no caps to route to, until
+// its host looks again
 func Test663_hello_failed_cartridge_removed_from_capabilities(t *testing.T) {
 	host := newTestHost()
 	registerTempCartridge(t, host, "brokencartridge",
@@ -1892,10 +1893,9 @@ func Test663_hello_failed_cartridge_removed_from_capabilities(t *testing.T) {
 	host.rebuildCapabilities()
 	host.mu.Unlock()
 
-	// The host-level inventory likewise excludes hello_failed cartridges.
 	advertised := hostAdvertisedCapUrns(host)
 	assert.False(t, anyContains(advertised, "broken"),
-		"hello_failed cartridge must not be advertised, got %v", advertised)
+		"its caps must not be advertised, got %v", advertised)
 }
 
 // TEST664: Attached cartridge replaces pre-registration caps with manifest caps. The pre-attach `cap_groups` (from probe-time discovery) get superseded by the post-HELLO `cap_groups` from the actual handshake.

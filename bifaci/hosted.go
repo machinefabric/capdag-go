@@ -512,8 +512,10 @@ func (h *CartridgeHost) endCallsLocked(idx int, code string, class AttributionCl
 			continue
 		}
 		// One whose answer has already ended is only released.
+		next := h.endFlow(FlowKey{rid: key.rid, xid: key.xid})
 		if !route.ended {
 			errFrame := NewErr(route.rid, code, class, message, nil)
+			errFrame.Seq = next
 			xid := route.xid
 			errFrame.RoutingId = &xid
 			out.WriteFrame(errFrame)
@@ -524,7 +526,9 @@ func (h *CartridgeHost) endCallsLocked(idx int, code string, class AttributionCl
 		if route.cartridgeIdx != idx {
 			continue
 		}
-		out.WriteFrame(NewErr(route.rid, code, class, message, nil))
+		errFrame := NewErr(route.rid, code, class, message, nil)
+		errFrame.Seq = h.endFlow(FlowKey{rid: key})
+		out.WriteFrame(errFrame)
 		h.releaseOutgoingLocked(key)
 	}
 }
@@ -536,6 +540,8 @@ func (h *CartridgeHost) releaseIncomingLocked(key rxidKey) {
 	delete(h.incomingRxidsTouched, key)
 	delete(h.incomingBodyDone, key)
 	delete(h.incomingResponseDone, key)
+	delete(h.incomingToPeerRids, key)
+	delete(h.incomingToPeerRidsTouched, key)
 	h.noteReleasedRid(key.rid)
 }
 
@@ -563,9 +569,9 @@ func (h *CartridgeHost) callEndedLocked(key rxidKey, out *relayOutbound) {
 
 // cancelLocked is the switch cancelling a request, for a stated reason. A call
 // still kept for a start is taken out and never delivered. A running one is
-// told, and ends the call itself; or, when the reason says so, its process is
-// killed, with every call it served. The calls the request itself made are the
-// switch's to cancel. Caller holds h.mu.
+// told, and ends the call itself, and the calls the request made are cancelled
+// under the same reason; or, when the reason says so, its process is killed,
+// with every call it served. Caller holds h.mu.
 func (h *CartridgeHost) cancelLocked(frame *Frame, out *relayOutbound) {
 	key := makeRxidKey(*frame.RoutingId, frame.Id)
 	route, serving := h.incomingRxids[key]
@@ -599,6 +605,10 @@ func (h *CartridgeHost) cancelLocked(frame *Frame, out *relayOutbound) {
 		h.rebuildCapabilitiesLocked(out)
 	default:
 		_ = h.sendToCartridge(route.cartridgeIdx, frame)
+		reason.ForceKill = false
+		for _, peer := range h.incomingToPeerRids[key] {
+			out.WriteFrame(NewCancelFrame(peer, reason))
+		}
 	}
 }
 

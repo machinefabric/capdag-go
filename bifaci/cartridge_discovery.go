@@ -268,13 +268,6 @@ func (g *Greetings) remember(sha256 string, greeting rememberedGreeting) {
 	g.held[sha256] = greeting
 }
 
-// hashCovers reports whether the hash of a version directory covers the
-// program entry names in it. An install made by hand may name one outside it,
-// which can change while the hash does not.
-func hashCovers(entry string) bool {
-	return filepath.IsLocal(entry)
-}
-
 // AttachTerms is what a host holds a cartridge to before it attaches it, from
 // what the cartridge's cartridge.json says: the part of a host's identity that
 // CartridgeAdmission reads.
@@ -881,6 +874,23 @@ func scanCartridges(cartridgesRoot string, identity *DiscoveryIdentity) ([]scann
 	return scanned, nil
 }
 
+// recordedVersions is a cartridge's version directories without those that hold
+// no cartridge.json, which are no installed versions: an installer may be
+// writing one, and the version that works goes on working. Where none holds one,
+// all of them, for the cartridge to be refused and not left out.
+func recordedVersions(versionDirs []string) []string {
+	var recorded []string
+	for _, dir := range versionDirs {
+		if _, err := os.Stat(filepath.Join(dir, "cartridge.json")); !errors.Is(err, os.ErrNotExist) {
+			recorded = append(recorded, dir)
+		}
+	}
+	if len(recorded) == 0 {
+		return versionDirs
+	}
+	return recorded
+}
+
 // scanChannelRoot scans one {slug}/{channel}/ root: classify each cartridge name
 // directory's newest version against the host identity and the registry folder
 // it sits under. folder is that folder, opened through the charter stored in
@@ -922,6 +932,7 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 			continue
 		}
 
+		versionDirs = recordedVersions(versionDirs)
 		versionDir := NewestVersionDir(versionDirs)
 		if folderErr == nil && folder.Charter != nil {
 			versionDir = HeldVersionDir(versionDirs, folder, identity.FabricManifestVersion)
@@ -951,19 +962,33 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 			// unreadable/garbage cartridge.json (ManifestInvalid). Both are
 			// surfaced + logged, never hosted.
 			kind := CartridgeAttachmentErrorKindManifestInvalid
+			message := fmt.Sprintf("cartridge.json failed to load in the registry folder '%s': %v", folder.Slug(), err)
 			var cje *CartridgeJsonError
-			if errors.As(err, &cje) && cje.Kind == CartridgeJsonErrorRegistryFolderMismatch {
-				kind = CartridgeAttachmentErrorKindMisplaced
+			if errors.As(err, &cje) {
+				switch cje.Kind {
+				case CartridgeJsonErrorRegistryFolderMismatch:
+					kind = CartridgeAttachmentErrorKindMisplaced
+				case CartridgeJsonErrorNotFound:
+					message = fmt.Sprintf("The record of %s %s is missing: there is no cartridge.json in %s. Install it again.",
+						pathDerivedName, pathDerivedVersion, versionDir)
+				}
 			}
 			fmt.Fprintf(os.Stderr, "cartridge.json invalid or mis-placed in the registry folder %q (%s) — surfacing as incompatible: %v\n", folder.Slug(), versionDir, err)
 			*scanned = append(*scanned, scannedCartridge{
 				found: FoundCartridge{VersionDir: versionDir, Id: pathDerivedName, Channel: identity.Channel, RegistryURL: identity.RegistryURL, Version: pathDerivedVersion},
-				fault: attachmentErrorNow(kind, fmt.Sprintf("cartridge.json failed to load in the registry folder '%s': %v", folder.Slug(), err)),
+				fault: attachmentErrorNow(kind, message),
 			})
 			continue
 		}
 
 		recorded, refused := CartridgeAdmission(cj, identity.AttachTerms())
+		if !strings.EqualFold(pathDerivedName, cj.Name) || pathDerivedVersion != cj.Version {
+			refused = &Refusal{
+				Kind: CartridgeAttachmentErrorKindMisplaced,
+				Message: fmt.Sprintf("The folder %s is not where %s %s belongs: its cartridge.json says %s %s, which is installed in %s.",
+					versionDir, cj.Name, cj.Version, cj.Name, cj.Version, filepath.Join(cj.Name, cj.Version)),
+			}
+		}
 		found := scannedCartridge{
 			found:     FoundCartridge{VersionDir: versionDir, Id: cj.Name, Channel: CartridgeChannel(cj.Channel), RegistryURL: cj.RegistryURL, Version: cj.Version},
 			cartridge: cj,
@@ -980,8 +1005,7 @@ func scanChannelRoot(scanRoot, slugDir string, folder RegistryFolder, folderErr 
 }
 
 // greetCartridge starts a cartridge for what it can do, classifies it by
-// whether it says so, and remembers its greeting, unless its hash does not
-// cover the program that greeted.
+// whether it says so, and remembers its greeting.
 func greetCartridge(scanned *scannedCartridge, greetings *Greetings, limit time.Duration) DiscoveredCartridge {
 	found := &scanned.found
 	stands := DiscoveredCartridge{
@@ -1002,9 +1026,7 @@ func greetCartridge(scanned *scannedCartridge, greetings *Greetings, limit time.
 			fmt.Sprintf("HELLO handshake / cap discovery probe failed: %v", err))
 		return stands
 	}
-	if hashCovers(scanned.cartridge.Entry) {
-		greetings.remember(found.Sha256, rememberedGreeting{entryPoint, scanned.cartridge.Interpreter, capGroups})
-	}
+	greetings.remember(found.Sha256, rememberedGreeting{entryPoint, scanned.cartridge.Interpreter, capGroups})
 	stands.Kind = DiscoveredCartridgeDirectory
 	stands.EntryPoint = entryPoint
 	stands.Interpreter = scanned.cartridge.Interpreter

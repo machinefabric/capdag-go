@@ -305,7 +305,8 @@ func Test25161_the_frames_of_a_refused_call_are_not_counted_as_lost(t *testing.T
 // TEST25162: a call kept for its cartridge's start is cancelled: it ends with
 // the cancel's terminal and is never delivered, and the start goes on for the
 // others, which are delivered in order. A cancel and the closing of a live input
-// reach a running cartridge.
+// reach a running cartridge, and what the request had asked of others is
+// cancelled too. Calls that end with their cartridge end in their flow's order.
 func Test25162_a_kept_call_that_is_cancelled_is_never_delivered(t *testing.T) {
 	host, spec, out := rosterFixture(t)
 	other := spec
@@ -323,12 +324,21 @@ func Test25162_a_kept_call_that_is_cancelled_is_never_delivered(t *testing.T) {
 	require.True(t, host.cartridges[1].starting(), "the start goes on")
 
 	startedRunning(host, 1, out)
+	peer := NewReq(NewMessageIdRandom(), "cap:peer", nil, "text/plain")
+	peer.Meta = map[string]interface{}{"parent_rid": last.Id.AsBytes()}
+	peer.Seq = 5
+	host.handleCartridgeFrame(1, peer, out)
+	drainFrames(out)
 	closing := NewCloseStreamFrame(first.Id, nil)
 	closing.RoutingId = first.RoutingId
 	require.NoError(t, host.handleRelayFrame(closing, out))
 	cancel = NewCancelFrame(last.Id, CancelReason{})
 	cancel.RoutingId = last.RoutingId
 	require.NoError(t, host.handleRelayFrame(cancel, out))
+	said := drainFrames(out)
+	require.Len(t, said, 1)
+	assert.Equal(t, FrameTypeCancel, said[0].FrameType)
+	assert.True(t, said[0].Id.Equals(peer.Id), "what it had asked of others")
 	var given []string
 	for process := host.cartridges[1].process; len(process.writerCh) > 0; {
 		frame := <-process.writerCh
@@ -346,7 +356,12 @@ func Test25162_a_kept_call_that_is_cancelled_is_never_delivered(t *testing.T) {
 	require.NoError(t, host.handleRelayFrame(kill, out))
 	assert.False(t, host.cartridges[1].running(), "a cancel that says so kills the process")
 	_, errs = lastAnnounced(t, out)
-	assert.Len(t, errs, 2, "and every call it served ends")
+	next := make(map[string]uint64)
+	for _, err := range errs {
+		next[err.Id.ToString()] = err.Seq
+	}
+	assert.Equal(t, map[string]uint64{first.Id.ToString(): 0, last.Id.ToString(): 0, peer.Id.ToString(): 6}, next,
+		"and every call it served or had made ends, after what was sent of it")
 }
 
 // TEST25163: a host that joins before its first look at what is installed has
@@ -397,14 +412,8 @@ func Test25164_discovery_starts_only_what_may_be_used_and_has_not_greeted(t *tes
 	for _, id := range []string{"runs", "quarantined", "disabled", "held", "unlisted"} {
 		dirs[id] = place(id, id)
 	}
-	// The same bytes, in a folder of another name.
 	copied := filepath.Join(tree, "copy-of-runs", "1.0.0")
-	require.NoError(t, os.MkdirAll(copied, 0o755))
-	for _, file := range []string{"cart", "cartridge.json"} {
-		bytes, err := os.ReadFile(filepath.Join(dirs["runs"], file))
-		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(filepath.Join(copied, file), bytes, 0o755))
-	}
+	copyCartridge(t, dirs["runs"], copied)
 
 	policy := namedPolicy{quarantined: "quarantined", disabled: "disabled", held: "held", unlisted: "unlisted"}
 	greetings := NewGreetings()
@@ -447,4 +456,172 @@ func Test25164_discovery_starts_only_what_may_be_used_and_has_not_greeted(t *tes
 	placeStandIn(t, dirs["runs"], "# changed", "serves")
 	assert.Equal(t, DiscoveredCartridgeDirectory, look(namedPolicy{})["runs"].Kind)
 	assert.Equal(t, 2, timesStarted(dirs["runs"]))
+}
+
+// copyCartridge puts the same bytes in another folder.
+func copyCartridge(t *testing.T, from, to string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(to, 0o755))
+	for _, file := range []string{"cart", "cartridge.json"} {
+		bytes, err := os.ReadFile(filepath.Join(from, file))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(to, file), bytes, 0o755))
+	}
+}
+
+// placeVersion puts a cartridge that answers in a folder, its cartridge.json
+// saying id and version whatever the folder is called.
+func placeVersion(t *testing.T, tree, folder, versionFolder, id, version string) string {
+	t.Helper()
+	dir := filepath.Join(tree, folder, versionFolder)
+	placeStandIn(t, dir, "# "+id+version, "serves")
+	declared := strings.Replace(devCartridgeJSON("nightly", 1), `"name":"cart","version":"1.0.0"`,
+		fmt.Sprintf(`"name":%q,"version":%q`, id, version), 1)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "cartridge.json"), []byte(declared), 0o644))
+	return dir
+}
+
+// TEST25138: a folder whose name or version is not what its cartridge.json says
+// is misplaced and its cartridge never started; the case of the name does not
+// count, and where it is a copy of an installed one, that is what is said.
+func Test25138_a_folder_that_is_not_what_its_record_says_is_misplaced(t *testing.T) {
+	root := t.TempDir()
+	tree := filepath.Join(root, "dev", fmt.Sprintf("v%d", CartridgeRegistryVersion), "nightly")
+	placeVersion(t, tree, "Cased", "1.0.0", "cased", "1.0.0")
+	sound := placeVersion(t, tree, "sound", "1.0.0", "sound", "1.0.0")
+	dirs := map[string]string{
+		"renamed": placeVersion(t, tree, "renamed", "1.0.0", "other", "1.0.0"),
+		"moved":   placeVersion(t, tree, "moved", "2.0.0", "moved", "1.0.0"),
+		"copy":    filepath.Join(tree, "copy", "1.0.0"),
+	}
+	copyCartridge(t, sound, dirs["copy"])
+	found, err := DiscoverCartridges(root, nightlyDevIdentity(), OpenPolicy{}, NewGreetings())
+	require.NoError(t, err)
+	by := make(map[string]DiscoveredCartridge)
+	for _, cartridge := range found {
+		by[filepath.Base(filepath.Dir(cartridge.VersionDir))] = cartridge
+	}
+	require.Len(t, by, 5)
+	for _, folder := range []string{"Cased", "sound"} {
+		assert.Equal(t, DiscoveredCartridgeDirectory, by[folder].Kind, "%s: %+v", folder, by[folder].Error)
+	}
+	for folder, kind := range map[string]CartridgeAttachmentErrorKind{
+		"renamed": CartridgeAttachmentErrorKindMisplaced, "moved": CartridgeAttachmentErrorKindMisplaced,
+		"copy": CartridgeAttachmentErrorKindDuplicate,
+	} {
+		if assert.NotNil(t, by[folder].Error, folder) {
+			assert.Equal(t, kind, by[folder].Error.Kind, folder)
+			assert.Contains(t, by[folder].Error.Message, dirs[folder])
+		}
+		assert.Zero(t, timesStarted(dirs[folder]), "%s is never started", folder)
+	}
+}
+
+// TEST25139: a version folder with no cartridge.json is no installed version: the
+// one beside it goes on running while an installer writes the new one, in a
+// registry's folder as in dev's, and the new one is taken once its record is
+// there. Where there is no other, the cartridge is refused, its record missing.
+func Test25139_a_version_being_written_does_not_cost_the_one_that_works(t *testing.T) {
+	for _, slug := range []string{"dev", testCartridgesSlug} {
+		root := t.TempDir()
+		tree := filepath.Join(root, slug, fmt.Sprintf("v%d", CartridgeRegistryVersion), "nightly")
+		place := func(version string) {
+			dir := placeVersion(t, tree, "cart", version, "cart", version)
+			if slug != "dev" {
+				declared := strings.Replace(registryCartridgeJSON(testCartridgesAnchor, "nightly", 1), "1.0.0", version, 1)
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "cartridge.json"), []byte(declared), 0o644))
+			}
+		}
+		if slug != "dev" {
+			storeTestCharter(t, root, slug, cartridgesCharter(testCartridgesAnchor, slug))
+		}
+		greetings := NewGreetings()
+		look := func() DiscoveredCartridge {
+			found, err := DiscoverCartridges(root, nightlyDevIdentity(), OpenPolicy{}, greetings)
+			require.NoError(t, err)
+			require.Len(t, found, 1)
+			return found[0]
+		}
+		writing := filepath.Join(tree, "cart", "2.0.0")
+		placeStandIn(t, writing, "# being written", "serves")
+		alone := look()
+		require.NotNil(t, alone.Error, slug)
+		assert.Equal(t, CartridgeAttachmentErrorKindManifestInvalid, alone.Error.Kind, slug)
+		assert.Contains(t, alone.Error.Message, "is missing")
+		assert.Contains(t, alone.Error.Message, writing)
+
+		place("1.0.0")
+		works := look()
+		assert.Equal(t, DiscoveredCartridgeDirectory, works.Kind, "%s: %+v", slug, works.Error)
+		assert.Equal(t, "1.0.0", works.Version, slug)
+		assert.Zero(t, timesStarted(writing))
+
+		place("2.0.0")
+		written := look()
+		assert.Equal(t, DiscoveredCartridgeDirectory, written.Kind, "%s: %+v", slug, written.Error)
+		assert.Equal(t, "2.0.0", written.Version, slug)
+	}
+}
+
+// TEST25168: a script cartridge greets and runs under the interpreter its
+// install recorded, and not the one its extension names. Installed again with
+// the same bytes and another interpreter, it greets again, a process it has goes
+// on, and its next start is under the new one.
+func Test25168_a_cartridge_runs_under_the_interpreter_its_install_recorded(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "dev", fmt.Sprintf("v%d", CartridgeRegistryVersion), "nightly", "cart", "1.0.0")
+	placeStandIn(t, dir, "", "serves")
+	// A shell script under a Python name: python3 cannot run it.
+	require.NoError(t, os.Rename(filepath.Join(dir, "cart"), filepath.Join(dir, "cart.py")))
+	interpreter := func(name string) string {
+		path := filepath.Join(root, name)
+		require.NoError(t, os.WriteFile(path, []byte(fmt.Sprintf("#!/bin/sh\necho started >> '%s.starts'\nexec /bin/sh \"$@\"\n", path)), 0o755))
+		return path
+	}
+	first, second := interpreter("first"), interpreter("second")
+	greetings := NewGreetings()
+	install := func(interpreter string) Roster {
+		declared := strings.Replace(devCartridgeJSON("nightly", 1), `"entry":"cart"`, fmt.Sprintf(`"entry":"cart.py","interpreter":%q`, interpreter), 1)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "cartridge.json"), []byte(declared), 0o644))
+		found, err := DiscoverCartridges(root, nightlyDevIdentity(), OpenPolicy{}, greetings)
+		require.NoError(t, err)
+		roster := RosterOf(found)
+		require.Len(t, roster.Attached, 1, "%+v", roster.Refused)
+		return roster
+	}
+	started := func() [2]int { return [2]int{timesStarted(first), timesStarted(second)} }
+
+	roster := install(first)
+	spec := roster.Attached[0]
+	assert.Equal(t, [2]int{1, 0}, started(), "it greets")
+	install(first)
+	assert.Equal(t, [2]int{1, 0}, started(), "and its greeting is remembered")
+
+	host := newTestHost()
+	host.TakeRoster(roster)
+	relay := runHost(t, host)
+	answers := func() {
+		t.Helper()
+		relay.call(t, spec.Address())
+		end := relay.ends(t, 10*time.Second)
+		require.Equal(t, FrameTypeEnd, end.FrameType, end.ErrorMessage())
+	}
+	answers()
+	assert.Equal(t, [2]int{2, 0}, started(), "its host starts it")
+
+	again := install(second)
+	require.Equal(t, spec.Sha256, again.Attached[0].Sha256, "the same bytes")
+	assert.Equal(t, [2]int{2, 1}, started(), "it greets under the new one")
+	relay.handle.SyncRoster(again)
+	answers()
+	assert.Equal(t, [2]int{2, 1}, started(), "the process it has goes on")
+
+	for _, next := range []Roster{{Refused: []InstalledCartridgeRecord{refusedAs(spec, CartridgeAttachmentErrorKindDisabled)}}, again} {
+		relay.handle.SyncRoster(next)
+		require.Eventually(t, func() bool {
+			return (host.Announcement().InstalledCartridges[0].AttachmentError == nil) == (len(next.Refused) == 0)
+		}, 5*time.Second, time.Millisecond, "the host takes the roster")
+	}
+	answers()
+	assert.Equal(t, [2]int{2, 2}, started(), "and it is started under the new one")
 }

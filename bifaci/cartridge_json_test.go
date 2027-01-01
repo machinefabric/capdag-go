@@ -238,3 +238,25 @@ func Test7452_a_recorded_interpreter_is_held_to_a_dev_install_and_an_absolute_pa
 	_, err = ReadCartridgeJsonFromDir(dir, registry)
 	assert.Equal(t, CartridgeJsonErrorInterpreterNotDev, kind(err), "%v", err)
 }
+
+// TEST1246: an entry outside the cartridge's folder is refused, named outright or
+// reached by a link: the folder's hash would not cover the program.
+func Test1246_read_from_dir_rejects_path_escape(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("links need a privilege on Windows")
+	}
+	root := t.TempDir()
+	dir := filepath.Join(root, "1.0.0")
+	require.NoError(t, os.Mkdir(dir, 0o755))
+	outside := filepath.Join(root, "outside")
+	require.NoError(t, os.WriteFile(outside, []byte("#!/bin/sh\n"), 0o755))
+	require.NoError(t, os.Symlink(outside, filepath.Join(dir, "linked")))
+	for _, entry := range []string{"../outside", "linked"} {
+		declared := strings.Replace(devCartridgeJSON("nightly", 1), `"entry":"cart"`, fmt.Sprintf(`"entry":%q`, entry), 1)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "cartridge.json"), []byte(declared), 0o644))
+		_, err := ReadCartridgeJsonFromDir(dir, RegistryFolder{})
+		var refused *CartridgeJsonError
+		require.ErrorAs(t, err, &refused, entry)
+		assert.Equal(t, CartridgeJsonErrorEntryPathEscape, refused.Kind, "%s: %v", entry, err)
+	}
+}
