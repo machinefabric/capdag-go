@@ -749,6 +749,7 @@ func Test25132_what_a_cartridge_leaves_running_holds_nothing_up(t *testing.T) {
 		}
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "it is broken", c.does)
+		assert.NotContains(t, err.Error(), filepath.Dir(entry), "the same bytes in another folder share the words")
 		assert.Equal(t, c.hangs, strings.Contains(err.Error(), "did not greet its host within 1 s, so it was stopped"), "%s: %v", c.does, err)
 		if !c.hangs {
 			continue

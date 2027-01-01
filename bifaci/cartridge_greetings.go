@@ -148,8 +148,23 @@ func (g *Greetings) changeLocked(change func(kept map[greetingKey]keptGreeting))
 
 // write replaces the file, whole.
 func (g *Greetings) write() error {
+	keys := make([]greetingKey, 0, len(g.kept))
+	for key := range g.kept {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := keys[i], keys[j]
+		if a.sha256 != b.sha256 {
+			return a.sha256 < b.sha256
+		}
+		if a.entry != b.entry {
+			return a.entry < b.entry
+		}
+		return a.interpreter < b.interpreter
+	})
 	onDisk := greetingsOnDisk{Format: greetingsFormat, Greetings: []greetingOnDisk{}}
-	for key, said := range g.kept {
+	for _, key := range keys {
+		said := g.kept[key]
 		each := greetingOnDisk{Sha256: key.sha256, Entry: key.entry}
 		if key.interpreter != "" {
 			each.Interpreter = &key.interpreter
@@ -161,13 +176,6 @@ func (g *Greetings) write() error {
 		}
 		onDisk.Greetings = append(onDisk.Greetings, each)
 	}
-	sort.Slice(onDisk.Greetings, func(i, j int) bool {
-		a, b := onDisk.Greetings[i], onDisk.Greetings[j]
-		if a.Sha256 != b.Sha256 {
-			return a.Sha256 < b.Sha256
-		}
-		return a.Entry < b.Entry
-	})
 	text, err := json.Marshal(onDisk)
 	if err != nil {
 		return err

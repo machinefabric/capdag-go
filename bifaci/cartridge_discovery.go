@@ -441,24 +441,30 @@ func ProbeCartridgeCapGroups(path string, interpreter string) ([]CapGroup, error
 // probeWithin is ProbeCartridgeCapGroups, giving the cartridge limit to greet.
 func probeWithin(path string, interpreter string, limit time.Duration) ([]CapGroup, error) {
 	cmd := Command(path, interpreter)
+	// What is said of a failure names no folder: cartridges of the same bytes in
+	// several greet once, and share what came of it.
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, fmt.Errorf("cartridge '%s' stdin pipe: %w", path, err)
+		return nil, fmt.Errorf("it could not be given a stdin: %w", err)
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, fmt.Errorf("cartridge '%s' stdout pipe: %w", path, err)
+		return nil, fmt.Errorf("it could not be given a stdout: %w", err)
 	}
 	// Its stderr is never this process's: whoever ran it owns that stream.
 	// It is drained, and its end quoted if the probe fails (mirrors the
 	// reference's launch::drain_stderr_tail).
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		return nil, fmt.Errorf("cartridge '%s' stderr pipe: %w", path, err)
+		return nil, fmt.Errorf("it could not be given a stderr: %w", err)
 	}
 
 	if err := StartCartridge(cmd); err != nil {
-		return nil, fmt.Errorf("failed to spawn cartridge '%s': %w", path, err)
+		var named *os.PathError
+		if errors.As(err, &named) {
+			err = named.Err
+		}
+		return nil, fmt.Errorf("it could not be started: %w", err)
 	}
 	tail := drainProbeStderr(stderr)
 	// It is stopped as soon as it has said what it can do, or failed to. Wait
@@ -482,12 +488,12 @@ func probeWithin(path string, interpreter string, limit time.Duration) ([]CapGro
 		reader, writer := NewFrameReader(stdout), NewFrameWriter(stdin)
 		manifest, _, _, err := HandshakeInitiate(reader, writer)
 		if err != nil {
-			greeting <- greeted{err: fmt.Errorf("HELLO failed: %v", err)}
+			greeting <- greeted{err: fmt.Errorf("it was started and did not greet its host: %v", err)}
 			return
 		}
 		capGroups, err := parseCapGroupsFromManifest(manifest)
 		if err != nil {
-			err = fmt.Errorf("invalid manifest: %v", err)
+			err = fmt.Errorf("it greeted its host with a manifest that cannot be taken: %v", err)
 		}
 		greeting <- greeted{capGroups, err}
 	}()
@@ -499,11 +505,11 @@ func probeWithin(path string, interpreter string, limit time.Duration) ([]CapGro
 			return said.capGroups, nil
 		}
 		stop()
-		return nil, errors.New(tail.quote(fmt.Sprintf("cartridge '%s' %v", path, said.err)))
+		return nil, errors.New(tail.quote(said.err.Error()))
 	case <-clock.C:
 		stop()
 		return nil, errors.New(tail.quote(fmt.Sprintf(
-			"cartridge '%s' was started but did not greet its host within %v s, so it was stopped", path, limit.Seconds())))
+			"it was started but did not greet its host within %v s, so it was stopped", limit.Seconds())))
 	}
 }
 
@@ -1125,8 +1131,7 @@ func greetCartridge(scanned *scannedCartridge, greetings *Greetings, limit time.
 	capGroups, err := probeWithin(scanned.cartridge.ResolveEntryPoint(found.VersionDir), scanned.cartridge.Interpreter, limit)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to probe cartridge entry point — surfacing as incompatible: %s: %v\n", found.VersionDir, err)
-		greetings.keep(scanned.greetsAs(), keptGreeting{failed: attachmentErrorNow(CartridgeAttachmentErrorKindHandshakeFailed,
-			fmt.Sprintf("HELLO handshake / cap discovery probe failed: %v", err))})
+		greetings.keep(scanned.greetsAs(), keptGreeting{failed: attachmentErrorNow(CartridgeAttachmentErrorKindHandshakeFailed, err.Error())})
 		return
 	}
 	greetings.keep(scanned.greetsAs(), keptGreeting{capGroups: capGroups})

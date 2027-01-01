@@ -1,6 +1,7 @@
 package bifaci
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -101,11 +102,11 @@ func (h *installedHost) serves(target CartridgeAddress) {
 	require.Equal(h.t, FrameTypeEnd, end.FrameType, end.ErrorMessage())
 }
 
-// TEST25901: a cartridge that never greets holds back itself alone. The sound ones
+// TEST25256: a cartridge that never greets holds back itself alone. The sound ones
 // are attached as soon as they have greeted, at the first look and at a later one;
 // it is held back and then refused, and no later look starts it. A person's Refresh
 // does, and it stays refused meanwhile; so does enabling it.
-func Test25901_a_cartridge_that_never_greets_holds_back_itself_alone(t *testing.T) {
+func Test25256_a_cartridge_that_never_greets_holds_back_itself_alone(t *testing.T) {
 	policy := &namedPolicy{}
 	h := hostOfInstalled(t, t.TempDir(), policy, NewGreetings(), 1500*time.Millisecond)
 	assert.False(t, h.host.Announcement().Discovered)
@@ -145,9 +146,9 @@ func Test25901_a_cartridge_that_never_greets_holds_back_itself_alone(t *testing.
 	require.Eventually(t, func() bool { return timesStarted(broken) == 2 }, 5*time.Second, time.Millisecond, "one that is enabled is tried again")
 }
 
-// TEST25902: an update that is slow to greet, or never does, takes nothing away:
+// TEST25257: an update that is slow to greet, or never does, takes nothing away:
 // the version before is called until the update is decided.
-func Test25902_the_version_before_is_called_until_its_update_is_decided(t *testing.T) {
+func Test25257_the_version_before_is_called_until_its_update_is_decided(t *testing.T) {
 	h := hostOfInstalled(t, t.TempDir(), OpenPolicy{}, NewGreetings(), 2*time.Second)
 	first := addressIn(h.place("cart", "1.0.0", ""))
 	h.looks(h.installed.Look)
@@ -167,11 +168,11 @@ func Test25902_the_version_before_is_called_until_its_update_is_decided(t *testi
 	h.comesTo(5*time.Second, map[string]string{"cart": "3.0.0 handshake_failed"})
 }
 
-// TEST25903: an update whose former has no files left, its folder gone or holding
+// TEST25258: an update whose former has no files left, its folder gone or holding
 // other bytes. A process the former has serves on; once it has ended, a call is told
 // that it is being replaced, and the new bytes are not started under its name. With
 // no process to begin with, the update is held back at once.
-func Test25903_nothing_is_started_from_a_folder_that_holds_other_files(t *testing.T) {
+func Test25258_nothing_is_started_from_a_folder_that_holds_other_files(t *testing.T) {
 	for name, update := range map[string]func(h *installedHost, former string) (updated string){
 		"other bytes": func(h *installedHost, former string) string { return h.place("cart", "1.0.0", "exec sleep 30") },
 		"gone": func(h *installedHost, former string) string {
@@ -218,11 +219,10 @@ func Test25903_nothing_is_started_from_a_folder_that_holds_other_files(t *testin
 	}
 }
 
-// TEST25904: what a cartridge said is kept over a restart of its host: it is
+// TEST25259: what a cartridge said is kept over a restart of its host: it is
 // attached without being started, and one that is disabled is named for what it
-// can do. One that did not greet is tried again. The file is the one every language
-// writes; one that cannot be read is begun anew.
-func Test25904_a_known_cartridge_is_attached_after_a_restart_without_a_process(t *testing.T) {
+// can do. One that did not greet is tried again.
+func Test25259_a_known_cartridge_is_attached_after_a_restart_without_a_process(t *testing.T) {
 	root, data := t.TempDir(), filepath.Join(t.TempDir(), "data")
 	starts := func(policy DiscoveryPolicy, want map[string]string) *installedHost {
 		h := hostOfInstalled(t, root, policy, GreetingsKeptIn(data), 5*time.Second)
@@ -249,28 +249,57 @@ func Test25904_a_known_cartridge_is_attached_after_a_restart_without_a_process(t
 	}
 	assert.Equal(t, []int{1, 1, 2}, []int{timesStarted(dir("sound")), timesStarted(dir("disabled")), timesStarted(dir("broken"))})
 	h.installed.Close()
+}
 
-	// Written by a host of another language.
-	require.NoError(t, os.WriteFile(filepath.Join(data, GreetingsFile), []byte(fmt.Sprintf(`{"format": 1, "greetings": [
-		{"sha256": "%s", "entry": "cart", "interpreter": null, "greeted": {"cap_groups": [
-			{"name": "default", "caps": [{"urn": "cap:effect=none", "title": "Identity", "aliases": ["identity"], "args": []}], "adapter_urns": []}]}},
-		{"sha256": "%s", "entry": "cart", "interpreter": null, "failed": {"message": "it said nothing", "at_unix_seconds": 7}},
-		{"sha256": "gone", "entry": "cart", "interpreter": "/usr/bin/python3", "failed": {"message": "it said nothing", "at_unix_seconds": 7}}]}`,
-		hashOf(dir("sound")), hashOf(dir("broken")))), 0o644))
-	kept := GreetingsKeptIn(data)
-	found, err := DiscoverCartridges(root, nightlyDevIdentity(), namedPolicy{disabled: "disabled"}, kept)
+// TEST25254: greetings are kept for the next process, in the form every language
+// reads and writes. Two that keep theirs in one file lose none of the other's; why
+// one did not greet is kept until it is to be tried again; and what is not
+// installed any more is dropped.
+func Test25254_greetings_are_kept_for_the_next_process(t *testing.T) {
+	data := filepath.Join(t.TempDir(), "data")
+	groups := capGroupsFromUrns(t, []string{standard.CapIdentity})
+	known, script, silent := greetingKey{"aa", "cart", ""}, greetingKey{"aa", "cart.py", "/usr/bin/python3"}, greetingKey{"bb", "cart", ""}
+	one, other := GreetingsKeptIn(data), GreetingsKeptIn(data)
+	one.keep(known, keptGreeting{capGroups: groups})
+	other.keep(script, keptGreeting{capGroups: groups})
+	one.keep(silent, keptGreeting{failed: &CartridgeAttachmentError{
+		Kind: CartridgeAttachmentErrorKindHandshakeFailed, Message: "it said nothing", DetectedAtUnixSeconds: 7,
+	}})
+	next := GreetingsKeptIn(data)
+	assert.Len(t, next.kept, 3)
+	assert.Equal(t, one.of(silent), next.of(silent))
+	assert.Equal(t, []string{standard.CapIdentity}, next.declared("aa"))
+	assert.Empty(t, next.declared("bb"))
+
+	written, err := os.ReadFile(filepath.Join(data, GreetingsFile))
 	require.NoError(t, err)
-	require.Len(t, found, 3)
-	assert.Equal(t, CartridgeAttachmentError{Kind: CartridgeAttachmentErrorKindHandshakeFailed, Message: "it said nothing", DetectedAtUnixSeconds: 7}, *found[0].Error, "a command keeps why")
-	assert.Equal(t, 2, timesStarted(dir("broken")))
-	assert.Equal(t, 1, timesStarted(dir("sound")))
-	assert.Len(t, GreetingsKeptIn(data).kept, 2, "what is not installed any more is dropped")
+	group, err := json.Marshal(groups)
+	require.NoError(t, err)
+	form := fmt.Sprintf(`{"format": 1, "greetings": [
+		{"sha256": "aa", "entry": "cart", "interpreter": null, "greeted": {"cap_groups": %s}},
+		{"sha256": "aa", "entry": "cart.py", "interpreter": "/usr/bin/python3", "greeted": {"cap_groups": %s}},
+		{"sha256": "bb", "entry": "cart", "interpreter": null, "failed": {"message": "it said nothing", "at_unix_seconds": 7}}]}`, group, group)
+	assert.JSONEq(t, form, string(written))
+	files, err := os.ReadDir(data)
+	require.NoError(t, err)
+	assert.Len(t, files, 1, "nothing is left beside it")
 
-	for _, unreadable := range []string{"{", `{"format": 2, "greetings": []}`, `{"format": 1, "greetings": [{"sha256": "a", "entry": "b", "interpreter": null}]}`} {
+	next.ForgetFailures()
+	assert.Nil(t, GreetingsKeptIn(data).of(silent))
+	next.Retain(map[string]struct{}{"bb": {}})
+	assert.Empty(t, GreetingsKeptIn(data).kept)
+}
+
+// TEST25255: a file of greetings that cannot be read is begun anew.
+func Test25255_a_file_of_greetings_that_cannot_be_read_is_begun_anew(t *testing.T) {
+	data := t.TempDir()
+	for _, unreadable := range []string{
+		"", "{", `{"format": 2, "greetings": []}`, `{"format": 1, "greetings": [{"sha256": "a", "entry": "b", "interpreter": null}]}`,
+	} {
 		require.NoError(t, os.WriteFile(filepath.Join(data, GreetingsFile), []byte(unreadable), 0o644))
-		assert.Empty(t, GreetingsKeptIn(data).kept, unreadable)
+		greetings := GreetingsKeptIn(data)
+		assert.Empty(t, greetings.kept, unreadable)
+		greetings.keep(greetingKey{"aa", "cart", ""}, keptGreeting{capGroups: capGroupsFromUrns(t, []string{standard.CapIdentity})})
+		assert.Len(t, GreetingsKeptIn(data).kept, 1, unreadable)
 	}
-	h = starts(OpenPolicy{}, all)
-	assert.Equal(t, 2, timesStarted(dir("sound")))
-	assert.Len(t, GreetingsKeptIn(data).kept, 3, "and is whole again")
 }
