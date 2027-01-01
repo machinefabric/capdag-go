@@ -8847,14 +8847,17 @@ func Serves(copies []Source) (result lungo.Option[*big.Int], err error) {
 	return lungo.DecodeValue(program(), status, out, lungo.OptionType(lungo.NatType))
 }
 
-// FormerStays is Lean's CapDAG.Registry.Standing.formerStays : Option CapDAG.Registry.Standing.Standing → Bool → CapDAG.Registry.Standing.Standing → Bool
-func FormerStays(former lungo.Option[Standing], same bool, now Standing) (result bool, err error) {
+// FormerStays is Lean's CapDAG.Registry.Standing.formerStays : Option CapDAG.Registry.Standing.Standing → Bool → Bool → CapDAG.Registry.Standing.Standing → Bool
+func FormerStays(former lungo.Option[Standing], same bool, callable bool, now Standing) (result bool, err error) {
 	w := lungo.NewCall(program())
 	defer w.Release()
 	if err = lungo.OptionType(StandingType()).Encode(w, former); err != nil {
 		return
 	}
 	if err = lungo.BoolType.Encode(w, same); err != nil {
+		return
+	}
+	if err = lungo.BoolType.Encode(w, callable); err != nil {
 		return
 	}
 	if err = StandingType().Encode(w, now); err != nil {
