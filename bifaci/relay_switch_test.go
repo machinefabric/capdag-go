@@ -550,12 +550,19 @@ func ownCap(id string) string {
 // scriptedHost is a connected host a test plays: it announces what it is told
 // and answers a question the way said for its cartridge. askedOf gives the
 // cartridges asked, in order.
+type numberedFrame struct {
+	rid  string
+	what string
+}
+
 type scriptedHost struct {
 	pair    SocketPair
 	rows    []map[string]interface{}
 	askedOf chan string
 	lock    sync.Mutex
 	writer  *FrameWriter
+	// numbered gives each frame of a request the host was sent, with its number.
+	numbered chan numberedFrame
 	// saysFirst, when set, is what the host announces before it answers the
 	// question put through the cartridge id.
 	saysFirst func(id string)
@@ -579,9 +586,10 @@ func hostOf(t *testing.T, slot string, ids []string, answers map[string]string, 
 	engineRead, slaveWrite := createSocketPair(t)
 	slaveRead, engineWrite := createSocketPair(t)
 	host := &scriptedHost{
-		pair:    SocketPair{ID: slot, Read: engineRead, Write: engineWrite},
-		askedOf: make(chan string, 64),
-		writer:  NewFrameWriter(slaveWrite),
+		pair:     SocketPair{ID: slot, Read: engineRead, Write: engineWrite},
+		askedOf:  make(chan string, 64),
+		numbered: make(chan numberedFrame, 256),
+		writer:   NewFrameWriter(slaveWrite),
 		hangUp: func() {
 			slaveWrite.Close()
 			slaveRead.Close()
@@ -610,6 +618,9 @@ func hostOf(t *testing.T, slot string, ids []string, answers map[string]string, 
 			frame, err := reader.ReadFrame()
 			if err != nil || frame == nil {
 				return
+			}
+			if frame.IsFlowFrame() {
+				host.numbered <- numberedFrame{frame.Id.ToString(), fmt.Sprintf("%v %d", frame.FrameType, frame.Seq)}
 			}
 			switch frame.FrameType {
 			case FrameTypeReq:
@@ -2924,6 +2935,45 @@ func Test25124_the_calls_of_a_host_no_longer_ready_end_with_its_connection(t *te
 		assert.Equal(t, "MASTER_DIED", ended.ErrorCode())
 	case <-time.After(5 * time.Second):
 		t.Fatal("the call is not ended")
+	}
+}
+
+// TEST25170: what a switch writes to a host is numbered, each request's frames
+// from 0 on, as a relay checks: the question it puts to the host, and a call of
+// the engine, whatever numbers the engine gave. A new connection begins anew.
+func Test25170_a_switch_numbers_what_it_writes_to_a_host(t *testing.T) {
+	sw := switchWithAHost(t, standardHostClock)
+	rid, xid := NewMessageIdRandom(), NewMessageIdFromUint(7)
+	for range 2 {
+		host := hostOf(t, "host", []string{"one"}, map[string]string{"one": hostEchoes}, true)
+		_, err := joinHost(sw, host.pair)
+		require.NoError(t, err)
+		call := identityProbeFrames(rid, xid)
+		capURN := ownCap("one")
+		call[0].Cap = &capURN
+		for _, frame := range call {
+			frame.RoutingId, frame.Seq = nil, 3
+			require.NoError(t, sw.SendToMaster(frame, nil))
+		}
+		got := make(map[string][]string)
+		for len(got[rid.ToString()]) < len(call) {
+			select {
+			case frame := <-host.numbered:
+				got[frame.rid] = append(got[frame.rid], frame.what)
+			case <-time.After(5 * time.Second):
+				t.Fatalf("the host was sent %v", got)
+			}
+		}
+		require.Len(t, got, 2, "the question and the call")
+		var want []string
+		for number, kind := range []FrameType{FrameTypeReq, FrameTypeStreamStart, FrameTypeChunk, FrameTypeStreamEnd, FrameTypeEnd} {
+			want = append(want, fmt.Sprintf("%v %d", kind, number))
+		}
+		for of, frames := range got {
+			assert.Equal(t, want, frames, of)
+		}
+		host.hangUp()
+		require.Eventually(t, func() bool { return sw.SlotAcceptsAttach("host") }, 5*time.Second, time.Millisecond)
 	}
 }
 

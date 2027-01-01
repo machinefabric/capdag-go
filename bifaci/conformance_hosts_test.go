@@ -33,7 +33,7 @@ type wiredSwitch struct {
 func newWiredSwitch() *wiredSwitch {
 	never := hostClock{askNext: time.Hour, silence: time.Hour}
 	w := &wiredSwitch{sw: emptySwitch(HostPolicy{Network: NetworkPolicyFull}, never), sent: &bytes.Buffer{}, asked: make(map[string]*Frame)}
-	w.sw.masters = []*MasterConnection{{id: "host", socketWriter: NewFrameWriter(w.sent), limits: DefaultLimits(), host: newHostState()}}
+	w.sw.masters = []*MasterConnection{{id: "host", socketWriter: newMasterWriter(NewFrameWriter(w.sent)), limits: DefaultLimits(), host: newHostState()}}
 	return w
 }
 

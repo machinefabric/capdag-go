@@ -307,9 +307,7 @@ func (sw *RelaySwitch) askHostLocked(masterIdx int, cartridge string) error {
 
 	frames := identityProbeFrames(question.key.Rid, question.key.Xid)
 	target.Stamp(frames[0])
-	seq := NewSeqAssigner()
 	for _, frame := range frames {
-		seq.Assign(frame)
 		if err := master.socketWriter.WriteFrame(frame); err != nil {
 			return fmt.Errorf("the identity request could not be sent: %w", err)
 		}

@@ -324,6 +324,29 @@ func (p RelayNotifyCapabilitiesPayload) WithHostProtocolStats(stats HostProtocol
 	return p
 }
 
+// masterWriter writes the frames a switch sends one host, over one connection:
+// it numbers each request's frames in the order they are written, from 0, which
+// is what the relay at the other end checks. Whatever number a frame came with,
+// from the engine or another host, was that connection's. Used under sw.mu.
+type masterWriter struct {
+	writer *FrameWriter
+	seq    *SeqAssigner
+}
+
+func newMasterWriter(writer *FrameWriter) *masterWriter {
+	return &masterWriter{writer: writer, seq: NewSeqAssigner()}
+}
+
+// WriteFrame numbers frame and writes it. The end of a request ends its numbers.
+func (w *masterWriter) WriteFrame(frame *Frame) error {
+	w.seq.Assign(frame)
+	err := w.writer.WriteFrame(frame)
+	if frame.FrameType.IsTerminal() {
+		w.seq.Remove(FlowKeyFromFrame(frame))
+	}
+	return err
+}
+
 // MasterConnection represents a connection to a single RelayMaster.
 //
 // `id` is the stable identity of this slot. Reattach-by-id matches
@@ -332,7 +355,7 @@ func (p RelayNotifyCapabilitiesPayload) WithHostProtocolStats(stats HostProtocol
 // creation it is never overwritten.
 type MasterConnection struct {
 	id           string
-	socketWriter *FrameWriter
+	socketWriter *masterWriter
 	limits       Limits
 	// installedCartridges and discovered are what the host last announced, as
 	// it announced it: the switch writes nothing of its own into them.
@@ -651,7 +674,7 @@ func openHost(sockPair SocketPair, policy HostPolicy, who string) (hostOpening, 
 func (sw *RelaySwitch) joinHostLocked(masterIdx int, opening hostOpening) {
 	slot := sw.masters[masterIdx]
 	slot.connection++
-	slot.socketWriter = opening.writer
+	slot.socketWriter = newMasterWriter(opening.writer)
 	slot.limits = opening.limits
 	slot.detached = false
 	go sw.readMaster(masterIdx, slot.connection, opening.reader)
