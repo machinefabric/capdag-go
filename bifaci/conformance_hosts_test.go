@@ -349,6 +349,13 @@ func (s *hostedScript) does(t *testing.T, op string, atOnce bool) string {
 	case "retire":
 		s.host.syncRoster(Roster{}, s.out)
 		return stopped()
+	case "again":
+		s.host.tryAgain(nil, s.out)
+		if c.start != nil && (starts == 0 || c.start != s.starts[starts-1]) {
+			s.starts = append(s.starts, c.start)
+			return "start"
+		}
+		return stopped()
 	case "expired":
 		s.host.expireDrainsLocked(time.Now().Add(retireDrainTimeout), s.out)
 		return stopped()
@@ -370,6 +377,7 @@ func Test25154_the_host_follows_the_model_of_a_cartridge(t *testing.T) {
 		Steps []struct {
 			Act     string `json:"act"`
 			Place   string `json:"place"`
+			InUse   bool   `json:"in_use"`
 			Process string `json:"process"`
 			Serving uint64 `json:"serving"`
 			Kept    int    `json:"kept"`
@@ -412,10 +420,14 @@ func Test25154_the_host_follows_the_model_of_a_cartridge(t *testing.T) {
 					kept++
 				}
 			}
-			if act != expected.Act || place != expected.Place || process != expected.Process || count(c.hosted.Serving) != expected.Serving || kept != expected.Kept ||
+			inUse := false
+			for _, record := range s.host.Announcement().InstalledCartridges {
+				inUse = inUse || record.AttachmentError == nil
+			}
+			if act != expected.Act || place != expected.Place || inUse != expected.InUse || process != expected.Process || count(c.hosted.Serving) != expected.Serving || kept != expected.Kept ||
 				uint64(len(s.serving)) != expected.Serving || (c.process != nil) != (process == "running") || len(s.host.cartridges) != 1 {
-				wrong = append(wrong, fmt.Sprintf("script %d %v, step %d (%s): %s, %s, %s, serving %s, keeping %d; the model: %+v",
-					n, r.Ops, i, op.Op, act, place, process, c.hosted.Serving, kept, expected))
+				wrong = append(wrong, fmt.Sprintf("script %d %v, step %d (%s): %s, %s, in use %t, %s, serving %s, keeping %d; the model: %+v",
+					n, r.Ops, i, op.Op, act, place, inUse, process, c.hosted.Serving, kept, expected))
 				break
 			}
 			drainFrames(s.out)

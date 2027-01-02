@@ -280,10 +280,14 @@ type ManagedCartridge struct {
 	// one identity (refuseTwinsLocked): it is attached again when the other
 	// has gone. A copy a discovery refused is not one.
 	twin bool
+	// startFailure is why its last start failed, until one succeeds; nil when it
+	// did not. A look leaves it.
+	startFailure *CartridgeAttachmentError
 }
 
-// refusedFor records why the cartridge may not be used on its identity, so
-// every announcement carries the reason until the host looks again.
+// refusedFor records why the roster, or the host itself for a twin, refuses the
+// cartridge; nil when neither does. Every announcement carries it until the host
+// looks again. That a start failed is apart from it (startFailure).
 func (c *ManagedCartridge) refusedFor(why *CartridgeAttachmentError) {
 	if c.installedIdentity == nil {
 		// Every registration path stamps an identity; only an ad-hoc attach
@@ -338,8 +342,8 @@ func (c *ManagedCartridge) location(idx int) string {
 // identity cannot be addressed apart: each carries the attachment error
 // Duplicate, naming the identity and where each is, and none of their caps is
 // advertised. Only those the host would attach are asked about: one refused for
-// a reason of its own keeps that reason. A cartridge whose twin has gone is attached again. Run after every change to
-// the cartridges; caller must hold h.mu.
+// a reason of its own keeps that reason. A cartridge whose twin has gone is
+// attached again. Run after every change to the cartridges; caller must hold h.mu.
 func (h *CartridgeHost) refuseTwinsLocked(out *relayOutbound) {
 	var held []int
 	var addresses []CartridgeAddress
@@ -833,9 +837,11 @@ func RosterOf(discovered []DiscoveredCartridge) Roster {
 	return roster
 }
 
-// hostCommand is a command applied inside the Run loop.
+// hostCommand is a command applied inside the Run loop: a roster to take, or, when
+// there is none, to try again the cartridges whose start failed, only one or all.
 type hostCommand struct {
-	roster Roster
+	roster *Roster
+	only   *CartridgeAddress
 }
 
 // CartridgeProcessHandle is a thread-safe handle for sending commands to a
@@ -854,8 +860,21 @@ func (h *CartridgeHost) ProcessHandle() *CartridgeProcessHandle {
 // (see syncRoster). Blocks until the command is accepted by the Run loop, or the
 // host has ended.
 func (p *CartridgeProcessHandle) SyncRoster(roster Roster) {
+	p.send(hostCommand{roster: &roster})
+}
+
+// TryAgain starts at once the cartridge of this identity, or every one when only is
+// nil, whose last start failed and that nothing else refuses. Until that start has
+// ended it stays not in use, with why, and calls that come are kept; then it is
+// used, or refused anew. It does nothing to any other cartridge. Blocks as
+// SyncRoster does.
+func (p *CartridgeProcessHandle) TryAgain(only *CartridgeAddress) {
+	p.send(hostCommand{only: only})
+}
+
+func (p *CartridgeProcessHandle) send(command hostCommand) {
 	select {
-	case p.host.commandCh <- hostCommand{roster: roster}:
+	case p.host.commandCh <- command:
 	case <-p.host.ended:
 	}
 }
@@ -1311,7 +1330,11 @@ func (h *CartridgeHost) Run(relayRead io.Reader, relayWrite io.Writer, resourceF
 			h.handleEvent(event, out)
 
 		case cmd := <-h.commandCh:
-			h.syncRoster(cmd.roster, out)
+			if cmd.roster != nil {
+				h.syncRoster(*cmd.roster, out)
+			} else {
+				h.tryAgain(cmd.only, out)
+			}
 
 		case <-statsTicker.C:
 			h.mu.Lock()
@@ -1356,8 +1379,9 @@ func (h *CartridgeHost) handleEvent(event cartridgeEvent, out *relayOutbound) {
 // are: the same version with other bytes is another, which is started anew
 // while the old one finishes its calls.
 //
-// A cartridge that may be used is attached, and keeps a process it has; one the
-// host had refused is tried afresh. One that may not be used takes no new call
+// A cartridge that may be used is attached, and keeps a process it has; one that
+// was refused may be started again, unless its last start failed: that stays so,
+// with why, until it is tried again (tryAgain). One that may not be used takes no new call
 // and stops when its last has ended, a disabled one at once. One that is gone
 // does the same and leaves the announcement. Only cartridges registered from a
 // directory take part; attached connections do not.
@@ -1435,6 +1459,26 @@ func (h *CartridgeHost) syncRoster(roster Roster, out *relayOutbound) {
 	h.discovered = true
 	h.refuseTwinsLocked(out)
 	h.rebuildCapabilitiesLocked(out)
+}
+
+// tryAgain starts the cartridges whose last start failed (see
+// CartridgeProcessHandle.TryAgain). It announces nothing: what each start comes to is
+// announced when it ends.
+func (h *CartridgeHost) tryAgain(only *CartridgeAddress, out *relayOutbound) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for idx, cartridge := range h.cartridges {
+		if only != nil && (cartridge.installedIdentity == nil || !only.Names(cartridge.installedIdentity)) {
+			continue
+		}
+		if cartridge.filesGone {
+			// Its directory holds the files of another by now.
+			continue
+		}
+		if _, starts := h.hostedOnLocked(idx, model.HostedEventAgain{}, out).(model.HostedActStart); starts {
+			h.beginStartLocked(idx)
+		}
+	}
 }
 
 // calledLocked is the cartridge a call naming target is for: the attached one,
@@ -1550,7 +1594,7 @@ func (h *CartridgeHost) handleRelayFrame(frame *Frame, relayWriter *relayOutboun
 			}
 			return refuse("CARTRIDGE_NOT_FOUND", fmt.Sprintf("Cartridge '%s' not found on this host", target))
 		}
-		if called := h.cartridges[cartridgeIdx]; called.attached() && called.filesGone && !called.running() {
+		if called := h.cartridges[cartridgeIdx]; called.inUse() && called.filesGone && !called.running() {
 			// It would have to be started, and its files are not there: the call
 			// is not kept for the update, which is another cartridge.
 			return refuse("CARTRIDGE_UNAVAILABLE", fmt.Sprintf("%s %s is being replaced by an update. Try again in a moment.",
@@ -2136,7 +2180,8 @@ func (h *CartridgeHost) buildInstalledCartridgeIdentities() []InstalledCartridge
 		// One that may not be used stays IN the inventory with why — never
 		// silently absent — and carries no cap_groups, so it is never
 		// routable: the caps the host knows of it are named beside.
-		if !cartridge.attached() {
+		if !cartridge.inUse() {
+			out.AttachmentError = cartridge.refusal()
 			out.CapGroups = nil
 			out.DeclaredCaps = capURNsFromGroups(capGroups)
 			installed = append(installed, out)

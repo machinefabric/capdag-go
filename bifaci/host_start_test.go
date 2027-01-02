@@ -162,9 +162,11 @@ func Test25158_a_cartridge_disabled_while_it_starts_stays_disabled(t *testing.T)
 	assert.False(t, said[0].RuntimeStats.Running)
 }
 
-// TEST25159: a refused cartridge is tried again when the host looks again, and
-// not before.
-func Test25159_a_refused_cartridge_is_tried_again_when_the_host_looks_again(t *testing.T) {
+// TEST25159: a cartridge that could not be started stays refused, with why, when its
+// host looks again, and is not started; one refused for another reason is used again
+// as soon as a look finds that it may be. Told to try it again the host starts that one,
+// unless its folder holds an update's files by now.
+func Test25159_a_look_lifts_a_refusal_and_never_a_failed_start(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "mended")
 	spec := standInSpec(t, "mended", fmt.Sprintf("need %s", dir), "serves")
 	host := newTestHost()
@@ -176,12 +178,33 @@ func Test25159_a_refused_cartridge_is_tried_again_when_the_host_looks_again(t *t
 	assert.Contains(t, told.ErrorMessage(), "ended while starting (exit code 3)")
 
 	require.NoError(t, os.MkdirAll(dir, 0o755))
+	other := standInSpec(t, "other", "", "serves")
+	relay.handle.SyncRoster(Roster{Attached: []RegisteredDirSpec{spec}, Refused: []RefusedCartridge{refusedAs(other, CartridgeAttachmentErrorKindNotListed)}})
+	relay.call(t, other.Address())
+	assert.Equal(t, "refused as not_listed", relay.ends(t, 5*time.Second).ErrorMessage())
+	relay.handle.SyncRoster(Roster{Attached: []RegisteredDirSpec{spec, other}})
 	relay.call(t, spec.Address())
-	assert.Equal(t, FrameTypeErr, relay.ends(t, 5*time.Second).FrameType, "a refusal lasts until the host looks again")
-	relay.handle.SyncRoster(Roster{Attached: []RegisteredDirSpec{spec}})
-	relay.call(t, spec.Address())
+	again := relay.ends(t, 10*time.Second)
+	assert.Equal(t, "CARTRIDGE_UNAVAILABLE", again.ErrorCode())
+	assert.Equal(t, told.ErrorMessage(), again.ErrorMessage(), "it is told the same")
+	assert.Equal(t, 1, timesStarted(spec.VersionDir), "no look has it started")
+	relay.call(t, other.Address())
 	ended := relay.ends(t, 10*time.Second)
 	assert.Equal(t, FrameTypeEnd, ended.FrameType, ended.ErrorMessage())
+
+	updated, one, another := spec, spec.Address(), other.Address()
+	updated.FilesGone = true
+	relay.handle.SyncRoster(Roster{Attached: []RegisteredDirSpec{updated, other}})
+	relay.handle.TryAgain(&one)
+	relay.handle.SyncRoster(Roster{Attached: []RegisteredDirSpec{spec, other}})
+	relay.handle.TryAgain(&another)
+	relay.call(t, one)
+	assert.Equal(t, told.ErrorMessage(), relay.ends(t, 10*time.Second).ErrorMessage(), "neither of these starts it")
+	relay.handle.TryAgain(&one)
+	relay.call(t, one)
+	ended = relay.ends(t, 10*time.Second)
+	assert.Equal(t, FrameTypeEnd, ended.FrameType, ended.ErrorMessage())
+	assert.Equal(t, 2, timesStarted(spec.VersionDir))
 }
 
 // TEST25160: the same version installed again with other bytes is another

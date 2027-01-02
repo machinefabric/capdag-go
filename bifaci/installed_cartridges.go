@@ -2,6 +2,7 @@ package bifaci
 
 import (
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -44,6 +45,9 @@ type InstalledCartridges struct {
 type RosterHost interface {
 	// SyncRoster takes the whole picture. Each is given in its turn.
 	SyncRoster(Roster)
+	// TryAgain starts at once the cartridge of this identity, or every one when only
+	// is nil, whose last start failed. It is given in its turn, after the picture.
+	TryAgain(only *CartridgeAddress)
 	// Runs reports whether the cartridge of this identity has a process.
 	Runs(CartridgeAddress) bool
 }
@@ -110,16 +114,24 @@ func (c *InstalledCartridges) handOver(look *cartridgeLook) {
 	c.settleLocked()
 }
 
-// Refresh is a person asking anew: a cartridge that did not greet is tried again,
-// and stays refused meanwhile.
+// Refresh is a person asking anew: a cartridge that did not greet, or that could not
+// be started for a call, is tried again, and stays refused meanwhile.
 func (c *InstalledCartridges) Refresh() error {
 	c.greetings.ForgetFailures()
-	return c.Look()
+	if err := c.Look(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.closed {
+		c.host.TryAgain(nil)
+	}
+	return nil
 }
 
 // PolicyChanged decides every cartridge anew by what the policy says now, without
-// a look at the folder. One that did not greet and is enabled again is tried
-// again.
+// a look at the folder. One that did not greet, or that could not be started for a
+// call, and is enabled again is tried again.
 func (c *InstalledCartridges) PolicyChanged() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -142,12 +154,19 @@ func (c *InstalledCartridges) settleLocked() {
 	if c.closed {
 		return
 	}
+	disabled := disabledIn(c.picture)
 	now := c.look.stands(c.policy, c.greetings)
-	if c.enabledAgain(now) {
+	if c.forgetFailuresOf(disabled, now) {
 		now = c.look.stands(c.policy, c.greetings)
 	}
 	c.picture = besideFormer(c.picture, now, c.look.stillCallable(c.host))
 	c.host.SyncRoster(RosterOf(c.picture))
+	still := disabledIn(c.picture)
+	for _, cartridge := range disabled {
+		if !slices.ContainsFunc(still, cartridge.Equal) {
+			c.host.TryAgain(&cartridge)
+		}
+	}
 	c.greetLocked(c.look.awaitGreeting(c.policy, c.greetings))
 }
 
@@ -229,18 +248,23 @@ func (l *cartridgeLook) holds(former *DiscoveredCartridge) bool {
 	return hash == former.Sha256
 }
 
-// enabledAgain forgets why a cartridge did not greet when the picture before had
-// it disabled, and reports whether there was one.
-func (c *InstalledCartridges) enabledAgain(now []DiscoveredCartridge) bool {
-	disabled := make(map[string]struct{})
-	for i := range c.picture {
-		if c.picture[i].Error != nil && c.picture[i].Error.Kind == CartridgeAttachmentErrorKindDisabled {
-			disabled[c.picture[i].address().String()] = struct{}{}
+// disabledIn is each cartridge a picture has disabled.
+func disabledIn(picture []DiscoveredCartridge) []CartridgeAddress {
+	var disabled []CartridgeAddress
+	for i := range picture {
+		if picture[i].Error != nil && picture[i].Error.Kind == CartridgeAttachmentErrorKindDisabled {
+			disabled = append(disabled, picture[i].address())
 		}
 	}
+	return disabled
+}
+
+// forgetFailuresOf forgets why a cartridge did not greet when it was among the
+// disabled and is enabled now, and reports whether there was one.
+func (c *InstalledCartridges) forgetFailuresOf(disabled []CartridgeAddress, now []DiscoveredCartridge) bool {
 	again := false
 	for at := range now {
-		if _, was := disabled[now[at].address().String()]; was && failedToGreet(now[at].standing) {
+		if slices.ContainsFunc(disabled, now[at].address().Equal) && failedToGreet(now[at].standing) {
 			c.greetings.forget(c.look.scanned[at].greetsAs())
 			again = true
 		}

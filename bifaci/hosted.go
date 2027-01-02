@@ -349,7 +349,12 @@ func (p *cartridgeProcess) greet(said func()) *Refusal {
 	return nil
 }
 
-// attached reports whether the cartridge may be called.
+// inUse reports whether the cartridge is used: its host attached it, and its last
+// start did not fail.
+func (c *ManagedCartridge) inUse() bool { return decided(model.InUse(c.hosted)) }
+
+// attached reports whether nothing the host looked at refuses the cartridge. One
+// whose start failed is attached, and not in use.
 func (c *ManagedCartridge) attached() bool {
 	_, attached := c.hosted.Place.(model.HostedPlaceAttached)
 	return attached
@@ -406,12 +411,16 @@ func (c *ManagedCartridge) unusable() (code, message string) {
 	return refusalSaid(c.refusal())
 }
 
-// refusal is why this cartridge, which is refused, is.
+// refusal is why this cartridge, which is not in use, is not: what refuses it, as
+// long as something does, and else why its last start failed.
 func (c *ManagedCartridge) refusal() *CartridgeAttachmentError {
-	if c.installedIdentity == nil || c.installedIdentity.AttachmentError == nil {
-		panic(fmt.Sprintf("BUG: the cartridge at '%s' is refused, and no reason was recorded", c.path))
+	if c.installedIdentity != nil && c.installedIdentity.AttachmentError != nil {
+		return c.installedIdentity.AttachmentError
 	}
-	return c.installedIdentity.AttachmentError
+	if c.startFailure == nil {
+		panic(fmt.Sprintf("BUG: the cartridge at '%s' is not in use, and no reason was recorded", c.path))
+	}
+	return c.startFailure
 }
 
 // stopped is what the calls of this cartridge are told when its host stops its
@@ -457,9 +466,7 @@ func (h *CartridgeHost) startEndedLocked(idx int, outcome *startOutcome, out *re
 	c.kept = nil
 
 	if outcome.refused != nil {
-		if c.attached() {
-			c.refusedFor(outcome.refused.At(unixSecondsNow()))
-		}
+		c.startFailure = outcome.refused.At(unixSecondsNow())
 		h.hostedOnLocked(idx, model.HostedEventStartFailed{}, out)
 		h.refuseKeptLocked(idx, out)
 		return
@@ -473,6 +480,7 @@ func (h *CartridgeHost) startEndedLocked(idx int, outcome *startOutcome, out *re
 	}
 	switch h.hostedOnLocked(idx, model.HostedEventStarted{Kept: nat(calls)}, out).(type) {
 	case model.HostedActDeliverKept:
+		c.startFailure = nil
 		h.takeProcessLocked(idx, outcome.process, len(kept))
 		for _, frame := range kept {
 			c.process.writerCh <- frame

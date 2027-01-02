@@ -104,12 +104,12 @@ func (h *installedHost) serves(target CartridgeAddress) {
 	require.Equal(h.t, FrameTypeEnd, end.FrameType, end.ErrorMessage())
 }
 
-// changingPolicy is a policy whose owner disables and enables a cartridge while the
-// host runs.
+// changingPolicy is a policy whose owner disables and enables a cartridge, and whose
+// registry stops listing one and lists it again, while the host runs.
 type changingPolicy struct {
 	OpenPolicy
-	mu       sync.Mutex
-	disabled string
+	mu                 sync.Mutex
+	disabled, unlisted string
 }
 
 func (p *changingPolicy) disable(id string) {
@@ -118,10 +118,22 @@ func (p *changingPolicy) disable(id string) {
 	p.disabled = id
 }
 
+func (p *changingPolicy) unlist(id string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.unlisted = id
+}
+
 func (p *changingPolicy) Disabled(cartridge *FoundCartridge) *string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return namedPolicy{disabled: p.disabled}.Disabled(cartridge)
+}
+
+func (p *changingPolicy) Listing(cartridge *FoundCartridge) Listing {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return namedPolicy{unlisted: p.unlisted}.Listing(cartridge)
 }
 
 // TEST25256: a cartridge that never greets holds back itself alone. The sound ones
@@ -170,6 +182,108 @@ func Test25256_a_cartridge_that_never_greets_holds_back_itself_alone(t *testing.
 	policy.disable("")
 	h.looks(func() error { h.installed.PolicyChanged(); return nil })
 	require.Eventually(t, func() bool { return timesStarted(broken) == 2 }, 5*pace*time.Second, time.Millisecond, "one that is enabled is tried again")
+}
+
+// TEST25333: a cartridge that greeted once and could not be started for a call stays
+// refused, with why, whatever its host looks at: a later look, another cartridge's
+// greeting, another refusal and its end. Only a person's word tries it again, and
+// that starts it at once, with no call: Refresh every such cartridge, enabling one
+// that one. One that is refused for another reason at that moment is not started.
+// Until that start has ended it stays refused and its calls are kept; then
+// it is used, or refused anew.
+func Test25333_a_failed_start_is_said_until_a_person_has_it_tried_again(t *testing.T) {
+	policy := &changingPolicy{}
+	h := hostOfInstalled(t, t.TempDir(), policy, NewGreetings(), 10*time.Second)
+	gates := t.TempDir()
+	works, goes := filepath.Join(gates, "works"), filepath.Join(gates, "goes")
+	open := func(gate string) { require.NoError(t, os.WriteFile(gate, nil, 0o644)) }
+	shut := func(gate string) { require.NoError(t, os.Remove(gate)) }
+	open(works)
+	open(goes)
+	steps := fmt.Sprintf("need %s\nawait %s", works, goes)
+	cart, other := h.place("cart", "1.0.0", steps), h.place("other", "1.0.0", steps)
+	h.looks(h.installed.Look)
+	h.comesTo(5*time.Second, map[string]string{"cart": "1.0.0 attached", "other": "1.0.0 attached"})
+
+	shut(works)
+	why := func(id string) string {
+		for _, record := range h.host.Announcement().InstalledCartridges {
+			if record.Id == id && record.AttachmentError != nil {
+				return record.AttachmentError.Message
+			}
+		}
+		return ""
+	}
+	for _, dir := range []string{cart, other} {
+		told := h.answers(addressIn(dir))
+		require.Equal(t, "CARTRIDGE_UNAVAILABLE", told.ErrorCode())
+		require.Contains(t, told.ErrorMessage(), "ended while starting (exit code 3)")
+	}
+	said := why("cart")
+	require.Contains(t, said, "ended while starting (exit code 3)")
+	started := func(times, otherTimes int, when string) {
+		t.Helper()
+		assert.Equal(t, []int{times, otherTimes}, []int{timesStarted(cart), timesStarted(other)}, when)
+	}
+	staysRefused := func(when string) {
+		t.Helper()
+		assert.Equal(t, "1.0.0 handshake_failed", h.stands()["cart"], when)
+		assert.Equal(t, said, why("cart"), when)
+		told := h.answers(addressIn(cart))
+		assert.Equal(t, "CARTRIDGE_UNAVAILABLE", told.ErrorCode(), when)
+		assert.Equal(t, said, told.ErrorMessage(), when)
+		started(2, 2, when)
+	}
+
+	open(works) // it would start now
+	h.looks(h.installed.Look)
+	staysRefused("a later look")
+	h.place("beside", "1.0.0", "")
+	h.looks(h.installed.Look)
+	require.Eventually(t, func() bool { return h.stands()["beside"] == "1.0.0 attached" }, 5*pace*time.Second, time.Millisecond)
+	staysRefused("the end of another's greeting")
+	changed := func() error { h.installed.PolicyChanged(); return nil }
+	policy.unlist("cart")
+	h.looks(changed)
+	require.Eventually(t, func() bool { return h.stands()["cart"] == "1.0.0 not_listed" }, 5*pace*time.Second, time.Millisecond)
+	policy.unlist("")
+	h.looks(changed)
+	require.Eventually(t, func() bool { return h.stands()["cart"] != "1.0.0 not_listed" }, 5*pace*time.Second, time.Millisecond)
+	staysRefused("the end of another refusal")
+
+	shut(works)
+	policy.disable("other")
+	h.looks(changed)
+	require.Eventually(t, func() bool { return h.stands()["other"] == "1.0.0 disabled" }, 5*pace*time.Second, time.Millisecond)
+	h.looks(h.installed.Refresh)
+	require.Eventually(t, func() bool { return timesStarted(cart) == 3 }, 5*pace*time.Second, time.Millisecond, "Refresh starts the one, with no call")
+	assert.Equal(t, said, h.answers(addressIn(cart)).ErrorMessage(), "it is refused anew")
+	assert.Equal(t, "1.0.0 disabled", h.stands()["other"])
+	started(3, 2, "one that is refused for another reason is not started")
+	policy.disable("")
+	h.looks(changed)
+	require.Eventually(t, func() bool { return timesStarted(other) == 3 }, 5*pace*time.Second, time.Millisecond, "one that is enabled is started, with no call")
+	told := h.answers(addressIn(other))
+	assert.Contains(t, told.ErrorMessage(), "ended while starting (exit code 3)", "it is refused anew")
+	assert.Equal(t, "1.0.0 handshake_failed", h.stands()["other"])
+	started(3, 3, "enabling one tries that one alone")
+
+	open(works)
+	shut(goes)
+	h.looks(h.installed.Refresh)
+	require.Eventually(t, func() bool { return timesStarted(cart) == 4 && timesStarted(other) == 4 }, 5*pace*time.Second, time.Millisecond, "Refresh starts both, with no call")
+	assert.Equal(t, "1.0.0 handshake_failed", h.stands()["cart"], "it stays refused until that start has ended")
+	assert.Equal(t, said, why("cart"))
+	kept := h.call(t, addressIn(cart))
+	h.looks(h.installed.Look)
+	time.Sleep(200 * time.Millisecond)
+	assert.Equal(t, "1.0.0 handshake_failed", h.stands()["cart"])
+	open(goes)
+	end := h.ends(t, 10*pace*time.Second)
+	assert.True(t, end.Id.Equals(kept))
+	assert.Equal(t, FrameTypeEnd, end.FrameType, "a call that came meanwhile was kept: "+end.ErrorMessage())
+	h.comesTo(5*time.Second, map[string]string{"cart": "1.0.0 attached", "other": "1.0.0 attached", "beside": "1.0.0 attached"})
+	started(4, 4, "one start each")
 }
 
 // TEST25257: an update that is slow to greet, or never does, takes nothing away:

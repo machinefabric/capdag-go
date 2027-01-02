@@ -23,6 +23,7 @@ import (
 // the cartridge:
 //
 //	sleep <seconds>     waits
+//	await <path>        waits until the path is there
 //	hang                is alive and does no more, longer than any test waits
 //	stubborn            hangs, and heeds no request to end
 //	exit <code>         ends
@@ -187,6 +188,13 @@ func takeStep(line string) (code int, ends bool) {
 			return failed(err)
 		}
 		time.Sleep(pace * time.Duration(seconds*float64(time.Second)))
+	case "await":
+		for {
+			if _, err := os.Stat(with); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 	case "stubborn", "hang":
 		if step == "stubborn" {
 			signal.Ignore()
