@@ -279,9 +279,9 @@ func Test415_req_triggers_spawn(t *testing.T) {
 
 // startBundled registers a bundled cartridge whose entry point cannot be
 // started, held to the hash recorded answers for its directory, sends one REQ
-// for its cap, and answers what the host said and the cartridge's record
-// afterwards.
-func startBundled(t *testing.T, recorded func(dir string) string) (string, string, InstalledCartridgeRecord, InstalledCartridgeRecord) {
+// for its cap, and answers what the host said and what it announces of the
+// cartridge afterwards.
+func startBundled(t *testing.T, recorded func(dir string) string) (string, string, InstalledCartridgeRecord) {
 	t.Helper()
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(
@@ -331,13 +331,11 @@ func startBundled(t *testing.T, recorded func(dir string) string) (string, strin
 		}
 	}
 	require.NotEmpty(t, said, "the cartridge cannot run, one way or the other, so the REQ must be answered with an ERR")
-	record := host.cartridges[0].installedCartridgeRecord()
-	require.NotNil(t, record)
 	host.mu.Lock()
 	advertised := host.buildInstalledCartridgeIdentities()
 	host.mu.Unlock()
 	require.NotEmpty(t, advertised, "the cartridge stays in the inventory")
-	return code, said, *record, advertised[0]
+	return code, said, advertised[0]
 }
 
 // TEST1962: a host holds a bundled cartridge to its recorded hash when it
@@ -348,13 +346,10 @@ func startBundled(t *testing.T, recorded func(dir string) string) (string, strin
 // host that skipped the check would fail at the spawn instead, which is what
 // the unchanged case shows.
 func Test1962_a_changed_bundled_cartridge_is_refused_when_started(t *testing.T) {
-	code, said, record, advertised := startBundled(t, func(string) string { return strings.Repeat("f", 64) })
+	code, said, advertised := startBundled(t, func(string) string { return strings.Repeat("f", 64) })
 	assert.Equal(t, "CARTRIDGE_REFUSED", code, "a changed bundled cartridge is refused, not a failed spawn")
 	assert.Contains(t, said, "the bundled cartridge cart 1.0.0 was changed after its build recorded it",
 		"the refusal must name the cartridge and say its bundle changed")
-	require.NotNil(t, record.AttachmentError, "the refusal is recorded against the cartridge")
-	assert.Equal(t, CartridgeAttachmentErrorKindMisplaced, record.AttachmentError.Kind)
-	assert.Contains(t, record.AttachmentError.Message, "was changed after its build recorded it")
 	// What the host advertises carries the same reason, so whatever shows its
 	// inventory says why, not that a handshake failed.
 	require.NotNil(t, advertised.AttachmentError, "the inventory says why it is refused")
@@ -364,7 +359,7 @@ func Test1962_a_changed_bundled_cartridge_is_refused_when_started(t *testing.T) 
 
 	// Unchanged: the check passes and the host goes on to start it, which
 	// fails here only because the fixture is not a program.
-	code, said, record, _ = startBundled(t, func(dir string) string {
+	code, said, advertised = startBundled(t, func(dir string) string {
 		hash, err := HashCartridgeDirectory(dir)
 		require.NoError(t, err)
 		return hash
@@ -372,8 +367,8 @@ func Test1962_a_changed_bundled_cartridge_is_refused_when_started(t *testing.T) 
 	assert.Equal(t, "CARTRIDGE_UNAVAILABLE", code, "an unchanged cartridge must pass the check and be started")
 	assert.NotContains(t, said, "was changed", "an unchanged cartridge must pass the check")
 	assert.Contains(t, said, "failed to start cartridge", "an unchanged cartridge must be started")
-	require.NotNil(t, record.AttachmentError, "a cartridge that could not be started carries why")
-	assert.Equal(t, CartridgeAttachmentErrorKindEntryPointMissing, record.AttachmentError.Kind, "it passed the check, and was not refused")
+	require.NotNil(t, advertised.AttachmentError, "a cartridge that could not be started is announced with why")
+	assert.Equal(t, CartridgeAttachmentErrorKindEntryPointMissing, advertised.AttachmentError.Kind, "it passed the check, and was not refused")
 }
 
 // TEST416: Attach cartridge performs HELLO handshake, extracts manifest, updates capabilities
@@ -1609,8 +1604,8 @@ func anyRecordHasID(records []InstalledCartridgeRecord, id string) bool {
 
 // TEST7089: A cartridge that did not greet stays IN the inventory
 // advertisement carrying a handshake_failed attachment error and no cap
-// groups, refused until its host looks again — failure is named, never
-// silently absent; a roster-retired cartridge disappears entirely.
+// groups — failure is named, never silently absent; a roster-retired cartridge
+// disappears entirely, and one that comes back still says why it did not start.
 func Test7089_hello_failed_stays_in_inventory_with_error(t *testing.T) {
 	host := newTestHost()
 	registerTempCartridge(t, host, "stalecart", standard.CapIdentity)
@@ -1663,6 +1658,15 @@ func Test7089_hello_failed_stays_in_inventory_with_error(t *testing.T) {
 	host.mu.Unlock()
 	require.Len(t, records, 1, "retired installs vanish from the inventory")
 	assert.Equal(t, "rejectedcart", records[0].Id)
+
+	host.mu.Lock()
+	host.hostedOnLocked(0, model.HostedEventAttach{}, nil)
+	records = host.buildInstalledCartridgeIdentities()
+	host.mu.Unlock()
+	require.Len(t, records, 2)
+	assert.Equal(t, "stalecart", records[0].Id)
+	require.NotNil(t, records[0].AttachmentError, "one found again has not been started since: why it did not start stays said")
+	assert.Equal(t, CartridgeAttachmentErrorKindHandshakeFailed, records[0].AttachmentError.Kind)
 }
 
 // TEST7090: The cartridge's cumulative protocol drop counter (`drops_total`
@@ -1894,7 +1898,7 @@ func Test662_rebuild_capabilities_includes_non_running_cartridges(t *testing.T) 
 }
 
 // TEST663: a cartridge that could not be started has no caps to route to, until
-// its host looks again
+// a start of it succeeds
 func Test663_a_cartridge_that_failed_to_start_advertises_nothing(t *testing.T) {
 	host := newTestHost()
 	registerTempCartridge(t, host, "brokencartridge",
