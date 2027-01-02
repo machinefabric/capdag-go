@@ -1405,12 +1405,13 @@ func (t unroutedDescriptor) Decode(r *lungo.Reader) (Unrouted, error) {
 // Hosted is Lean's CapDAG.Bifaci.Hosted.Hosted.
 type Hosted struct {
 	Place   HostedPlace
+	Failed  bool
 	Process HostedProcess
 	Serving *big.Int
 }
 
 // HostedFingerprint is the layout fingerprint of Lean's CapDAG.Bifaci.Hosted.Hosted: a package using Hosted from this one checks it.
-const HostedFingerprint = "d477fea29784e09279af5309fdcc4ecf05a8f12ea90c897c3d982249f010d371"
+const HostedFingerprint = "51ef84d83a06a2e96b2184f82ec7a9b7aa4349564065a5d1c82b9b784dd4df9c"
 
 type hostedDescriptor struct{}
 
@@ -1424,6 +1425,9 @@ func (t hostedDescriptor) Expr() []byte { return lungo.InductiveExpr(16) }
 func (t hostedDescriptor) Encode(w *lungo.Writer, v Hosted) error {
 	w.U32(0)
 	if err := HostedPlaceType().Encode(w, v.Place); err != nil {
+		return err
+	}
+	if err := lungo.BoolType.Encode(w, v.Failed); err != nil {
 		return err
 	}
 	if err := HostedProcessType().Encode(w, v.Process); err != nil {
@@ -1449,20 +1453,25 @@ func (t hostedDescriptor) Decode(r *lungo.Reader) (Hosted, error) {
 		return v, err
 	}
 	v.Place = f0
-	f1, err := HostedProcessType().Decode(r)
+	f1, err := lungo.BoolType.Decode(r)
 	if err != nil {
 		return v, err
 	}
-	v.Process = f1
-	f2, err := lungo.NatType.Decode(r)
+	v.Failed = f1
+	f2, err := HostedProcessType().Decode(r)
 	if err != nil {
 		return v, err
 	}
-	v.Serving = f2
+	v.Process = f2
+	f3, err := lungo.NatType.Decode(r)
+	if err != nil {
+		return v, err
+	}
+	v.Serving = f3
 	return v, nil
 }
 
-// HostedEvent is Lean's CapDAG.Bifaci.Hosted.HostedEvent: one of HostedEventCall, HostedEventEnded, HostedEventKeptCancelled, HostedEventStarted, HostedEventStartFailed, HostedEventDied, HostedEventAttach, HostedEventRefuse, HostedEventRetire, HostedEventExpired.
+// HostedEvent is Lean's CapDAG.Bifaci.Hosted.HostedEvent: one of HostedEventCall, HostedEventEnded, HostedEventKeptCancelled, HostedEventStarted, HostedEventStartFailed, HostedEventDied, HostedEventAttach, HostedEventAgain, HostedEventRefuse, HostedEventRetire, HostedEventExpired.
 type HostedEvent interface{ isHostedEvent() }
 
 // HostedEventCall is Lean's CapDAG.Bifaci.Hosted.HostedEvent.call.
@@ -1502,6 +1511,11 @@ type HostedEventAttach struct{}
 
 func (HostedEventAttach) isHostedEvent() {}
 
+// HostedEventAgain is Lean's CapDAG.Bifaci.Hosted.HostedEvent.again.
+type HostedEventAgain struct{}
+
+func (HostedEventAgain) isHostedEvent() {}
+
 // HostedEventRefuse is Lean's CapDAG.Bifaci.Hosted.HostedEvent.refuse.
 type HostedEventRefuse struct {
 	AtOnce bool
@@ -1520,7 +1534,7 @@ type HostedEventExpired struct{}
 func (HostedEventExpired) isHostedEvent() {}
 
 // HostedEventFingerprint is the layout fingerprint of Lean's CapDAG.Bifaci.Hosted.HostedEvent: a package using HostedEvent from this one checks it.
-const HostedEventFingerprint = "30a60eaae2974e76e14c55711d00e00960b092204ee8b81e7890827c9b70957a"
+const HostedEventFingerprint = "b17d8b568031acad7686fc9b194b09a143fb067cc3c514fa2ff99b86120b95b8"
 
 type hostedEventDescriptor struct{}
 
@@ -1592,8 +1606,16 @@ func (t hostedEventDescriptor) Encode(w *lungo.Writer, v HostedEvent) error {
 			return lungo.Malformed("a nil *HostedEventAttach")
 		}
 		return t.Encode(w, *x)
-	case HostedEventRefuse:
+	case HostedEventAgain:
 		w.U32(7)
+		return nil
+	case *HostedEventAgain:
+		if x == nil {
+			return lungo.Malformed("a nil *HostedEventAgain")
+		}
+		return t.Encode(w, *x)
+	case HostedEventRefuse:
+		w.U32(8)
 		if err := lungo.BoolType.Encode(w, x.AtOnce); err != nil {
 			return err
 		}
@@ -1604,7 +1626,7 @@ func (t hostedEventDescriptor) Encode(w *lungo.Writer, v HostedEvent) error {
 		}
 		return t.Encode(w, *x)
 	case HostedEventRetire:
-		w.U32(8)
+		w.U32(9)
 		return nil
 	case *HostedEventRetire:
 		if x == nil {
@@ -1612,7 +1634,7 @@ func (t hostedEventDescriptor) Encode(w *lungo.Writer, v HostedEvent) error {
 		}
 		return t.Encode(w, *x)
 	case HostedEventExpired:
-		w.U32(9)
+		w.U32(10)
 		return nil
 	case *HostedEventExpired:
 		if x == nil {
@@ -1656,6 +1678,9 @@ func (t hostedEventDescriptor) Decode(r *lungo.Reader) (HostedEvent, error) {
 		var v HostedEventAttach
 		return v, nil
 	case 7:
+		var v HostedEventAgain
+		return v, nil
+	case 8:
 		var v HostedEventRefuse
 		f0, err := lungo.BoolType.Decode(r)
 		if err != nil {
@@ -1663,10 +1688,10 @@ func (t hostedEventDescriptor) Decode(r *lungo.Reader) (HostedEvent, error) {
 		}
 		v.AtOnce = f0
 		return v, nil
-	case 8:
+	case 9:
 		var v HostedEventRetire
 		return v, nil
-	case 9:
+	case 10:
 		var v HostedEventExpired
 		return v, nil
 	}
@@ -1680,7 +1705,7 @@ type HostedTurn struct {
 }
 
 // HostedTurnFingerprint is the layout fingerprint of Lean's CapDAG.Bifaci.Hosted.HostedTurn: a package using HostedTurn from this one checks it.
-const HostedTurnFingerprint = "b445321e33c63f262f4dcaf0d328e16797947c9c36ac1f196c54473848c9f185"
+const HostedTurnFingerprint = "2ee8e1b4cb39663dfe284ea0e5ed3143ec7646721279b646d1a2dd8eae1fe10c"
 
 type hostedTurnDescriptor struct{}
 
@@ -7693,6 +7718,17 @@ func HostedTaken(attached bool) (result Hosted, err error) {
 	}
 	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dBifaci_dHosted_dHosted_dhostedTaken), w.Bytes())
 	return lungo.DecodeValue(program(), status, out, HostedType())
+}
+
+// InUse is Lean's CapDAG.Bifaci.Hosted.Hosted.inUse : CapDAG.Bifaci.Hosted.Hosted → Bool
+func InUse(h_ Hosted) (result bool, err error) {
+	w := lungo.NewCall(program())
+	defer w.Release()
+	if err = HostedType().Encode(w, h_); err != nil {
+		return
+	}
+	status, out := call(C.lungo_entry(C.capdagFormal__call_l_CapDAG_dBifaci_dHosted_dHosted_dinUse), w.Bytes())
+	return lungo.DecodeValue(program(), status, out, lungo.BoolType)
 }
 
 // Admit is Lean's CapDAG.Bifaci.Pools.State.admit : CapDAG.Bifaci.Pools.State → Nat → Option CapDAG.Bifaci.Pools.State
